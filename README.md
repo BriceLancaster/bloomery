@@ -121,23 +121,28 @@ semantic store, appliance boot) is not built. See
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). When `[passthrough]` is
-  enabled, those two routes for the configured Basalt model are forwarded
-  to Basalt unchanged, including streaming SSE. Basalt read endpoints
+  enabled, those two routes for the configured model are forwarded
+  to Basalt, llama.cpp, or Ollama unchanged, including streaming SSE.
+  Basalt and llama.cpp read endpoints
   `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are
   forwarded as well. Those read endpoints answer without waiting behind a
   held or in-flight chat. Bloomery keeps its own routes, including
-  `GET /status`. Held or forwarded Basalt chats do not occupy the daemon
+  `GET /status`. Held or forwarded chats do not occupy the daemon
   HTTP workers. See
-  [GPU swap and Basalt passthrough](docs/gpu-swap.md) and
+  [GPU swap and inference passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
-  chat, stops Basalt, runs ComfyUI, restores Basalt, and prints the image
-  path. The supervisor runs outside Basalt. Restored Basalt keeps running
-  if the swap process or the MCP server exits. If the swap dies after
-  stopping Basalt, the restore journal brings Basalt back. A cancel during
-  ComfyUI generation interrupts that prompt and restores Basalt when the
+  chat, frees the GPU from Basalt, llama.cpp, or Ollama, runs ComfyUI,
+  restores that engine, and prints the image path. The default engine is
+  Basalt. Select llama.cpp or Ollama with `[engine] kind` in `swap.toml`.
+  llama.cpp is stopped and started again. Ollama stays running and unloads
+  the model, then loads it again. The supervisor runs outside the engine.
+  A restored Basalt or llama.cpp process keeps running if the swap process
+  or the MCP server exits. If the swap dies after freeing the GPU, the
+  restore journal brings the engine back. A cancel during ComfyUI
+  generation interrupts that prompt and restores the engine when the
   swap owes a restore. A ComfyUI the user opened is left running, and
-  Basalt is not restarted while that ComfyUI still holds the GPU. Hermes
+  the engine is not restored while that ComfyUI still holds the GPU. Hermes
   can call the same binary as a CLI or as `bloomery-swap --mcp`. The GPU
   swap tool and Basalt passthrough were live-verified on the RTX 5080 on
   Dec 23, 2026.
@@ -541,8 +546,8 @@ daemon and no GPU.
 |---|---|
 | `bloomery-core` | GGUF parsing, window law, residency planner, budgets, profiles, journal |
 | `bloomery-substrate` | the `Substrate` trait, a fake for tests, and the llama.cpp backend |
-| `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST, Basalt passthrough |
-| `bloomery-swap` | GPU handoff from Basalt to ComfyUI and back, CLI and stdio MCP |
+| `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST, inference passthrough |
+| `bloomery-swap` | GPU handoff from Basalt, llama.cpp, or Ollama to ComfyUI and back, CLI and stdio MCP |
 | `bloomery-bench` | the G2 instrument: switch driver + pure report |
 
 ```bash
@@ -552,7 +557,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Documents
 
-* [GPU swap and Basalt passthrough](docs/gpu-swap.md), agent command, Hermes profile, launcher notes
+* [GPU swap and inference passthrough](docs/gpu-swap.md), agent command, engine selection, Hermes profile, launcher notes
 * [GPU swap live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md), RTX 5080 run on Dec 23, 2026
 * [Design spec](docs/superpowers/specs/2026-08-14-bloomery-design.md), mission, laws, architecture, phases
 * [Kill gates G1–G4](docs/gates.md), pre-registered, frozen before any instrument existed

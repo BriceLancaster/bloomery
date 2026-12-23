@@ -172,7 +172,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "bloomery-swap: hand the GPU from Basalt to ComfyUI, generate images, restore Basalt
+        "bloomery-swap: hand the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate images, restore the engine
 
 Usage:
   bloomery-swap --prompt <text> [--prompt <text> ...]
@@ -180,7 +180,9 @@ Usage:
   bloomery-swap --recover
   bloomery-swap --config <path> --prompt <text>
 
-The supervisor runs outside Basalt. Paths and ports default to Brice's PC
-and can be overridden in ~/.config/bloomery/swap.toml or BLOOMERY_SWAP_* env vars."
+The supervisor runs outside the inference engine. The default engine is Basalt.
+Select llama.cpp or Ollama with [engine] kind in ~/.config/bloomery/swap.toml
+or BLOOMERY_SWAP_ENGINE. Paths and ports default to Brice's PC
+and can be overridden in swap.toml or BLOOMERY_SWAP_* env vars."
     );
 }

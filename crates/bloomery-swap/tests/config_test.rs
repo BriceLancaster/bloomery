@@ -1,4 +1,6 @@
+use bloomery_swap::config::EngineKind;
 use bloomery_swap::SwapConfig;
+use std::fs;
 use std::path::PathBuf;
 
 #[test]
@@ -22,4 +24,83 @@ fn defaults_match_brice_linux_pc() {
     );
     assert_eq!(cfg.prompt_node_id, 5);
     assert_eq!(cfg.idle_vram_mib, 4096);
+    assert_eq!(cfg.engine, EngineKind::Basalt);
+    assert_eq!(cfg.engine_host(), "127.0.0.1");
+    assert_eq!(cfg.engine_port(), 8081);
+}
+
+#[test]
+fn llama_cpp_engine_is_selected_from_config_file() {
+    let path = write_config(
+        "llama",
+        r#"
+[engine]
+kind = "llama.cpp"
+
+[llama]
+host = "127.0.0.1"
+port = 8080
+launcher = "/tmp/start-llama-server.sh"
+log = "/tmp/llama-server.log"
+match = "llama-server"
+"#,
+    );
+    let cfg = SwapConfig::load(Some(&path)).expect("load llama.cpp config");
+    assert_eq!(cfg.engine, EngineKind::LlamaCpp);
+    assert_eq!(cfg.engine_host(), "127.0.0.1");
+    assert_eq!(cfg.engine_port(), 8080);
+    assert_eq!(
+        cfg.llama_launcher,
+        PathBuf::from("/tmp/start-llama-server.sh")
+    );
+    assert_eq!(cfg.llama_match, "llama-server");
+    assert_eq!(cfg.basalt_port, 8081, "Basalt defaults stay in place");
+}
+
+#[test]
+fn ollama_engine_is_selected_from_config_file() {
+    let path = write_config(
+        "ollama",
+        r#"
+[engine]
+kind = "ollama"
+
+[ollama]
+host = "127.0.0.1"
+port = 11434
+model = "llama3.2"
+"#,
+    );
+    let cfg = SwapConfig::load(Some(&path)).expect("load ollama config");
+    assert_eq!(cfg.engine, EngineKind::Ollama);
+    assert_eq!(cfg.engine_host(), "127.0.0.1");
+    assert_eq!(cfg.engine_port(), 11434);
+    assert_eq!(cfg.ollama_model, "llama3.2");
+}
+
+#[test]
+fn unknown_engine_kind_is_rejected() {
+    let path = write_config(
+        "bad-engine",
+        r#"
+[engine]
+kind = "vllm"
+"#,
+    );
+    let err = SwapConfig::load(Some(&path)).expect_err("unknown engine");
+    let text = err.to_string();
+    assert!(
+        text.contains("llama.cpp") && text.contains("ollama") && text.contains("basalt"),
+        "error should name the supported engines: {text}"
+    );
+}
+
+fn write_config(tag: &str, body: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "bloomery-swap-config-{}-{}-{tag}.toml",
+        std::process::id(),
+        tag
+    ));
+    fs::write(&path, body).unwrap();
+    path
 }
