@@ -1,4 +1,5 @@
-use bloomery_core::vram::{external_used_bytes, free_vram_bytes};
+use bloomery_core::vram::{external_used_bytes, free_vram_bytes, used_vram_bytes};
+use std::cell::RefCell;
 
 #[test]
 fn parses_nvidia_smi_mib() {
@@ -48,4 +49,88 @@ fn missing_used_sample_is_none() {
 #[test]
 fn used_below_charged_is_none_not_zero() {
     assert_eq!(external_used_bytes(Some(100), 7_000), None);
+}
+
+fn assert_used_query(cmd: &str, args: &[&str]) {
+    assert_eq!(cmd, "nvidia-smi");
+    assert_eq!(
+        args,
+        &["--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+    );
+    assert!(
+        args.iter().any(|a| a.contains("memory.used")),
+        "runner must query memory.used, not memory.free"
+    );
+    assert!(
+        args.iter().all(|a| !a.contains("memory.free")),
+        "runner must not query memory.free"
+    );
+}
+
+#[test]
+fn used_parses_nvidia_smi_mib() {
+    let seen = RefCell::new(None);
+    let out = used_vram_bytes(|cmd, args| {
+        *seen.borrow_mut() = Some((
+            cmd.to_string(),
+            args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ));
+        Ok("14558\n".to_string())
+    });
+    assert_eq!(out, Some(14558 * 1024 * 1024));
+    let (cmd, args) = seen.into_inner().expect("runner was invoked");
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_used_query(&cmd, &arg_refs);
+}
+
+#[test]
+fn used_multi_gpu_takes_first_line() {
+    let seen = RefCell::new(None);
+    let out = used_vram_bytes(|cmd, args| {
+        *seen.borrow_mut() = Some((
+            cmd.to_string(),
+            args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ));
+        Ok("14558\n8192\n".to_string())
+    });
+    assert_eq!(out, Some(14558 * 1024 * 1024));
+    let (cmd, args) = seen.into_inner().expect("runner was invoked");
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_used_query(&cmd, &arg_refs);
+}
+
+#[test]
+fn used_missing_binary_is_none_not_zero() {
+    let seen = RefCell::new(false);
+    let out = used_vram_bytes(|cmd, args| {
+        assert_used_query(cmd, args);
+        *seen.borrow_mut() = true;
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    });
+    assert_eq!(out, None);
+    assert!(*seen.borrow(), "runner must be invoked with memory.used");
+}
+
+#[test]
+fn used_garbage_output_is_none() {
+    let seen = RefCell::new(false);
+    let out = used_vram_bytes(|cmd, args| {
+        assert_used_query(cmd, args);
+        *seen.borrow_mut() = true;
+        Ok("N/A\n".to_string())
+    });
+    assert_eq!(out, None);
+    assert!(*seen.borrow(), "runner must be invoked with memory.used");
+}
+
+#[test]
+fn used_overflow_mib_is_none() {
+    let seen = RefCell::new(false);
+    let out = used_vram_bytes(|cmd, args| {
+        assert_used_query(cmd, args);
+        *seen.borrow_mut() = true;
+        Ok("18446744073709551615\n".to_string())
+    });
+    assert_eq!(out, None);
+    assert!(*seen.borrow(), "runner must be invoked with memory.used");
 }

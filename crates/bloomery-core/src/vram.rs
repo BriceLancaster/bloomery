@@ -21,6 +21,23 @@ pub fn free_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(run: R) 
     first_line.parse::<u64>().ok()?.checked_mul(1024 * 1024)
 }
 
+/// One GPU's used bytes, via `nvidia-smi --query-gpu=memory.used`.
+/// First line only, MiB to bytes. Missing binary, empty output, or an
+/// unparseable line is `None`. Never zero-fills.
+pub fn used_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(run: R) -> Option<u64> {
+    let output = run(
+        "nvidia-smi",
+        &["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+    )
+    .ok()?;
+
+    // Take first line and trim
+    let first_line = output.lines().next()?.trim();
+
+    // Parse as u64 MiB, multiply by 1024*1024 to get bytes (checked for overflow)
+    first_line.parse::<u64>().ok()?.checked_mul(1024 * 1024)
+}
+
 /// Bytes some other occupant is holding, given one driver used-sample
 /// and the bytes this pager has already charged.
 ///
