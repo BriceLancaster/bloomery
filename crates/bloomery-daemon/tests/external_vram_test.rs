@@ -1,0 +1,271 @@
+//! Admission refuses a new resident when a live used-sample shows another
+//! process holding VRAM the static boot budget cannot cover.
+//!
+//! The `free_vram` closure stays the one-shot budget. These tests inject a
+//! fake `used_vram` sample, so they never spawn `nvidia-smi`. Geometry is
+//! the shared qwen shape with `window_cap = 1024`, so one context reserves
+//! exactly `KV_BYTES`.
+
+mod common;
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use bloomery_core::journal::{replay, Event};
+use bloomery_daemon::agents::ImageStore;
+use bloomery_daemon::pager::*;
+use bloomery_substrate::fake::FakeSubstrate;
+use common::pager::{fresh_dir, meta, ok, write_gguf};
+
+const MIB: u64 = 1024 * 1024;
+const WINDOW_CAP: u32 = 1024;
+/// 1024 tokens × 57_344 B = 56 MiB.
+const KV_BYTES: u64 = 1024 * 57_344;
+const WEIGHTS: u64 = 200 * MIB;
+const BUDGET: u64 = 400 * MIB;
+
+fn substrate_calls(p: &Pager<FakeSubstrate>, needle: &str) -> usize {
+    p.substrate()
+        .calls()
+        .iter()
+        .filter(|c| c.as_str() == needle)
+        .count()
+}
+
+fn agent_state(p: &Pager<FakeSubstrate>, id: &str) -> String {
+    p.status()
+        .agents
+        .iter()
+        .find(|a| a.id == id)
+        .expect("agent in status")
+        .state
+        .to_string()
+}
+
+fn pager_with_probes(
+    dir: &std::path::Path,
+    replies: usize,
+    used: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+) -> (Pager<FakeSubstrate>, std::path::PathBuf, Arc<AtomicUsize>) {
+    let jpath = dir.join("j.jsonl");
+    let journal = bloomery_core::journal::Journal::open(&jpath).unwrap();
+    let imgdir = dir.join("img");
+    let images = ImageStore::new(&imgdir).unwrap();
+    let mut fake = FakeSubstrate::new();
+    for _ in 0..replies {
+        fake.script_reply(ok("r"));
+    }
+    let free_calls = Arc::new(AtomicUsize::new(0));
+    let free_calls_clone = Arc::clone(&free_calls);
+    let mut p = Pager::new(
+        fake,
+        journal,
+        images,
+        Box::new(move || {
+            free_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Some(BUDGET)
+        }),
+    );
+    p.set_used_vram(Box::new(move || used()));
+    (p, jpath, free_calls)
+}
+
+fn register_qwen(p: &mut Pager<FakeSubstrate>, dir: &std::path::Path) {
+    let gguf = write_gguf(dir, "qwen.gguf", b"weights");
+    p.register_model("qwen", &gguf, meta(WEIGHTS), None)
+        .unwrap();
+}
+
+/// Missing used sample: journal the external-unmeasured sentence once, admit
+/// the first agent, refuse a second that cannot evict the first, and do not
+/// re-read the static free budget during those placements.
+#[test]
+fn missing_used_sample_caps_residency_at_one_and_does_not_reread_free() {
+    let dir = fresh_dir("bloomery-external-vram-missing");
+    let used = Arc::new(|| None);
+    let (mut p, jpath, free_calls) = pager_with_probes(&dir, 2, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let free_after_create = free_calls.load(Ordering::SeqCst);
+
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("unmeasured external still admits the first resident");
+    match p.infer(&a2.id, "hello from a2", 16, None) {
+        Err(PagerError::Refused { .. }) => {}
+        other => {
+            panic!("expected second resident refused under external-unmeasured cap, got {other:?}")
+        }
+    }
+
+    assert_eq!(
+        free_calls.load(Ordering::SeqCst),
+        free_after_create,
+        "place must not call the static free_vram closure again when the used sample is missing"
+    );
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+    assert_eq!(agent_state(&p, &a2.id), "fresh");
+
+    let events = replay(&jpath).unwrap();
+    let degraded = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::Degraded { reason } if reason == "external vram unmeasured; residency capped at 1 agent")
+        })
+        .count();
+    assert_eq!(degraded, 1, "said once, not once per placement");
+}
+
+/// A used sample below bloomery's charged bytes is the probe disagreeing
+/// with the books: `None`, never a clamped zero, and the same cap of one.
+#[test]
+fn used_below_charged_is_unmeasured_and_caps_residency_at_one() {
+    let dir = fresh_dir("bloomery-external-vram-below-charged");
+    // 100 B is above the empty pager's charged 0, so the first admission
+    // still proceeds; after a1 is resident, charged exceeds 100 and the
+    // sample becomes unmeasured.
+    let used = Arc::new(|| Some(100));
+    let (mut p, jpath, free_calls) = pager_with_probes(&dir, 2, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    p.infer(&a1.id, "hello from a1", 16, None).unwrap();
+    let free_after_first = free_calls.load(Ordering::SeqCst);
+    match p.infer(&a2.id, "hello from a2", 16, None) {
+        Err(PagerError::Refused { .. }) => {}
+        other => panic!("expected refusal when used is below charged, got {other:?}"),
+    }
+    assert_eq!(
+        free_calls.load(Ordering::SeqCst),
+        free_after_first,
+        "place must not call the static free_vram closure again when used is below charged"
+    );
+
+    let events = replay(&jpath).unwrap();
+    let degraded = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::Degraded { reason } if reason == "external vram unmeasured; residency capped at 1 agent")
+        })
+        .count();
+    assert_eq!(degraded, 1);
+}
+
+/// Driver used equals bloomery's books: external is `Some(0)`, and placement
+/// proceeds on the static budget alone.
+#[test]
+fn used_equal_to_charged_places_on_the_static_budget() {
+    let dir = fresh_dir("bloomery-external-vram-zero");
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let used_sample_clone = Arc::clone(&used_sample);
+    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
+    let (mut p, _, _) = pager_with_probes(&dir, 2, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    used_sample.store(0, Ordering::SeqCst);
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("empty books and used 0 means external 0");
+
+    let charged_after_a1 = WEIGHTS + KV_BYTES;
+    used_sample.store(charged_after_a1, Ordering::SeqCst);
+    p.infer(&a2.id, "hello from a2", 16, None)
+        .expect("external 0 leaves the static budget in charge, and both contexts fit");
+
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+    assert_eq!(agent_state(&p, &a2.id), "resident");
+}
+
+/// Measured external residual that does not fit beside current charges
+/// refuses with the arithmetic. No context is opened, and the already
+/// resident agent is not evicted.
+#[test]
+fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
+    let dir = fresh_dir("bloomery-external-vram-refuse");
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let used_sample_clone = Arc::clone(&used_sample);
+    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_probes(&dir, 2, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    used_sample.store(0, Ordering::SeqCst);
+    p.infer(&a1.id, "hello from a1", 16, None).unwrap();
+
+    let charged = WEIGHTS + KV_BYTES;
+    let external = 200 * MIB;
+    assert!(
+        charged + KV_BYTES <= BUDGET,
+        "precondition: without the external residual, a2 would fit on the static budget"
+    );
+    assert!(
+        external + charged > BUDGET,
+        "precondition: external plus charged exceeds the boot-time total"
+    );
+    used_sample.store(charged + external, Ordering::SeqCst);
+
+    let creates_before = substrate_calls(&p, "create_context");
+    let needed = KV_BYTES;
+    match p.infer(&a2.id, "hello from a2", 16, None) {
+        Err(PagerError::Refused {
+            needed: got_needed, ..
+        }) => {
+            assert_eq!(got_needed, needed);
+        }
+        other => panic!("expected Refused when external VRAM does not fit, got {other:?}"),
+    }
+
+    assert_eq!(
+        substrate_calls(&p, "create_context"),
+        creates_before,
+        "no context is opened on the external-residual refusal path"
+    );
+    assert_eq!(
+        agent_state(&p, &a1.id),
+        "resident",
+        "an already resident agent is not evicted because the external sample appeared"
+    );
+    assert_eq!(agent_state(&p, &a2.id), "fresh");
+
+    let events = replay(&jpath).unwrap();
+    let detail = events.iter().find_map(|e| match e {
+        Event::Refusal { id, detail, .. } if id == &a2.id => Some(detail.clone()),
+        _ => None,
+    });
+    let detail = detail.expect("refusal journaled for a2");
+    assert!(
+        detail.contains(&format!("needed {needed} B")),
+        "detail must name bytes needed: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("external {external} B")),
+        "detail must name bytes external: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("charged {charged} B")),
+        "detail must name bytes charged: {detail}"
+    );
+}

@@ -116,7 +116,7 @@ fn run(config: Config, journal: Journal) -> ! {
     use std::sync::{Arc, Mutex};
 
     use bloomery_core::gguf::parse_gguf_meta;
-    use bloomery_core::vram::free_vram_bytes;
+    use bloomery_core::vram::{free_vram_bytes, used_vram_bytes};
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::codec_probe::{
         run_boot_codec_probe, run_boot_g5_probe, should_run_codec_probe,
@@ -153,6 +153,15 @@ fn run(config: Config, journal: Journal) -> ! {
     }
 
     let mut pager = Pager::new(substrate, journal, images, Box::new(move || probe));
+    // Live used-sample, admission only: computes the external residual
+    // (`used - charged`). It does not replace the boot-time free budget
+    // closed over above, and it is never subtracted from that budget.
+    pager.set_used_vram(Box::new(|| {
+        used_vram_bytes(|cmd, args| {
+            let output = Command::new(cmd).args(args).output()?;
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        })
+    }));
     // Binding obligation carried from Task 13: `Pager`'s own default
     // overhead is zero, and this is the daemon's real construction path, so
     // it must wire the operator's configured overhead itself. The same

@@ -201,7 +201,11 @@ impl<S: Substrate> Pager<S> {
             priority,
             kv_bytes: demand,
         };
-        let budget = self.probe_free_vram()?;
+
+        let budget = match self.check_external_admission(id, demand, window_tokens)? {
+            super::external::ExternalAdmission::UnmeasuredCap => None,
+            super::external::ExternalAdmission::Proceed => self.probe_free_vram()?,
+        };
         // Shared with `try_time_share` below: the `None` (unmeasured)
         // fallback plans against a flat `0` free bytes (the residency-
         // count-cap-of-one), so `avail` is `0` there too — same number,
