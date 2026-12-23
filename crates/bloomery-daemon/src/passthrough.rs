@@ -116,11 +116,14 @@ impl PassthroughConfig {
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
         loop {
-            if TcpStream::connect((host.as_str(), port)).is_ok() {
+            let swapping = swap_lock_held(&self.lock_path);
+            let restoring = restore_pending(&self.lock_path);
+            // Hold new chats for the whole swap, including the drain window
+            // while Basalt is still up and finishing an earlier reply.
+            if !swapping && TcpStream::connect((host.as_str(), port)).is_ok() {
                 return Ok(());
             }
-            let swapping = swap_lock_held(&self.lock_path);
-            if !swapping && start.elapsed() > Duration::from_secs(2) {
+            if !swapping && !restoring && start.elapsed() > Duration::from_secs(2) {
                 return Err(format!("Basalt at {host}:{port} is not reachable"));
             }
             if start.elapsed() > hold {
@@ -166,6 +169,10 @@ fn join_path(prefix: &str, path: &str) -> String {
     } else {
         format!("{prefix}{path}")
     }
+}
+
+fn restore_pending(lock_path: &std::path::Path) -> bool {
+    bloomery_swap::restore_pending(lock_path)
 }
 
 fn swap_lock_held(path: &PathBuf) -> bool {

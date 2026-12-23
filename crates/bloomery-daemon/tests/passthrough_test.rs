@@ -400,3 +400,106 @@ fn chat_request_is_held_until_basalt_returns_from_swap() {
     assert!(body.contains("back"), "{body}");
     handle.shutdown();
 }
+
+#[test]
+fn new_chat_waits_while_swap_lock_is_held_even_if_basalt_is_up() {
+    let basalt_port = free_port();
+    spawn_basalt(basalt_port, |_path, body| {
+        assert!(body.contains("Qwen4-35B-A3B"));
+        (
+            200,
+            "application/json",
+            r#"{"model":"Qwen4-35B-A3B","choices":[{"message":{"content":"after-drain"}}]}"#.into(),
+        )
+    });
+    let lock_path = std::env::temp_dir().join(format!(
+        "bloomery-pt-drain-{}-{}",
+        std::process::id(),
+        basalt_port
+    ));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock_path.clone()));
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = Arc::clone(&done);
+    let addr = format!("127.0.0.1:{port}");
+    let worker = thread::spawn(move || {
+        let req = r#"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}]}"#;
+        let result = http(&addr, "POST", "/v1/chat/completions", req);
+        done2.store(true, Ordering::SeqCst);
+        result
+    });
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !done.load(Ordering::SeqCst),
+        "new chats must wait while the swap lock is held, even if Basalt is still up"
+    );
+
+    unsafe {
+        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    let (st, body) = worker.join().unwrap();
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("after-drain"), "{body}");
+    handle.shutdown();
+}
+
+#[test]
+fn abandoned_swap_restore_brings_basalt_back_without_a_manual_start() {
+    let basalt_port = free_port();
+    let dir = std::env::temp_dir().join(format!(
+        "bloomery-pt-crash-{}-{}",
+        std::process::id(),
+        basalt_port
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock_path = dir.join("swap.lock");
+    let launcher = dir.join("start-basalt.sh");
+    let script = format!(
+        "#!/bin/sh\npython3 - <<'PY'\nimport socket\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {basalt_port})); s.listen(16)\nwhile True:\n    c,a=s.accept(); c.close()\nPY\n"
+    );
+    std::fs::write(&launcher, script).unwrap();
+    let mut perms = std::fs::metadata(&launcher).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&launcher, perms).unwrap();
+
+    let journal = serde_json::json!({
+        "basalt_was_running": true,
+        "started_comfy": false,
+        "basalt_host": "127.0.0.1",
+        "basalt_port": basalt_port,
+        "basalt_launcher": launcher,
+        "basalt_log": dir.join("basalt.log"),
+        "comfy_host": "127.0.0.1",
+        "comfy_port": free_port(),
+        "ready_wait_secs": 5,
+        "stop_wait_secs": 2,
+        "poll_ms": 50
+    });
+    std::fs::write(
+        lock_path.with_extension("restore"),
+        serde_json::to_vec_pretty(&journal).unwrap(),
+    )
+    .unwrap();
+
+    let (_port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock_path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if TcpStream::connect(("127.0.0.1", basalt_port)).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            handle.shutdown();
+            panic!("daemon did not restore Basalt after an abandoned swap");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.shutdown();
+}

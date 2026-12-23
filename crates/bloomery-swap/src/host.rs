@@ -15,4 +15,21 @@ pub trait Host {
     fn own_vram_bytes(&mut self) -> Option<u64>;
     fn sleep_ms(&mut self, ms: u64);
     fn aborted(&self) -> bool;
+
+    /// True while Basalt still has an accepted chat or other client
+    /// connection. The default is idle so unit-test fakes stay simple.
+    fn chats_in_flight(&mut self) -> bool {
+        false
+    }
+
+    /// Record that this swap owes a Basalt restore if it dies. `started_comfy`
+    /// is updated after ComfyUI is launched so a crash recovery can stop it.
+    fn note_restore_needed(&mut self, _started_comfy: bool) -> Result<(), SwapError> {
+        Ok(())
+    }
+
+    /// Drop the restore obligation after Basalt is back, or when none was owed.
+    fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
+        Ok(())
+    }
 }

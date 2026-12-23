@@ -34,6 +34,11 @@ impl SwapLock {
     }
 }
 
+/// Restore obligation written beside the swap lock.
+pub fn restore_path(lock_path: &Path) -> std::path::PathBuf {
+    lock_path.with_extension("restore")
+}
+
 /// True when another process currently holds the swap lock.
 pub fn swap_in_progress(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {

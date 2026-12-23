@@ -112,6 +112,7 @@ fn policy() -> SwapPolicy {
         idle_limit_bytes: 1024 * MIB,
         vram_wait_ms: 1_000,
         poll_ms: 1,
+        chat_wait_ms: 50,
     }
 }
 

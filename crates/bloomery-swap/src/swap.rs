@@ -32,6 +32,9 @@ pub fn run_swap(
         &mut started_comfy,
     );
     let restore_result = restore(host, policy, basalt_was_running, started_comfy);
+    if restore_result.is_ok() {
+        let _ = host.clear_restore_needed();
+    }
 
     match (generate_result, restore_result) {
         (Ok(images), Ok(())) => Ok(SwapOutcome {
@@ -62,6 +65,11 @@ fn generate_all(
         None
     };
     if basalt_was_running {
+        wait_for_chats(host, policy)?;
+        if host.aborted() {
+            return Err(SwapError::Interrupted);
+        }
+        host.note_restore_needed(false)?;
         host.stop_basalt()?;
     }
     wait_for_free_card(host, policy, true, occupied_before)?;
@@ -72,6 +80,9 @@ fn generate_all(
     if !comfy_was_running {
         host.start_comfy()?;
         *started_comfy = true;
+        if basalt_was_running {
+            host.note_restore_needed(true)?;
+        }
     }
     host.wait_comfy_ready()?;
     let mut images = Vec::new();
@@ -102,8 +113,20 @@ fn restore(
         }
     }
     if basalt_was_running {
+        if host.comfy_running()? {
+            return Err(SwapError::ComfyConflict);
+        }
         if let Err(err) = wait_for_free_card(host, policy, false, None) {
             wait_err = Some(err);
+        }
+        if host.comfy_running()? {
+            return Err(SwapError::ComfyConflict);
+        }
+        if host.basalt_running()? {
+            return match stop_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
         if let Err(start_err) = host.start_basalt() {
             return Err(match stop_err {
@@ -120,6 +143,22 @@ fn restore(
     match wait_err {
         Some(err) if !basalt_was_running => Err(err),
         _ => Ok(()),
+    }
+}
+
+fn wait_for_chats(host: &mut dyn Host, policy: &SwapPolicy) -> Result<(), SwapError> {
+    let deadline = Instant::now() + Duration::from_millis(policy.chat_wait_ms);
+    loop {
+        if host.aborted() {
+            return Err(SwapError::Interrupted);
+        }
+        if !host.chats_in_flight() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        host.sleep_ms(policy.poll_ms);
     }
 }
 

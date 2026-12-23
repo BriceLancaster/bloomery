@@ -1,6 +1,7 @@
 use crate::config::SwapConfig;
 use crate::live::{install_abort_handler, LiveHost};
 use crate::lock::SwapLock;
+use crate::recover::{recover_abandoned, recover_abandoned_locked};
 use crate::swap::run_swap;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -8,6 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub fn serve_stdio(cfg: SwapConfig) -> i32 {
+    if let Err(err) = recover_abandoned(&cfg) {
+        eprintln!("bloomery-swap: leftover restore failed: {err}");
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -97,6 +101,7 @@ fn call_tool(cfg: &SwapConfig, params: Option<&Value>) -> Result<Value, String> 
     let abort = Arc::new(AtomicBool::new(false));
     install_abort_handler(Arc::clone(&abort));
     let _lock = SwapLock::acquire(&cfg.lock_path).map_err(|e| e.to_string())?;
+    recover_abandoned_locked(cfg).map_err(|e| e.to_string())?;
     let mut host = LiveHost::new(cfg.clone(), abort);
     let outcome = run_swap(&mut host, &prompts, &cfg.policy()).map_err(|e| e.to_string())?;
     let images: Vec<String> = outcome
