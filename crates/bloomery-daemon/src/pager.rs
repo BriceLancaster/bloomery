@@ -25,6 +25,7 @@
 mod codec_gate;
 mod drift_watch;
 mod error;
+mod external;
 mod journal;
 mod paging;
 mod probing;
@@ -103,6 +104,11 @@ const DEFAULT_TIME_SHARE_QUANTUM_MS: u64 = 30_000;
 /// threads behind a lock, and adding the bounds later would be a breaking
 /// change to every caller that built one.
 pub type FreeVramFn = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Live driver used-bytes sample, read at admission only to compute the
+/// external residual. Distinct from [`FreeVramFn`]: this is never the
+/// placement budget, and a missing sample is `None`, never zero.
+pub type UsedVramFn = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// The pager's one source of "now" — monotonic milliseconds, never wall
 /// time. `Pager::new` closes over an `Instant` captured at construction and
@@ -191,6 +197,23 @@ pub struct Pager<S: Substrate> {
     models: HashMap<String, ModelEntry>,
     /// bloomery's static VRAM budget — see [`Pager::new`].
     free_vram: FreeVramFn,
+    /// Live used-bytes probe for the external residual. Default is unwired
+    /// so existing GPU-free tests keep the static-budget path; `main.rs`
+    /// and the external-VRAM tests install a real or fake sample.
+    used_vram: UsedVramFn,
+    /// Live sample of bloomery's own process GPU memory. Subtracted from
+    /// the driver used total so uncharged context memory is not treated
+    /// as outside growth.
+    own_vram: UsedVramFn,
+    /// True once [`Pager::set_used_vram`] has installed a probe. Unwired
+    /// pagers skip the external check rather than treating the default
+    /// `None` sample as unmeasured, which would cap every existing
+    /// multi-resident test at one agent.
+    used_vram_wired: bool,
+    /// Outside used-bytes captured once at boot: driver used minus
+    /// bloomery's own process memory. `None` means that sample was
+    /// missing. Growth is live external minus this baseline.
+    boot_used_bytes: Option<u64>,
     overhead_bytes: u64,
     /// Per-context runtime reservation; see [`DEFAULT_CTX_OVERHEAD_BYTES`]
     /// and [`Pager::set_ctx_overhead_bytes`].
@@ -200,6 +223,7 @@ pub struct Pager<S: Substrate> {
     /// `plan_residency`'s behavior is unspecified for duplicate ids.
     next_agent_seq: u64,
     vram_unmeasured_logged: bool,
+    external_vram_unmeasured_logged: bool,
     /// True only while the boot-time POST is probing this daemon — see
     /// [`Pager::set_posting`].
     posting: bool,
@@ -282,11 +306,16 @@ impl<S: Substrate> Pager<S> {
             table: AgentTable::new(),
             models: HashMap::new(),
             free_vram,
+            used_vram: Box::new(|| None),
+            own_vram: Box::new(|| None),
+            used_vram_wired: false,
+            boot_used_bytes: None,
             overhead_bytes: DEFAULT_OVERHEAD_BYTES,
             ctx_overhead_bytes: DEFAULT_CTX_OVERHEAD_BYTES,
             n_gpu_layers: DEFAULT_N_GPU_LAYERS,
             next_agent_seq: 0,
             vram_unmeasured_logged: false,
+            external_vram_unmeasured_logged: false,
             posting: false,
             // Permissive by default, exactly like `DEFAULT_OVERHEAD_BYTES`
             // is zero by default: the *pager* has no opinion on admission

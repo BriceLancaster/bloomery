@@ -281,7 +281,9 @@ fn action_args(action: &Action) -> Vec<String> {
         Action::Run { argv } => argv.clone(),
         // Turn-6 spec §3.4: a declared done's attributes, keyed, in a
         // fixed order; an undeclared done keeps today's empty args.
-        Action::Done { outcome, reason, .. } => {
+        Action::Done {
+            outcome, reason, ..
+        } => {
             let mut args = Vec::new();
             if let Some(o) = outcome {
                 args.push(format!("outcome={o}"));
