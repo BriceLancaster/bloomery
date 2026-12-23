@@ -8,7 +8,7 @@ use bloomery_core::vram::{process_vram_bytes, used_vram_bytes};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use std::time::Duration;
 pub struct LiveHost {
     cfg: SwapConfig,
     abort: Arc<AtomicBool>,
-    comfy_child: Option<u32>,
+    comfy_child: Option<Child>,
 }
 
 impl LiveHost {
@@ -25,6 +25,22 @@ impl LiveHost {
             cfg,
             abort,
             comfy_child: None,
+        }
+    }
+
+    fn reap_comfy(&mut self) {
+        let Some(mut child) = self.comfy_child.take() else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(_) => {
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -113,19 +129,19 @@ impl Host for LiveHost {
             .process_group(0)
             .spawn()
             .map_err(|e| SwapError::Host(format!("start ComfyUI: {e}")))?;
-        self.comfy_child = Some(child.id());
+        self.comfy_child = Some(child);
         Ok(())
     }
 
     fn stop_comfy(&mut self) -> Result<(), SwapError> {
-        proc::stop_matching(
+        let stop_result = proc::stop_matching(
             self.cfg.comfy_port,
             Duration::from_secs(self.cfg.stop_wait_secs),
             |cmd| cmd.contains("main.py") || cmd.contains("ComfyUI"),
             "ComfyUI",
-        )?;
-        self.comfy_child = None;
-        Ok(())
+        );
+        self.reap_comfy();
+        stop_result
     }
 
     fn wait_comfy_ready(&mut self) -> Result<(), SwapError> {
@@ -153,6 +169,12 @@ impl Host for LiveHost {
 
     fn aborted(&self) -> bool {
         self.abort.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for LiveHost {
+    fn drop(&mut self) {
+        self.reap_comfy();
     }
 }
 

@@ -223,6 +223,73 @@ fn streaming_sse_is_forwarded_incrementally() {
     handle.shutdown();
 }
 
+fn chunked(data: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+#[test]
+fn streaming_sse_finishes_when_basalt_finishes_without_closing() {
+    let basalt_port = free_port();
+    let hold_open = Arc::new(AtomicBool::new(true));
+    let hold_open_server = Arc::clone(&hold_open);
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", basalt_port)).unwrap();
+        let mut stream = loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            if read_http_request(&mut stream).is_some() {
+                break stream;
+            }
+        };
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream
+            .write_all(&chunked(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            ))
+            .unwrap();
+        stream.write_all(&chunked(b"data: [DONE]\n\n")).unwrap();
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        let start = Instant::now();
+        while hold_open_server.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    let lock = std::env::temp_dir().join(format!("bloomery-pt-stream-end-{}", std::process::id()));
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock));
+    let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let req =
+        r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    write!(
+        client,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+        req.len()
+    )
+    .unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let start = Instant::now();
+    let mut got = Vec::new();
+    client
+        .read_to_end(&mut got)
+        .expect("passthrough must finish the streamed response when Basalt finishes it");
+    hold_open.store(false, Ordering::SeqCst);
+    let all = String::from_utf8_lossy(&got);
+    assert!(all.contains("hi"), "{all}");
+    assert!(all.contains("[DONE]"), "{all}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "stream stayed open after Basalt finished: {:?}",
+        start.elapsed()
+    );
+    handle.shutdown();
+}
+
 #[test]
 fn chat_request_is_held_until_basalt_returns_from_swap() {
     let basalt_port = free_port();

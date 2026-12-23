@@ -15,6 +15,7 @@ struct FakeHost {
     aborted: bool,
     polls_until_free: u32,
     polls: u32,
+    desktop_used: u64,
 }
 
 impl FakeHost {
@@ -29,6 +30,7 @@ impl FakeHost {
             aborted: false,
             polls_until_free: 2,
             polls: 0,
+            desktop_used: 200 * MIB,
         }
     }
 
@@ -101,7 +103,7 @@ impl Host for FakeHost {
         if !self.basalt_up && !self.comfy_up {
             self.polls += 1;
             if self.polls >= self.polls_until_free {
-                self.used = 200 * MIB;
+                self.used = self.desktop_used;
             }
         }
         Some(self.used)
@@ -212,4 +214,38 @@ fn waits_until_external_vram_is_released_before_starting_comfy() {
         vram_polls >= 3,
         "must poll until Basalt VRAM is released, saw {vram_polls}"
     );
+}
+
+#[test]
+fn desktop_vram_after_basalt_release_does_not_block_comfy() {
+    let mut host = FakeHost::with_basalt();
+    host.desktop_used = 2_836_398_080;
+    host.polls_until_free = 1;
+    let policy = SwapPolicy {
+        idle_limit_bytes: 1024 * MIB,
+        vram_wait_ms: 1_000,
+        poll_ms: 1,
+    };
+    run_swap(&mut host, &["desktop".into()], &policy).expect("desktop leftover must not block");
+    assert!(host.events.iter().any(|e| e == "start_comfy"));
+    assert!(host.basalt_up);
+}
+
+#[test]
+fn basalt_still_holding_vram_does_not_start_comfy() {
+    let mut host = FakeHost::with_basalt();
+    host.polls_until_free = u32::MAX;
+    let policy = SwapPolicy {
+        idle_limit_bytes: 4096 * MIB,
+        vram_wait_ms: 20,
+        poll_ms: 1,
+    };
+    let err = run_swap(&mut host, &["held".into()], &policy).expect_err("Basalt still holds");
+    match err {
+        SwapError::VramTimeout { .. } => {}
+        other => panic!("expected VRAM timeout, got {other}"),
+    }
+    assert!(!host.events.iter().any(|e| e == "start_comfy"));
+    assert!(host.events.iter().any(|e| e == "start_basalt"));
+    assert!(host.basalt_up);
 }

@@ -12,6 +12,7 @@ struct FakeHost {
     used: u64,
     fail_generate: bool,
     abort_on_generate: bool,
+    fail_stop_comfy: bool,
     aborted: bool,
 }
 
@@ -24,6 +25,7 @@ impl FakeHost {
             used: 12 * 1024 * MIB,
             fail_generate: false,
             abort_on_generate: false,
+            fail_stop_comfy: false,
             aborted: false,
         }
     }
@@ -65,6 +67,11 @@ impl Host for FakeHost {
         self.events.push("stop_comfy".into());
         self.comfy_up = false;
         self.used = 200 * MIB;
+        if self.fail_stop_comfy {
+            return Err(SwapError::Host(
+                "ComfyUI processes still alive after SIGKILL: [1, 2]".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -199,4 +206,21 @@ fn unmeasured_vram_does_not_start_comfy() {
     assert!(!host.0.events.iter().any(|e| e == "start_comfy"));
     assert!(host.0.events.iter().any(|e| e == "start_basalt"));
     assert!(host.0.basalt_up);
+}
+
+#[test]
+fn restores_basalt_when_stopping_comfy_reports_an_error() {
+    let mut host = FakeHost::with_basalt();
+    host.fail_stop_comfy = true;
+    let err = run_swap(&mut host, &["done".into()], &policy()).expect_err("stop error");
+    match err {
+        SwapError::Host(_) => {}
+        other => panic!("expected stop error, got {other}"),
+    }
+    assert!(host.events.iter().any(|e| e == "stop_comfy"));
+    assert!(
+        host.events.iter().any(|e| e == "start_basalt"),
+        "Basalt must be restored even if stopping ComfyUI reports an error"
+    );
+    assert!(host.basalt_up);
 }

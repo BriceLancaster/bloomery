@@ -51,7 +51,7 @@ impl Default for SwapConfig {
             comfy_output_dir: PathBuf::from("/home/brice/AI/ComfyUI/output"),
             prompt_node_id: 5,
             lock_path: PathBuf::from("/tmp/bloomery-swap.lock"),
-            idle_vram_mib: 1024,
+            idle_vram_mib: 4096,
             vram_wait_secs: 90,
             ready_wait_secs: 180,
             generate_wait_secs: 600,

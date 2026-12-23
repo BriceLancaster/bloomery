@@ -1,6 +1,5 @@
 use crate::error::SwapError;
 use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub fn port_open(host: &str, port: u16) -> bool {
@@ -114,6 +113,11 @@ fn parent_pid(stat: &str) -> Option<u32> {
     after.split_whitespace().nth(1)?.parse().ok()
 }
 
+fn process_state(stat: &str) -> Option<char> {
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().next()?.chars().next()
+}
+
 pub fn descendants(pid: u32) -> Vec<u32> {
     let mut all = vec![pid];
     let mut i = 0;
@@ -136,13 +140,29 @@ pub fn signal_pids(pids: &[u32], sig: i32) {
     }
 }
 
+fn reap_if_child(pid: u32) {
+    unsafe {
+        libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+    }
+}
+
+/// True when `pid` is gone or is a zombie waiting to be reaped.
+///
+/// `/proc/<pid>` still exists for a zombie, so existence alone is not
+/// liveness. If this process is the parent, a non-blocking wait also
+/// reaps the child so the zombie does not linger.
+pub fn pid_is_gone(pid: u32) -> bool {
+    reap_if_child(pid);
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => process_state(&stat) == Some('Z'),
+    }
+}
+
 pub fn wait_gone(pids: &[u32], timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if pids
-            .iter()
-            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-        {
+        if pids.iter().all(|pid| pid_is_gone(*pid)) {
             return true;
         }
         if Instant::now() >= deadline {

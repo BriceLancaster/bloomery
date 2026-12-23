@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -104,6 +104,8 @@ impl PassthroughConfig {
         let mut writer = request.into_writer();
         copy_stream(&mut upstream, &mut writer)?;
         writer.flush().ok();
+        drop(writer);
+        let _ = upstream.shutdown(Shutdown::Both);
         Ok(())
     }
 
@@ -198,8 +200,12 @@ fn write_error(request: Request, status: u16, detail: &str) {
 }
 
 fn copy_stream(upstream: &mut TcpStream, writer: &mut dyn Write) -> Result<(), String> {
+    let mut progress = ResponseProgress::new();
     let mut buf = [0u8; 8192];
     loop {
+        if progress.complete() {
+            break;
+        }
         let n = upstream
             .read(&mut buf)
             .map_err(|e| format!("read upstream: {e}"))?;
@@ -210,6 +216,196 @@ fn copy_stream(upstream: &mut TcpStream, writer: &mut dyn Write) -> Result<(), S
             .write_all(&buf[..n])
             .map_err(|e| format!("write client: {e}"))?;
         writer.flush().map_err(|e| format!("flush client: {e}"))?;
+        progress.push(&buf[..n]);
     }
     Ok(())
+}
+
+/// Tracks whether the upstream HTTP response body is complete.
+///
+/// Streaming Basalt replies are often chunked and may keep the TCP
+/// connection open after the last chunk. Copying until EOF would then
+/// leave the client waiting. Completing on chunked end, Content-Length,
+/// or an unframed SSE `[DONE]` lets the passthrough finish the client
+/// response as soon as Basalt has finished it.
+struct ResponseProgress {
+    header_buf: Vec<u8>,
+    headers_done: bool,
+    chunked: bool,
+    sse: bool,
+    content_length: Option<usize>,
+    body_seen: usize,
+    chunk: ChunkParse,
+    sse_window: Vec<u8>,
+    sse_done: bool,
+}
+
+impl ResponseProgress {
+    fn new() -> Self {
+        Self {
+            header_buf: Vec::new(),
+            headers_done: false,
+            chunked: false,
+            sse: false,
+            content_length: None,
+            body_seen: 0,
+            chunk: ChunkParse::new(),
+            sse_window: Vec::new(),
+            sse_done: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if !self.headers_done {
+            self.header_buf.extend_from_slice(bytes);
+            if let Some(end) = find_header_end(&self.header_buf) {
+                self.parse_headers(end);
+                let body = self.header_buf[end..].to_vec();
+                self.headers_done = true;
+                self.header_buf.clear();
+                self.push_body(&body);
+            }
+            return;
+        }
+        self.push_body(bytes);
+    }
+
+    fn parse_headers(&mut self, end: usize) {
+        let headers = String::from_utf8_lossy(&self.header_buf[..end]);
+        for line in headers.lines().skip(1) {
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("transfer-encoding:") {
+                if value.contains("chunked") {
+                    self.chunked = true;
+                }
+            } else if let Some(value) = lower.strip_prefix("content-length:") {
+                self.content_length = value.trim().parse().ok();
+            } else if let Some(value) = lower.strip_prefix("content-type:") {
+                if value.contains("text/event-stream") {
+                    self.sse = true;
+                }
+            }
+        }
+    }
+
+    fn push_body(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.body_seen = self.body_seen.saturating_add(bytes.len());
+        if self.chunked {
+            self.chunk.feed(bytes);
+        }
+        if self.sse {
+            self.sse_window.extend_from_slice(bytes);
+            if self.sse_window.len() > 64 {
+                let drain = self.sse_window.len() - 64;
+                self.sse_window.drain(..drain);
+            }
+            if find_sse_done(&self.sse_window) {
+                self.sse_done = true;
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        if !self.headers_done {
+            return false;
+        }
+        if self.chunked {
+            return self.chunk.done;
+        }
+        if let Some(len) = self.content_length {
+            return self.body_seen >= len;
+        }
+        self.sse && self.sse_done
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn find_sse_done(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.contains("data: [DONE]")
+}
+
+struct ChunkParse {
+    phase: ChunkPhase,
+    line: Vec<u8>,
+    trailer_line_empty: bool,
+    done: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ChunkPhase {
+    Size,
+    Data(usize),
+    DataCr,
+    DataLf,
+    Trailer,
+}
+
+impl ChunkParse {
+    fn new() -> Self {
+        Self {
+            phase: ChunkPhase::Size,
+            line: Vec::new(),
+            trailer_line_empty: true,
+            done: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.done {
+                return;
+            }
+            match self.phase {
+                ChunkPhase::Size => {
+                    self.line.push(b);
+                    if self.line.ends_with(b"\r\n") {
+                        let size = chunk_size(&self.line[..self.line.len() - 2]);
+                        self.line.clear();
+                        if size == 0 {
+                            self.phase = ChunkPhase::Trailer;
+                            self.trailer_line_empty = true;
+                        } else {
+                            self.phase = ChunkPhase::Data(size);
+                        }
+                    }
+                }
+                ChunkPhase::Data(remaining) => {
+                    if remaining <= 1 {
+                        self.phase = ChunkPhase::DataCr;
+                    } else {
+                        self.phase = ChunkPhase::Data(remaining - 1);
+                    }
+                }
+                ChunkPhase::DataCr => {
+                    self.phase = ChunkPhase::DataLf;
+                }
+                ChunkPhase::DataLf => {
+                    self.phase = ChunkPhase::Size;
+                }
+                ChunkPhase::Trailer => {
+                    if b == b'\n' {
+                        if self.trailer_line_empty {
+                            self.done = true;
+                        }
+                        self.trailer_line_empty = true;
+                    } else if b != b'\r' {
+                        self.trailer_line_empty = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn chunk_size(line: &[u8]) -> usize {
+    let hex = line.split(|b| *b == b';').next().unwrap_or(line);
+    let text = std::str::from_utf8(hex).unwrap_or("").trim();
+    usize::from_str_radix(text, 16).unwrap_or(0)
 }

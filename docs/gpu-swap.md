@@ -71,7 +71,7 @@ prompt_node_id = 5
 
 [swap]
 lock_path = "/tmp/bloomery-swap.lock"
-idle_vram_mib = 1024
+idle_vram_mib = 4096
 vram_wait_secs = 90
 ready_wait_secs = 180
 generate_wait_secs = 600
@@ -89,6 +89,11 @@ API prompt format before `POST /prompt`.
 
 One swap runs at a time. The lock file is the same path the daemon watches
 when it holds chat requests.
+
+After Basalt stops, the supervisor waits until that occupant has released
+the card. Leftover desktop memory under `idle_vram_mib` (default 4096) does
+not block ComfyUI. If Basalt is still holding the card, ComfyUI is not
+started. The limit stays configurable.
 
 ## Daemon passthrough
 
@@ -112,8 +117,9 @@ hold_secs = 900
 
 `GET /v1/models` and `POST /v1/chat/completions` for `Qwen4-35B-A3B` go to
 Basalt. The request body and response body are not rewritten. Streaming SSE
-is copied as it arrives. Other bloomery model names keep the existing pager
-path.
+is copied as it arrives, and the passthrough finishes the client response
+when Basalt finishes the stream. Other bloomery model names keep the
+existing pager path.
 
 Start:
 

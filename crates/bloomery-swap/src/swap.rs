@@ -1,7 +1,7 @@
 use crate::config::SwapPolicy;
 use crate::error::SwapError;
 use crate::host::Host;
-use crate::vram_gate::card_ready_for_next_occupant;
+use crate::vram_gate::card_ready_after_occupant_stop;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -56,10 +56,15 @@ fn generate_all(
     if host.aborted() {
         return Err(SwapError::Interrupted);
     }
+    let occupied_before = if basalt_was_running {
+        host.used_vram_bytes()
+    } else {
+        None
+    };
     if basalt_was_running {
         host.stop_basalt()?;
     }
-    wait_for_free_card(host, policy, true)?;
+    wait_for_free_card(host, policy, true, occupied_before)?;
     if host.aborted() {
         return Err(SwapError::Interrupted);
     }
@@ -85,18 +90,32 @@ fn restore(
     basalt_was_running: bool,
     started_comfy: bool,
 ) -> Result<(), SwapError> {
+    let mut stop_err = None;
     let mut wait_err = None;
     if started_comfy {
-        host.stop_comfy()?;
-        if let Err(err) = wait_for_free_card(host, policy, false) {
+        let occupied_before = host.used_vram_bytes();
+        if let Err(err) = host.stop_comfy() {
+            stop_err = Some(err);
+        }
+        if let Err(err) = wait_for_free_card(host, policy, false, occupied_before) {
             wait_err = Some(err);
         }
     }
     if basalt_was_running {
-        if let Err(err) = wait_for_free_card(host, policy, false) {
+        if let Err(err) = wait_for_free_card(host, policy, false, None) {
             wait_err = Some(err);
         }
-        host.start_basalt()?;
+        if let Err(start_err) = host.start_basalt() {
+            return Err(match stop_err {
+                Some(stop) => {
+                    SwapError::Restore(format!("{stop}; restore also failed: {start_err}"))
+                }
+                None => start_err,
+            });
+        }
+    }
+    if let Some(err) = stop_err {
+        return Err(err);
     }
     match wait_err {
         Some(err) if !basalt_was_running => Err(err),
@@ -108,6 +127,7 @@ fn wait_for_free_card(
     host: &mut dyn Host,
     policy: &SwapPolicy,
     honor_abort: bool,
+    occupied_before: Option<u64>,
 ) -> Result<(), SwapError> {
     let deadline = Instant::now() + Duration::from_millis(policy.vram_wait_ms);
     let mut saw_measured = false;
@@ -116,7 +136,12 @@ fn wait_for_free_card(
             return Err(SwapError::Interrupted);
         }
         let used = host.used_vram_bytes();
-        match card_ready_for_next_occupant(used, host.own_vram_bytes(), policy.idle_limit_bytes) {
+        match card_ready_after_occupant_stop(
+            used,
+            host.own_vram_bytes(),
+            policy.idle_limit_bytes,
+            occupied_before,
+        ) {
             Some(true) => return Ok(()),
             Some(false) => saw_measured = true,
             None => {}

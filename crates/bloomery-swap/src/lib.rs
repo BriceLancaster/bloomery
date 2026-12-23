@@ -27,5 +27,5 @@ pub use config::{SwapConfig, SwapPolicy};
 pub use error::SwapError;
 pub use host::Host;
 pub use swap::{run_swap, SwapOutcome};
-pub use vram_gate::card_ready_for_next_occupant;
+pub use vram_gate::{card_ready_after_occupant_stop, card_ready_for_next_occupant};
 pub use workflow::prepare_api_prompt;

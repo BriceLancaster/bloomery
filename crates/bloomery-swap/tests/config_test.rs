@@ -21,4 +21,5 @@ fn defaults_match_brice_linux_pc() {
         PathBuf::from("/home/brice/AI/ComfyUI/user/default/workflows/qwen-image-2.1-turbo.json")
     );
     assert_eq!(cfg.prompt_node_id, 5);
+    assert_eq!(cfg.idle_vram_mib, 4096);
 }
