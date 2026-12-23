@@ -503,3 +503,291 @@ fn abandoned_swap_restore_brings_basalt_back_without_a_manual_start() {
     }
     handle.shutdown();
 }
+
+#[test]
+fn health_and_props_are_forwarded_to_basalt() {
+    let basalt_port = free_port();
+    let health_body = r#"{"status":"ok"}"#;
+    let props_body = r#"{"model_path":"/models/qwen.gguf","total_slots":1}"#;
+    spawn_basalt(basalt_port, move |path, _body| {
+        if path == "/health" {
+            (200, "application/json", health_body.to_string())
+        } else if path == "/props" {
+            (200, "application/json", props_body.to_string())
+        } else {
+            (
+                500,
+                "application/json",
+                format!("unexpected basalt path {path}"),
+            )
+        }
+    });
+    let lock = std::env::temp_dir().join(format!("bloomery-pt-health-{}", std::process::id()));
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock));
+    let addr = format!("127.0.0.1:{port}");
+
+    let (st, body) = http(&addr, "GET", "/health", "");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, health_body);
+
+    let (st, body) = http(&addr, "GET", "/props", "");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, props_body);
+
+    let (st, body) = http(&addr, "GET", "/status", "");
+    assert_eq!(st, 200, "bloomery /status must stay local: {body}");
+    assert!(
+        !body.contains("model_path"),
+        "bloomery /status was forwarded to Basalt: {body}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn held_chats_do_not_exhaust_daemon_request_handling() {
+    let basalt_port = free_port();
+    let lock_path = std::env::temp_dir().join(format!(
+        "bloomery-pt-workers-{}-{}",
+        std::process::id(),
+        basalt_port
+    ));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock_path.clone()));
+    let addr = format!("127.0.0.1:{port}");
+    let mut workers = Vec::new();
+    for _ in 0..5 {
+        let addr = addr.clone();
+        workers.push(thread::spawn(move || {
+            let req = r#"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}]}"#;
+            http(&addr, "POST", "/v1/chat/completions", req)
+        }));
+    }
+    thread::sleep(Duration::from_millis(400));
+
+    let status_addr = addr.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = http(&status_addr, "GET", "/status", "");
+        let _ = tx.send(result);
+    });
+    let status = rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        status.is_ok(),
+        "held chats exhausted the daemon workers; /status did not answer"
+    );
+    let (st, body) = status.unwrap();
+    assert_eq!(st, 200, "{body}");
+
+    spawn_basalt(basalt_port, |_path, body| {
+        assert!(body.contains("Qwen4-35B-A3B"));
+        (
+            200,
+            "application/json",
+            r#"{"model":"Qwen4-35B-A3B","choices":[{"message":{"content":"back"}}]}"#.into(),
+        )
+    });
+    unsafe {
+        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    for worker in workers {
+        let (st, body) = worker.join().unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("back"), "{body}");
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn forwarded_chats_do_not_exhaust_daemon_request_handling() {
+    let basalt_port = free_port();
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", basalt_port)).expect("bind fake basalt");
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let Some((_path, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            thread::sleep(Duration::from_millis(800));
+            let resp_body =
+                r#"{"model":"Qwen4-35B-A3B","choices":[{"message":{"content":"slow"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = body;
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    let lock = std::env::temp_dir().join(format!(
+        "bloomery-pt-forward-workers-{}",
+        std::process::id()
+    ));
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock));
+    let addr = format!("127.0.0.1:{port}");
+    let mut workers = Vec::new();
+    for _ in 0..5 {
+        let addr = addr.clone();
+        workers.push(thread::spawn(move || {
+            let req = r#"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}]}"#;
+            http(&addr, "POST", "/v1/chat/completions", req)
+        }));
+    }
+    thread::sleep(Duration::from_millis(200));
+
+    let status_addr = addr.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let result = http(&status_addr, "GET", "/status", "");
+        let _ = tx.send(result);
+    });
+    let status = rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        status.is_ok(),
+        "forwarded chats exhausted the daemon workers; /status did not answer"
+    );
+    let (st, body) = status.unwrap();
+    assert_eq!(st, 200, "{body}");
+
+    for worker in workers {
+        let (st, body) = worker.join().unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("slow"), "{body}");
+    }
+    handle.shutdown();
+}
+
+fn http_timeout(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(timeout)).unwrap();
+    s.set_write_timeout(Some(timeout)).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut buf = String::new();
+    s.read_to_string(&mut buf)
+        .unwrap_or_else(|_| panic!("{method} {path} did not answer within {timeout:?}"));
+    let status: u16 = buf.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = buf
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn read_endpoints_are_not_blocked_by_held_or_forwarded_chats() {
+    let basalt_port = free_port();
+    let lock_path = std::env::temp_dir().join(format!(
+        "bloomery-pt-read-held-{}-{}",
+        std::process::id(),
+        basalt_port
+    ));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock_path.clone()));
+    let addr = format!("127.0.0.1:{port}");
+    let chat_addr = addr.clone();
+    let held = thread::spawn(move || {
+        let req = r#"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}]}"#;
+        http(&chat_addr, "POST", "/v1/chat/completions", req)
+    });
+    thread::sleep(Duration::from_millis(300));
+
+    let start = Instant::now();
+    let (st, body) = http_timeout(&addr, "GET", "/health", "", Duration::from_secs(2));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "held chat delayed GET /health for {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        st, 502,
+        "GET /health must report Basalt down during a swap instead of waiting: {body}"
+    );
+
+    unsafe {
+        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    handle.shutdown();
+    let _ = held.join();
+
+    let basalt_port = free_port();
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", basalt_port)).expect("bind fake basalt");
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let Some((path, _body)) = read_http_request(&mut stream) else {
+                    return;
+                };
+                if path == "/health" {
+                    let resp_body = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1500));
+                let resp_body =
+                    r#"{"model":"Qwen4-35B-A3B","choices":[{"message":{"content":"slow"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    let lock =
+        std::env::temp_dir().join(format!("bloomery-pt-read-forward-{}", std::process::id()));
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock));
+    let addr = format!("127.0.0.1:{port}");
+    let chat_addr = addr.clone();
+    let chat = thread::spawn(move || {
+        let req = r#"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}]}"#;
+        http(&chat_addr, "POST", "/v1/chat/completions", req)
+    });
+    thread::sleep(Duration::from_millis(200));
+
+    let start = Instant::now();
+    let (st, body) = http_timeout(&addr, "GET", "/health", "", Duration::from_secs(1));
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("ok"), "{body}");
+    assert!(
+        start.elapsed() < Duration::from_millis(800),
+        "in-flight chat delayed GET /health for {:?}",
+        start.elapsed()
+    );
+
+    let (st, body) = chat.join().unwrap();
+    assert_eq!(st, 200, "{body}");
+    handle.shutdown();
+}

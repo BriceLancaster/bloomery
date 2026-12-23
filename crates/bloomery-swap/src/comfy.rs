@@ -4,9 +4,17 @@ use crate::http;
 use crate::workflow::prepare_api_prompt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub fn generate_image(cfg: &SwapConfig, prompt: &str) -> Result<PathBuf, SwapError> {
+pub fn generate_image(
+    cfg: &SwapConfig,
+    prompt: &str,
+    abort: &AtomicBool,
+) -> Result<PathBuf, SwapError> {
+    if abort.load(Ordering::SeqCst) {
+        return Err(SwapError::Interrupted);
+    }
     let workflow = std::fs::read_to_string(&cfg.comfy_workflow).map_err(|e| {
         SwapError::Workflow(format!(
             "could not read workflow {}: {e}",
@@ -53,6 +61,10 @@ pub fn generate_image(cfg: &SwapConfig, prompt: &str) -> Result<PathBuf, SwapErr
 
     let deadline = Instant::now() + Duration::from_secs(cfg.generate_wait_secs);
     loop {
+        if abort.load(Ordering::SeqCst) {
+            interrupt_generation(cfg);
+            return Err(SwapError::Interrupted);
+        }
         let history = http::request(
             &cfg.comfy_host,
             cfg.comfy_port,
@@ -75,13 +87,44 @@ pub fn generate_image(cfg: &SwapConfig, prompt: &str) -> Result<PathBuf, SwapErr
                 }
             }
         }
+        if abort.load(Ordering::SeqCst) {
+            interrupt_generation(cfg);
+            return Err(SwapError::Interrupted);
+        }
         if Instant::now() >= deadline {
             return Err(SwapError::Generate(
                 "timed out waiting for ComfyUI generation".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(cfg.poll_ms.max(50)));
+        if sleep_unless_aborted(cfg.poll_ms.max(50), abort).is_err() || abort.load(Ordering::SeqCst)
+        {
+            interrupt_generation(cfg);
+            return Err(SwapError::Interrupted);
+        }
     }
+}
+
+fn interrupt_generation(cfg: &SwapConfig) {
+    let _ = http::request(
+        &cfg.comfy_host,
+        cfg.comfy_port,
+        "POST",
+        "/interrupt",
+        Some("{}"),
+        Duration::from_secs(5),
+    );
+}
+
+fn sleep_unless_aborted(ms: u64, abort: &AtomicBool) -> Result<(), SwapError> {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        if abort.load(Ordering::SeqCst) {
+            return Err(SwapError::Interrupted);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    Ok(())
 }
 
 fn image_path_from_history(cfg: &SwapConfig, entry: &Value) -> Result<Option<PathBuf>, SwapError> {
@@ -109,9 +152,12 @@ fn image_path_from_history(cfg: &SwapConfig, entry: &Value) -> Result<Option<Pat
     Ok(None)
 }
 
-pub fn wait_ready(cfg: &SwapConfig) -> Result<(), SwapError> {
+pub fn wait_ready(cfg: &SwapConfig, abort: &AtomicBool) -> Result<(), SwapError> {
     let deadline = Instant::now() + Duration::from_secs(cfg.ready_wait_secs);
     loop {
+        if abort.load(Ordering::SeqCst) {
+            return Err(SwapError::Interrupted);
+        }
         if http::port_open(&cfg.comfy_host, cfg.comfy_port) {
             if let Ok(resp) = http::request(
                 &cfg.comfy_host,
@@ -131,6 +177,6 @@ pub fn wait_ready(cfg: &SwapConfig) -> Result<(), SwapError> {
                 "ComfyUI did not become ready before timeout".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(cfg.poll_ms.max(50)));
+        sleep_unless_aborted(cfg.poll_ms.max(50), abort)?;
     }
 }

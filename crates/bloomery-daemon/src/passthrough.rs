@@ -61,6 +61,10 @@ impl PassthroughConfig {
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         match (method, parts.as_slice()) {
             ("GET", ["v1", "models"]) => true,
+            ("GET", ["health"])
+            | ("GET", ["props"])
+            | ("GET", ["slots"])
+            | ("GET", ["metrics"]) => true,
             ("POST", ["v1", "chat", "completions"]) => request_model(body)
                 .map(|model| model == self.model)
                 .unwrap_or(false),
@@ -68,8 +72,25 @@ impl PassthroughConfig {
         }
     }
 
+    /// Chat forwards wait for a swap and share one upstream slot. Basalt
+    /// read endpoints skip both so they can answer while a chat is held
+    /// or in flight.
+    pub fn is_chat_forward(&self, method: &str, segments: &[String], body: &str) -> bool {
+        method == "POST"
+            && segments == ["v1", "chat", "completions"]
+            && request_model(body)
+                .map(|model| model == self.model)
+                .unwrap_or(false)
+    }
+
     pub fn forward(&self, request: Request, method: &str, path: &str, body: &str) {
-        if let Err(err) = self.wait_for_upstream() {
+        if is_read_path(path) {
+            if let Err(err) = self.probe_upstream() {
+                eprintln!("bloomery-daemon: passthrough failed: {err}");
+                write_error(request, 502, &err);
+                return;
+            }
+        } else if let Err(err) = self.wait_for_upstream() {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
             write_error(request, 502, &err);
             return;
@@ -77,6 +98,13 @@ impl PassthroughConfig {
         if let Err(err) = self.forward_inner(request, method, path, body) {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
         }
+    }
+
+    fn probe_upstream(&self) -> Result<(), String> {
+        let (host, port, _) = parse_base_url(&self.base_url)?;
+        TcpStream::connect((host.as_str(), port))
+            .map(|_| ())
+            .map_err(|e| format!("Basalt at {host}:{port} is not reachable: {e}"))
     }
 
     fn forward_inner(
@@ -136,6 +164,10 @@ impl PassthroughConfig {
     }
 }
 
+fn is_read_path(path: &str) -> bool {
+    matches!(path, "/health" | "/props" | "/slots" | "/metrics")
+}
+
 fn request_model(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     value.get("model")?.as_str().map(str::to_string)
@@ -164,7 +196,13 @@ fn parse_base_url(url: &str) -> Result<(String, u16, String), String> {
 }
 
 fn join_path(prefix: &str, path: &str) -> String {
-    if prefix.is_empty() || (path.starts_with("/v1") && prefix == "/v1") {
+    // Basalt serves /health, /props, and similar read endpoints at the
+    // origin root. The configured base_url usually ends in /v1, which
+    // must not be prepended to those paths.
+    if !path.starts_with("/v1") {
+        return path.to_string();
+    }
+    if prefix.is_empty() || prefix == "/v1" {
         path.to_string()
     } else {
         format!("{prefix}{path}")
