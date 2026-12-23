@@ -118,8 +118,9 @@ hold_secs = 900
 `GET /v1/models` and `POST /v1/chat/completions` for `Qwen4-35B-A3B` go to
 Basalt. The request body and response body are not rewritten. Streaming SSE
 is copied as it arrives, and the passthrough finishes the client response
-when Basalt finishes the stream. Other bloomery model names keep the
-existing pager path.
+when Basalt finishes the stream. After that response ends, the daemon closes
+the client connection, including HTTP/1.1 keep-alive clients. Other bloomery
+model names keep the existing pager path.
 
 Start:
 

@@ -291,6 +291,67 @@ fn streaming_sse_finishes_when_basalt_finishes_without_closing() {
 }
 
 #[test]
+fn http10_sse_closes_http11_keepalive_client_after_done() {
+    let basalt_port = free_port();
+    let hold_open = Arc::new(AtomicBool::new(true));
+    let hold_open_server = Arc::clone(&hold_open);
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", basalt_port)).unwrap();
+        let mut stream = loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            if read_http_request(&mut stream).is_some() {
+                break stream;
+            }
+        };
+        // Real Basalt answers HTTP/1.0 with no chunking and no Content-Length.
+        let headers = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream
+            .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+            .unwrap();
+        stream.write_all(b"data: [DONE]\n\n").unwrap();
+        stream.flush().unwrap();
+        let start = Instant::now();
+        while hold_open_server.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    let lock = std::env::temp_dir().join(format!(
+        "bloomery-pt-http10-keepalive-{}",
+        std::process::id()
+    ));
+    let (port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock));
+    let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let req =
+        r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    write!(
+        client,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}",
+        req.len()
+    )
+    .unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let start = Instant::now();
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).expect(
+        "HTTP/1.1 keep-alive client connection must end promptly after Basalt finishes the stream",
+    );
+    hold_open.store(false, Ordering::SeqCst);
+    let all = String::from_utf8_lossy(&got);
+    assert!(all.contains("hi"), "{all}");
+    assert!(all.contains("[DONE]"), "{all}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "client connection stayed open after [DONE]: {:?}",
+        start.elapsed()
+    );
+    handle.shutdown();
+}
+
+#[test]
 fn chat_request_is_held_until_basalt_returns_from_swap() {
     let basalt_port = free_port();
     let lock_path = std::env::temp_dir().join(format!(

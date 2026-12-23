@@ -7,7 +7,7 @@
 use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -101,12 +101,14 @@ impl PassthroughConfig {
             .write_all(req.as_bytes())
             .map_err(|e| format!("write upstream: {e}"))?;
 
+        let client = request.remote_addr().copied();
         let mut writer = request.into_writer();
-        copy_stream(&mut upstream, &mut writer)?;
+        let copied = copy_stream(&mut upstream, &mut writer);
         writer.flush().ok();
         drop(writer);
+        close_client_connection(client);
         let _ = upstream.shutdown(Shutdown::Both);
-        Ok(())
+        copied
     }
 
     fn wait_for_upstream(&self) -> Result<(), String> {
@@ -190,6 +192,7 @@ fn write_error(request: Request, status: u16, detail: &str) {
         }
     })
     .to_string();
+    let client = request.remote_addr().copied();
     let mut writer = request.into_writer();
     let response = format!(
         "HTTP/1.1 {status} Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -197,6 +200,72 @@ fn write_error(request: Request, status: u16, detail: &str) {
     );
     let _ = writer.write_all(response.as_bytes());
     let _ = writer.flush();
+    drop(writer);
+    close_client_connection(client);
+}
+
+/// tiny_http keeps an HTTP/1.1 connection open after `into_writer` unless the
+/// client asked to close. Basalt replies are often HTTP/1.0 with no
+/// Content-Length and no chunking, so curl waits for EOF. Closing the client
+/// socket after the copied response lets every client finish, including
+/// HTTP/1.1 keep-alive.
+fn close_client_connection(client: Option<SocketAddr>) {
+    let Some(peer) = client else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if fd_peer_addr(fd) == Some(peer) {
+            unsafe {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    }
+}
+
+fn fd_peer_addr(fd: i32) -> Option<SocketAddr> {
+    unsafe {
+        let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let rc = libc::getpeername(
+            fd,
+            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+            &mut len,
+        );
+        if rc != 0 {
+            return None;
+        }
+        match i32::from(storage.ss_family) {
+            libc::AF_INET => {
+                let addr =
+                    &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in);
+                Some(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                    u16::from_be(addr.sin_port),
+                )))
+            }
+            libc::AF_INET6 => {
+                let addr =
+                    &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(addr.sin6_addr.s6_addr),
+                    u16::from_be(addr.sin6_port),
+                    u32::from_be(addr.sin6_flowinfo),
+                    addr.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn copy_stream(upstream: &mut TcpStream, writer: &mut dyn Write) -> Result<(), String> {
