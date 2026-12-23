@@ -239,7 +239,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
                     && !bloomery_swap::lock::swap_in_progress(&lock_path)
                 {
                     if let Err(err) = bloomery_swap::recover_abandoned_at(&lock_path, &swap_cfg) {
-                        if !matches!(err, bloomery_swap::SwapError::ComfyConflict) {
+                        if !matches!(err, bloomery_swap::SwapError::ComfyConflict { .. }) {
                             eprintln!(
                                 "bloomery-daemon: Basalt restore after swap crash failed: {err}"
                             );

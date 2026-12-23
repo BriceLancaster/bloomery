@@ -42,6 +42,9 @@ pub fn run_swap(
             restored_basalt: basalt_was_running,
         }),
         (Err(err), Ok(())) => Err(err),
+        (Ok(images), Err(SwapError::ComfyConflict { .. })) => {
+            Err(SwapError::ComfyConflict { images })
+        }
         (Ok(_), Err(restore_err)) => Err(restore_err),
         (Err(err), Err(restore_err)) => Err(SwapError::Restore(format!(
             "{err}; restore also failed: {restore_err}"
@@ -114,13 +117,13 @@ fn restore(
     }
     if basalt_was_running {
         if host.comfy_running()? {
-            return Err(SwapError::ComfyConflict);
+            return Err(SwapError::ComfyConflict { images: Vec::new() });
         }
         if let Err(err) = wait_for_free_card(host, policy, false, None) {
             wait_err = Some(err);
         }
         if host.comfy_running()? {
-            return Err(SwapError::ComfyConflict);
+            return Err(SwapError::ComfyConflict { images: Vec::new() });
         }
         if host.basalt_running()? {
             return match stop_err {
