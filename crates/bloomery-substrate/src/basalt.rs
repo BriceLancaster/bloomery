@@ -1,0 +1,513 @@
+//! Native Basalt substrate: one `basalt serve` process, HTTP `/v1/native/*`.
+//!
+//! Compiled only under the `basalt` feature. The pager still sees the same
+//! [`Substrate`] trait as llama.cpp: load, context, infer, save, restore.
+//! Session bytes travel as `application/octet-stream`. A restore rejection
+//! whose body contains `size mismatch` is surfaced with
+//! [`STATE_SIZE_MISMATCH`]; a context overflow is surfaced with
+//! [`WINDOW_EXCEEDED`].
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+};
+
+/// How the substrate reaches Basalt.
+#[derive(Debug, Clone)]
+pub struct BasaltConfig {
+    /// Attach to an already-running server. When set, nothing is spawned.
+    pub base_url: Option<String>,
+    pub bin: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub kv: String,
+    pub max_context: u32,
+    pub conversation_cache_mib: u64,
+    pub ready_wait: Duration,
+    /// Name sent to `/v1/native/geometry` and session create. Empty uses the pack stem.
+    pub model: String,
+}
+
+impl Default for BasaltConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            bin: PathBuf::from("basalt"),
+            host: "127.0.0.1".into(),
+            port: 8082,
+            kv: "int8".into(),
+            max_context: 8192,
+            conversation_cache_mib: 0,
+            ready_wait: Duration::from_secs(180),
+            model: String::new(),
+        }
+    }
+}
+
+/// Measured geometry from `GET /v1/native/geometry`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NativeGeometry {
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub training_ctx: u32,
+    #[serde(default)]
+    pub attention_layers: u32,
+    #[serde(default)]
+    pub gdn_layers: u32,
+    #[serde(default)]
+    pub kv_heads: u32,
+    #[serde(default)]
+    pub head_dim: u32,
+    #[serde(default)]
+    pub kv_format: String,
+    pub kv_bytes_per_token: u64,
+    pub running_bytes: u64,
+    #[serde(default)]
+    pub weights_vram_bytes: u64,
+    #[serde(default)]
+    pub weights_ram_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionCreated {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InferReply {
+    text: String,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+}
+
+struct ModelSlot {
+    path: PathBuf,
+    name: String,
+}
+
+struct CtxSlot {
+    model: ModelHandle,
+    session_id: String,
+}
+
+/// HTTP-backed [`Substrate`] for a Basalt server that speaks `/v1/native/*`.
+pub struct BasaltSubstrate {
+    cfg: BasaltConfig,
+    child: Option<Child>,
+    models: HashMap<ModelHandle, ModelSlot>,
+    ctxs: HashMap<CtxHandle, CtxSlot>,
+    next_handle: u64,
+    geometry: Option<NativeGeometry>,
+}
+
+impl BasaltSubstrate {
+    pub fn new(cfg: BasaltConfig) -> Self {
+        Self {
+            cfg,
+            child: None,
+            models: HashMap::new(),
+            ctxs: HashMap::new(),
+            next_handle: 0,
+            geometry: None,
+        }
+    }
+
+    /// Last geometry read from the server, if a model has been loaded.
+    pub fn geometry(&self) -> Option<&NativeGeometry> {
+        self.geometry.as_ref()
+    }
+
+    /// Starts or attaches, waits for `/health`, and reads geometry.
+    pub fn prepare(&mut self, model_path: &Path, model_name: &str) -> Result<NativeGeometry, SubstrateError> {
+        self.ensure_server(model_path)?;
+        self.wait_healthy()?;
+        let geo = self.fetch_geometry(model_name)?;
+        if geo.kv_bytes_per_token == 0 {
+            return Err(SubstrateError::ModelLoad(
+                "native geometry reported kv_bytes_per_token 0".into(),
+            ));
+        }
+        self.geometry = Some(geo.clone());
+        Ok(geo)
+    }
+
+    fn mint(&mut self) -> u64 {
+        self.next_handle += 1;
+        self.next_handle
+    }
+
+    fn origin(&self) -> String {
+        if let Some(url) = &self.cfg.base_url {
+            url.trim_end_matches('/').trim_end_matches("/v1").to_string()
+        } else {
+            format!("http://{}:{}", self.cfg.host, self.cfg.port)
+        }
+    }
+
+    fn ensure_server(&mut self, model_path: &Path) -> Result<(), SubstrateError> {
+        if self.cfg.base_url.is_some() {
+            return Ok(());
+        }
+        if self.child.is_some() {
+            return Ok(());
+        }
+        let child = Command::new(&self.cfg.bin)
+            .arg("serve")
+            .arg(model_path)
+            .arg("--port")
+            .arg(self.cfg.port.to_string())
+            .arg("--kv")
+            .arg(&self.cfg.kv)
+            .arg("--max-context")
+            .arg(self.cfg.max_context.to_string())
+            .arg("--conversation-cache-mib")
+            .arg(self.cfg.conversation_cache_mib.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                SubstrateError::ModelLoad(format!(
+                    "failed to start {}: {e}",
+                    self.cfg.bin.display()
+                ))
+            })?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn wait_healthy(&self) -> Result<(), SubstrateError> {
+        let deadline = Instant::now() + self.cfg.ready_wait;
+        let origin = self.origin();
+        loop {
+            if let Ok((200, body)) = http_json("GET", &origin, "/health", None) {
+                if health_loaded(&body) {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(SubstrateError::ModelLoad(format!(
+                    "Basalt at {origin} did not become ready"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn fetch_geometry(&self, model_name: &str) -> Result<NativeGeometry, SubstrateError> {
+        let path = format!("/v1/native/geometry?model={model_name}");
+        let (status, body) = http_json("GET", &self.origin(), &path, None)
+            .map_err(SubstrateError::ModelLoad)?;
+        if status != 200 {
+            return Err(SubstrateError::ModelLoad(format!(
+                "geometry HTTP {status}: {body}"
+            )));
+        }
+        serde_json::from_str(&body).map_err(|e| {
+            SubstrateError::ModelLoad(format!("geometry JSON: {e}: {body}"))
+        })
+    }
+
+    fn ctx(&self, c: CtxHandle) -> Result<&CtxSlot, SubstrateError> {
+        self.ctxs
+            .get(&c)
+            .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
+    }
+}
+
+impl Drop for BasaltSubstrate {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Substrate for BasaltSubstrate {
+    fn load_model(
+        &mut self,
+        path: &Path,
+        _n_gpu_layers: u32,
+    ) -> Result<ModelHandle, SubstrateError> {
+        if let Some((handle, _)) = self.models.iter().find(|(_, m)| m.path == path) {
+            return Ok(*handle);
+        }
+        let name = if self.cfg.model.is_empty() {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("basalt")
+                .to_string()
+        } else {
+            self.cfg.model.clone()
+        };
+        self.prepare(path, &name)?;
+        let handle = self.mint();
+        self.models.insert(
+            handle,
+            ModelSlot {
+                path: path.to_path_buf(),
+                name,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, m: ModelHandle) -> Result<(), SubstrateError> {
+        if self.models.remove(&m).is_none() {
+            return Err(SubstrateError::ModelLoad(format!("unknown model handle {m}")));
+        }
+        self.ctxs.retain(|_, ctx| ctx.model != m);
+        if self.models.is_empty() {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.geometry = None;
+        }
+        Ok(())
+    }
+
+    fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+        let model = self
+            .models
+            .get(&m)
+            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
+        let body = json!({ "model": model.name, "n_ctx": n_ctx }).to_string();
+        let (status, text) = http_json("POST", &self.origin(), "/v1/native/sessions", Some(&body))
+            .map_err(SubstrateError::Context)?;
+        if status != 200 {
+            return Err(SubstrateError::Context(format!(
+                "create session HTTP {status}: {text}"
+            )));
+        }
+        let created: SessionCreated = serde_json::from_str(&text)
+            .map_err(|e| SubstrateError::Context(format!("create session JSON: {e}")))?;
+        let handle = self.mint();
+        self.ctxs.insert(
+            handle,
+            CtxSlot {
+                model: m,
+                session_id: created.session_id,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
+        let slot = self
+            .ctxs
+            .remove(&c)
+            .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+        let path = format!("/v1/native/sessions/{}", slot.session_id);
+        let (status, text) = http_bytes("DELETE", &self.origin(), &path, None, None)
+            .map_err(SubstrateError::Context)?;
+        if status != 200 && status != 204 {
+            return Err(SubstrateError::Context(format!(
+                "destroy session HTTP {status}: {}",
+                String::from_utf8_lossy(&text)
+            )));
+        }
+        Ok(())
+    }
+
+    fn infer(
+        &mut self,
+        c: CtxHandle,
+        prompt: &str,
+        max_tokens: u32,
+        stop: Option<&str>,
+    ) -> Result<Reply, SubstrateError> {
+        let session_id = self.ctx(c)?.session_id.clone();
+        let started = Instant::now();
+        let mut payload = json!({
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0
+        });
+        if let Some(stop) = stop {
+            payload["stop"] = json!(stop);
+        }
+        let path = format!("/v1/native/sessions/{session_id}/infer");
+        let (status, text) = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
+            .map_err(SubstrateError::Infer)?;
+        if status != 200 {
+            return Err(infer_error(status, &text));
+        }
+        let reply: InferReply = serde_json::from_str(&text)
+            .map_err(|e| SubstrateError::Infer(format!("infer JSON: {e}")))?;
+        Ok(Reply {
+            text: reply.text,
+            prompt_tokens: reply.prompt_tokens,
+            completion_tokens: reply.completion_tokens,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
+        let session_id = self.ctx(c)?.session_id.clone();
+        let path = format!("/v1/native/sessions/{session_id}/state");
+        let (status, bytes) = http_bytes("GET", &self.origin(), &path, None, None)
+            .map_err(SubstrateError::State)?;
+        if status != 200 {
+            return Err(state_error(status, &bytes));
+        }
+        if bytes.is_empty() {
+            return Err(SubstrateError::State(format!(
+                "state {STATE_SIZE_MISMATCH} on save: image is empty"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {
+        if bytes.is_empty() {
+            return Err(SubstrateError::State(format!(
+                "state {STATE_SIZE_MISMATCH} on load: image is empty"
+            )));
+        }
+        let session_id = self.ctx(c)?.session_id.clone();
+        let path = format!("/v1/native/sessions/{session_id}/state");
+        let (status, body) = http_bytes(
+            "PUT",
+            &self.origin(),
+            &path,
+            Some(bytes),
+            Some("application/octet-stream"),
+        )
+        .map_err(SubstrateError::State)?;
+        if status != 200 && status != 204 {
+            return Err(state_error(status, &body));
+        }
+        Ok(())
+    }
+}
+
+fn infer_error(status: u16, text: &str) -> SubstrateError {
+    if status == 413
+        || text.contains(WINDOW_EXCEEDED)
+        || text.contains("exceed")
+        || text.contains("context overflow")
+        || text.contains("too large")
+    {
+        SubstrateError::Infer(format!("{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
+    } else {
+        SubstrateError::Infer(format!("HTTP {status}: {text}"))
+    }
+}
+
+fn state_error(status: u16, body: &[u8]) -> SubstrateError {
+    let text = String::from_utf8_lossy(body);
+    if status == 409 || text.contains(STATE_SIZE_MISMATCH) {
+        SubstrateError::State(format!("state {STATE_SIZE_MISMATCH}: HTTP {status}: {text}"))
+    } else {
+        SubstrateError::State(format!("HTTP {status}: {text}"))
+    }
+}
+
+fn health_loaded(body: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if v.get("loaded").and_then(|x| x.as_bool()) == Some(true) {
+            return true;
+        }
+        if v.get("status").and_then(|x| x.as_str()) == Some("ok") {
+            return v.get("loaded").and_then(|x| x.as_bool()).unwrap_or(true);
+        }
+    }
+    false
+}
+
+fn parse_origin(origin: &str) -> Result<(String, u16), String> {
+    let rest = origin
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("native Basalt URL must be http://host:port, got {origin}"))?;
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = hostport
+        .rsplit_once(':')
+        .ok_or_else(|| format!("native Basalt URL needs a port: {origin}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("native Basalt port is not a number: {port}"))?;
+    Ok((host.to_string(), port))
+}
+
+fn http_json(
+    method: &str,
+    origin: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let (status, bytes) = http_bytes(
+        method,
+        origin,
+        path,
+        body.map(|s| s.as_bytes()),
+        body.map(|_| "application/json"),
+    )?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn http_bytes(
+    method: &str,
+    origin: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    let (host, port) = parse_origin(origin)?;
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .ok();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .ok();
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    split_http(&raw)
+}
+
+fn split_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP response missing header terminator".to_string())?;
+    let header = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("HTTP status missing: {header}"))?;
+    Ok((status, raw[split + 4..].to_vec()))
+}

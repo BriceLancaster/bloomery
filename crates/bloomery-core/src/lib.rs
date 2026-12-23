@@ -17,6 +17,7 @@
 // LICENSING.md.
 
 pub mod action;
+pub mod basalt;
 pub mod budget;
 pub mod geometry;
 pub mod gguf;

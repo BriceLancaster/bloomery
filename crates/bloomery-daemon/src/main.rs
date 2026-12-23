@@ -90,6 +90,39 @@ fn main() {
     run(config, journal);
 }
 
+fn run(config: Config, journal: Journal) -> ! {
+    let basalt_models = config
+        .models
+        .values()
+        .filter(|spec| bloomery_core::gguf::is_basalt_pack(spec.path()))
+        .count();
+    let other_models = config.models.len().saturating_sub(basalt_models);
+    if basalt_models > 0 && other_models > 0 {
+        fail("mixed GGUF and .basalt models in one boot are not supported");
+    }
+    if basalt_models > 0 {
+        #[cfg(feature = "basalt")]
+        {
+            run_basalt(config, journal);
+        }
+        #[cfg(not(feature = "basalt"))]
+        {
+            fail(
+                "configured models include a .basalt pack; rebuild with `--features basalt` \
+                 to load it as a native substrate",
+            );
+        }
+    }
+    #[cfg(feature = "llama")]
+    {
+        run_llama(config, journal);
+    }
+    #[cfg(not(feature = "llama"))]
+    {
+        run_passthrough(config, journal);
+    }
+}
+
 /// Builds a real `Pager<SendLlama>` from the operator's config, serves it,
 /// and runs POST against it.
 ///
@@ -111,11 +144,11 @@ fn main() {
 ///    `tasks_enabled` says there is a mutating-verb surface worth gating —
 ///    see that module's docs for the full boot decision table.
 #[cfg(feature = "llama")]
-fn run(config: Config, journal: Journal) -> ! {
+fn run_llama(config: Config, journal: Journal) -> ! {
     use std::process::Command;
     use std::sync::{Arc, Mutex};
 
-    use bloomery_core::gguf::parse_gguf_meta;
+    use bloomery_core::gguf::parse_model_meta;
     use bloomery_core::vram::{free_vram_bytes, process_vram_bytes, used_vram_bytes};
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::codec_probe::{
@@ -213,7 +246,7 @@ fn run(config: Config, journal: Journal) -> ! {
     // cannot run until this daemon is serving.
     for (name, spec) in &config.models {
         let path = spec.path();
-        let meta = parse_gguf_meta(path).unwrap_or_else(|e| {
+        let meta = parse_model_meta(path).unwrap_or_else(|e| {
             fail(format!(
                 "model {name}: could not read {}: {e}",
                 path.display()
@@ -427,11 +460,12 @@ fn run(config: Config, journal: Journal) -> ! {
 /// instead of a daemon that looks alive and answers every request with
 /// `unknown_model`.
 #[cfg(not(feature = "llama"))]
-fn run(config: Config, journal: Journal) -> ! {
+fn run_passthrough(config: Config, journal: Journal) -> ! {
     if !config.passthrough.enabled {
         fail(
-            "built without the `llama` feature; this daemon build cannot load models and serves no \
-             requests (rebuild with `--features llama`, or enable [passthrough] for a Basalt proxy)",
+            "built without the `llama` or `basalt` feature; this daemon build cannot load models \
+             and serves no requests (rebuild with `--features llama` or `--features basalt`, \
+             or enable [passthrough] for a Basalt proxy)",
         )
     }
     use std::sync::{Arc, Mutex};
@@ -445,7 +479,7 @@ fn run(config: Config, journal: Journal) -> ! {
     use bloomery_substrate::fake::FakeSubstrate;
 
     if !config.models.is_empty() {
-        fail("passthrough-only boot cannot register local models without the `llama` feature")
+        fail("passthrough-only boot cannot register local models without the `llama` or `basalt` feature")
     }
 
     let images_dir = config.data_dir.join("images");
@@ -472,6 +506,243 @@ fn run(config: Config, journal: Journal) -> ! {
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (passthrough to {}; model: {})",
         config.passthrough.base_url, config.passthrough.model
     );
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Native `.basalt` boot: start or attach to Basalt, read measured geometry,
+/// register the pack, then serve and run POST against bloomery's own `/v1`.
+#[cfg(feature = "basalt")]
+fn run_basalt(config: Config, journal: Journal) -> ! {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bloomery_core::gguf::parse_model_meta;
+    use bloomery_core::vram::{free_vram_bytes, process_vram_bytes, used_vram_bytes};
+    use bloomery_daemon::agents::ImageStore;
+    use bloomery_daemon::codec_probe::{
+        run_boot_codec_probe, run_boot_g5_probe, should_run_codec_probe,
+        G5_POST_DISABLED_SKIP_REASON, POST_DISABLED_CODEC_SKIP_REASON,
+    };
+    use bloomery_daemon::drift::ProfileStore;
+    use bloomery_daemon::http::serve_daemon;
+    use bloomery_daemon::memory::build_memory;
+    use bloomery_daemon::pager::Pager;
+    use bloomery_daemon::post::{run_post, PostRunner};
+    use bloomery_daemon::swap::SwapContext;
+    use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
+    use bloomery_substrate::Substrate;
+
+    if config.models.len() != 1 {
+        fail("native Basalt boot currently serves exactly one .basalt model");
+    }
+    let (name, spec) = config.models.iter().next().expect("one model");
+    let path = spec.path();
+
+    let substrate_cfg = BasaltConfig {
+        base_url: config.basalt.base_url.clone(),
+        bin: spec
+            .basalt_bin()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| config.basalt.bin.clone()),
+        host: config.basalt.host.clone(),
+        port: config.basalt.port,
+        kv: spec
+            .kv()
+            .map(str::to_string)
+            .unwrap_or_else(|| config.basalt.kv.clone()),
+        max_context: spec.max_context().unwrap_or(config.basalt.max_context),
+        conversation_cache_mib: spec
+            .conversation_cache_mib()
+            .unwrap_or(config.basalt.conversation_cache_mib),
+        ready_wait: Duration::from_secs(180),
+        model: name.clone(),
+    };
+    if substrate_cfg.conversation_cache_mib != 0 {
+        eprintln!(
+            "bloomery-daemon: warning: conversation_cache_mib is {}; native paging expects 0 so \
+             bloomery owns suspend and resume",
+            substrate_cfg.conversation_cache_mib
+        );
+    }
+
+    let mut substrate = BasaltSubstrate::new(substrate_cfg.clone());
+    let geometry = substrate
+        .prepare(path, name)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e:?}")));
+    // Keep the process the prepare step started: load_model on first place
+    // is idempotent for the same pack path.
+    let _ = substrate
+        .load_model(path, u32::MAX)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e:?}")));
+
+    let images_dir = config.data_dir.join("images");
+    let images = ImageStore::new(&images_dir)
+        .unwrap_or_else(|e| fail(format!("failed to open image store: {e}")));
+
+    let probe = free_vram_bytes(|cmd, args| {
+        let output = Command::new(cmd).args(args).output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    if probe.is_none() {
+        eprintln!(
+            "bloomery-daemon: warning: could not measure free VRAM (nvidia-smi missing or its \
+             output was unparseable); residency will be capped at one resident agent"
+        );
+    }
+
+    let mut pager = Pager::new(substrate, journal, images, Box::new(move || probe));
+    let smi = |cmd: &str, args: &[&str]| {
+        let output = Command::new(cmd).args(args).output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let pid = std::process::id();
+    let boot_total = used_vram_bytes(smi);
+    let boot_own = process_vram_bytes(smi, pid);
+    let boot_external = match (boot_total, boot_own) {
+        (Some(total), Some(own)) if total >= own => Some(total - own),
+        _ => None,
+    };
+    pager.set_boot_used_bytes(boot_external);
+    pager.set_used_vram(Box::new(move || used_vram_bytes(smi)));
+    pager.set_own_vram(Box::new(move || process_vram_bytes(smi, pid)));
+    pager.set_overhead_bytes(config.overhead_mib.saturating_mul(1024 * 1024));
+    pager.set_ctx_overhead_bytes(config.ctx_overhead_mib.saturating_mul(1024 * 1024));
+    pager.set_defaults(config.default_priority, config.default_budget_tokens);
+    pager.set_allow_unprofiled(config.allow_unprofiled);
+    pager.set_tier(&config.tier.name, config.tier.emulated);
+    pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
+    pager.set_tasks_enabled(config.tasks_enabled);
+    pager.set_exec_bounds(bloomery_daemon::task::ExecBounds {
+        read_cap_bytes: config.read_cap_bytes,
+        find_result_cap: config.find_result_cap,
+        run_output_cap_bytes: config.run_output_cap_bytes,
+        run_timeout_secs: config.run_timeout_secs,
+    });
+    pager.set_task_journal_path(config.data_dir.join("journal").join("tasks.jsonl"));
+    let profiles_dir = config.data_dir.join("profiles");
+    pager.set_profiles_dir(profiles_dir.clone());
+
+    let meta = parse_model_meta(path).unwrap_or_else(|e| {
+        fail(format!(
+            "model {name}: could not read {}: {e}",
+            path.display()
+        ))
+    });
+    pager
+        .register_model(name, path, meta, None)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    pager
+        .apply_measured_geometry(name, geometry.kv_bytes_per_token, geometry.running_bytes)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    let weights_vram_bytes = spec
+        .weights_vram_mib()
+        .map(|mib| mib.saturating_mul(1024 * 1024))
+        .or(if geometry.weights_vram_bytes > 0 {
+            Some(geometry.weights_vram_bytes)
+        } else {
+            None
+        });
+    pager
+        .set_model_tuning(name, spec.n_gpu_layers(), weights_vram_bytes)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    let envelope = spec
+        .envelope_lens()
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    pager
+        .set_model_envelope(name, envelope)
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    pager
+        .set_kv_per_token_bytes(name, spec.kv_per_token_bytes())
+        .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+
+    if config.assay.enabled {
+        pager.set_posting(true);
+    }
+
+    let pager = Arc::new(Mutex::new(pager));
+    let swap = Arc::new(SwapContext::new(
+        config.assay.python.clone(),
+        std::time::Duration::from_secs(config.assay.probe_timeout_secs),
+        ProfileStore::new(profiles_dir.clone()),
+        config.tier.clone(),
+    ));
+    let memory = build_memory(&config.memory, &config.data_dir);
+    let (bound_port, _handle) = serve_daemon(
+        Arc::clone(&pager),
+        config.port,
+        swap,
+        memory,
+        config.passthrough.clone(),
+    );
+    println!(
+        "bloomery-daemon serving on 127.0.0.1:{bound_port} (native Basalt model {name}; data_dir={})",
+        config.data_dir.display()
+    );
+
+    if config.assay.enabled {
+        std::fs::create_dir_all(&profiles_dir)
+            .unwrap_or_else(|e| fail(format!("failed to create profiles dir: {e}")));
+        let models: Vec<String> = config.models.keys().cloned().collect();
+        let g5_models: Vec<(String, bloomery_daemon::config::EnvelopeLens)> = config
+            .models
+            .iter()
+            .filter(|(_, spec)| spec.g5_probe())
+            .map(|(name, spec)| {
+                let lens = spec
+                    .envelope_lens()
+                    .unwrap_or_else(|e| fail(format!("model {name:?}: {e}")));
+                (name.clone(), lens)
+            })
+            .collect();
+        let tier = config.tier.clone();
+        let python = config.assay.python.clone();
+        let post_pager = Arc::clone(&pager);
+        let tasks_enabled = config.tasks_enabled;
+        let codec_scratch_dir = config.data_dir.join("codec-probe");
+        let probe_timeout = std::time::Duration::from_secs(config.assay.probe_timeout_secs);
+        std::thread::spawn(move || {
+            let runner = PostRunner::new(python, probe_timeout);
+            match run_post(&post_pager, &runner, &models, bound_port, &tier, &profiles_dir) {
+                Ok(()) => {
+                    if should_run_codec_probe(true, tasks_enabled) {
+                        if let Err(e) =
+                            run_boot_codec_probe(&post_pager, &models, &codec_scratch_dir)
+                        {
+                            eprintln!(
+                                "bloomery-daemon: codec probe could not record its result: {e}"
+                            );
+                        } else if let Err(e) =
+                            run_boot_g5_probe(&post_pager, &g5_models, &codec_scratch_dir)
+                        {
+                            eprintln!(
+                                "bloomery-daemon: G5 refusal probe could not record its result: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bloomery-daemon: POST could not record its result: {e}");
+                }
+            }
+        });
+    } else {
+        let mut p = pager
+            .lock()
+            .unwrap_or_else(|_| fail("pager poisoned before boot completed"));
+        p.journal_degraded("POST disabled by config".to_string())
+            .unwrap_or_else(|e| fail(format!("failed to journal degraded boot: {e}")));
+        if config.tasks_enabled {
+            p.journal_degraded(POST_DISABLED_CODEC_SKIP_REASON.to_string())
+                .unwrap_or_else(|e| fail(format!("failed to journal codec-probe skip: {e}")));
+            if config.models.values().any(|spec| spec.g5_probe()) {
+                p.journal_degraded(G5_POST_DISABLED_SKIP_REASON.to_string())
+                    .unwrap_or_else(|e| fail(format!("failed to journal G5-probe skip: {e}")));
+            }
+        }
+    }
     loop {
         std::thread::park();
     }

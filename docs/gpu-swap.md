@@ -180,6 +180,32 @@ includes the image paths that were written. The restore journal stays in
 place, so the engine comes back after ComfyUI is closed. Starting the
 engine while that ComfyUI still holds the GPU is refused.
 
+## Native `.basalt` models
+
+Passthrough keeps Basalt as an external OpenAI server. A daemon built with
+`--features basalt` can instead list a `.basalt` pack in `[models]`. Bloomery
+starts or attaches to Basalt, loads the pack, and pages agent KV through
+`/v1/native/sessions`. Boot-time assay still probes bloomery's own `/v1`.
+
+```toml
+[models.qwen4]
+path = "/models/Qwen4-35B-A3B-abliterated-NVFP4.basalt"
+kv = "int8"
+max_context = 65536
+conversation_cache_mib = 0
+
+[basalt]
+bin = "basalt"
+port = 8082
+kv = "int8"
+max_context = 65536
+conversation_cache_mib = 0
+```
+
+Keep `conversation_cache_mib = 0` so Basalt does not park conversations
+behind the pager. `[passthrough]` and `bloomery-swap` stay available and
+unchanged.
+
 ## Daemon passthrough
 
 Sample daemon config for a passthrough-only boot:

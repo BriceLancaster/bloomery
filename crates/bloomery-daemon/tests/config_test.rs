@@ -772,3 +772,58 @@ envelope = "v5"
         assert!(!other.done_declares(), "{other:?}");
     }
 }
+
+#[test]
+fn basalt_section_and_model_fields_parse() {
+    let toml = r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = { name = "enthusiast-16gb", emulated = false }
+assay = { enabled = false, python = "python3" }
+
+[basalt]
+bin = "/opt/basalt/bin/basalt"
+port = 8082
+kv = "int8"
+max_context = 65536
+conversation_cache_mib = 0
+
+[models.qwen4]
+path = "/models/Qwen4-35B-A3B-abliterated-NVFP4.basalt"
+kv = "int8"
+max_context = 32768
+conversation_cache_mib = 0
+weights_vram_mib = 12288
+"#;
+    let path = write_temp_toml("basalt-native.toml", toml);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.basalt.bin, std::path::PathBuf::from("/opt/basalt/bin/basalt"));
+    assert_eq!(config.basalt.port, 8082);
+    assert_eq!(config.basalt.conversation_cache_mib, 0);
+    let spec = config.models.get("qwen4").unwrap();
+    assert_eq!(
+        spec.path(),
+        std::path::Path::new("/models/Qwen4-35B-A3B-abliterated-NVFP4.basalt")
+    );
+    assert_eq!(spec.kv(), Some("int8"));
+    assert_eq!(spec.max_context(), Some(32768));
+    assert_eq!(spec.conversation_cache_mib(), Some(0));
+}
+
+#[test]
+fn omitted_basalt_section_defaults_cache_off() {
+    let toml = r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = { name = "enthusiast-16gb", emulated = false }
+assay = { enabled = false, python = "python3" }
+
+[models]
+llama = "/models/llama.gguf"
+"#;
+    let path = write_temp_toml("basalt-defaults.toml", toml);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.basalt.conversation_cache_mib, 0);
+    assert_eq!(config.basalt.kv, "int8");
+    assert_eq!(config.basalt.port, 8082);
+}
