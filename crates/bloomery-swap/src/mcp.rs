@@ -103,13 +103,40 @@ fn call_tool(cfg: &SwapConfig, params: Option<&Value>) -> Result<Value, String> 
     let _lock = SwapLock::acquire(&cfg.lock_path).map_err(|e| e.to_string())?;
     recover_abandoned_locked(cfg).map_err(|e| e.to_string())?;
     let mut host = LiveHost::new(cfg.clone(), abort);
-    let outcome = run_swap(&mut host, &prompts, &cfg.policy()).map_err(|e| e.to_string())?;
-    let images: Vec<String> = outcome
-        .images
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    Ok(json!({
-        "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "images": images })).unwrap_or_default() }]
-    }))
+    match run_swap(&mut host, &prompts, &cfg.policy()) {
+        Ok(outcome) => Ok(success_result(&outcome.images)),
+        Err(err) => Ok(error_result(&err)),
+    }
+}
+
+fn image_strings(images: &[std::path::PathBuf]) -> Vec<String> {
+    images.iter().map(|p| p.display().to_string()).collect()
+}
+
+fn success_result(images: &[std::path::PathBuf]) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&json!({ "images": image_strings(images) })).unwrap_or_default()
+        }]
+    })
+}
+
+/// MCP tool errors stay errors, and a ComfyUI conflict still carries any
+/// image paths that generation already wrote.
+pub fn error_result(err: &crate::error::SwapError) -> Value {
+    let text = match err {
+        crate::error::SwapError::ComfyConflict { images } if !images.is_empty() => {
+            serde_json::to_string(&json!({
+                "error": err.to_string(),
+                "images": image_strings(images),
+            }))
+            .unwrap_or_else(|_| err.to_string())
+        }
+        _ => err.to_string(),
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true
+    })
 }

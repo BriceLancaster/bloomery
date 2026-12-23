@@ -1,8 +1,12 @@
 use bloomery_swap::config::SwapConfig;
+use bloomery_swap::error::SwapError;
 use bloomery_swap::live::{install_abort_handler, LiveHost};
 use bloomery_swap::lock::SwapLock;
 use bloomery_swap::mcp::serve_stdio;
-use bloomery_swap::recover::{recover_abandoned, recover_abandoned_locked, wait_for_parent_exit};
+use bloomery_swap::recover::{
+    clear_watchdog_record, recover_abandoned, recover_abandoned_locked, wait_for_restore_watch,
+    WatchEnd,
+};
 use bloomery_swap::swap::run_swap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -76,7 +80,11 @@ fn main() {
     };
 
     if let Some((journal, pid, starttime)) = watch_restore {
-        wait_for_parent_exit(pid, &starttime);
+        let end = wait_for_restore_watch(&journal, pid, &starttime);
+        clear_watchdog_record(&journal);
+        if end == WatchEnd::JournalCleared {
+            std::process::exit(0);
+        }
         let lock_path = journal.with_extension("lock");
         match bloomery_swap::recover_abandoned_at(&lock_path, &cfg) {
             Ok(_) => std::process::exit(0),
@@ -137,6 +145,23 @@ fn main() {
                     "restored_basalt": outcome.restored_basalt
                 })
             );
+        }
+        Err(SwapError::ComfyConflict { images }) => {
+            if !images.is_empty() {
+                let paths: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "images": paths,
+                        "restored_basalt": false,
+                        "error": "ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
+                    })
+                );
+            }
+            eprintln!(
+                "bloomery-swap: ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
+            );
+            std::process::exit(1);
         }
         Err(err) => {
             eprintln!("bloomery-swap: {err}");

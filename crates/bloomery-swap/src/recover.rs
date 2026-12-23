@@ -72,7 +72,7 @@ pub fn recover_with_host(
         host.stop_comfy()?;
     }
     if host.comfy_running()? {
-        return Err(SwapError::ComfyConflict);
+        return Err(SwapError::ComfyConflict { images: Vec::new() });
     }
     if host.basalt_running()? {
         clear_journal(&path)?;
@@ -88,6 +88,66 @@ pub fn recover_with_host(
 /// True when a restore journal is sitting beside `lock_path`.
 pub fn restore_pending(lock_path: &std::path::Path) -> bool {
     crate::lock::restore_path(lock_path).exists()
+}
+
+/// Why a restore watchdog stopped waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// The swap finished and cleared its restore journal.
+    JournalCleared,
+    /// The watched swap process exited while a restore was still owed.
+    ParentGone,
+}
+
+/// Wait until the restore journal is cleared or the watched process exits.
+pub fn wait_for_restore_watch(journal: &std::path::Path, pid: u32, starttime: &str) -> WatchEnd {
+    loop {
+        if !journal.exists() {
+            return WatchEnd::JournalCleared;
+        }
+        if !parent_still_running(pid, starttime) {
+            return WatchEnd::ParentGone;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub fn watchdog_pid_path(journal: &std::path::Path) -> std::path::PathBuf {
+    let mut path = journal.as_os_str().to_os_string();
+    path.push(".watch");
+    std::path::PathBuf::from(path)
+}
+
+/// True when a restore watchdog recorded in `journal.watch` is still alive.
+pub fn watchdog_running(journal: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(watchdog_pid_path(journal)) else {
+        return false;
+    };
+    let mut parts = text.split_whitespace();
+    let Some(pid) = parts.next().and_then(|p| p.parse().ok()) else {
+        return false;
+    };
+    let Some(starttime) = parts.next() else {
+        return false;
+    };
+    parent_still_running(pid, starttime)
+}
+
+pub fn record_watchdog(
+    journal: &std::path::Path,
+    pid: u32,
+    starttime: &str,
+) -> Result<(), SwapError> {
+    std::fs::write(watchdog_pid_path(journal), format!("{pid} {starttime}\n")).map_err(|e| {
+        SwapError::Io(format!(
+            "could not record restore watchdog for {}: {e}",
+            journal.display()
+        ))
+    })
+}
+
+pub fn clear_watchdog_record(journal: &std::path::Path) {
+    let _ = std::fs::remove_file(watchdog_pid_path(journal));
 }
 
 /// Wait until `pid` with `starttime` is gone. Used by the crash watchdog.
