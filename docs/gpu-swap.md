@@ -101,7 +101,7 @@ Sample daemon config for a passthrough-only boot:
 
 ```toml
 port = 8181
-data_dir = "/home/brice/.local/share/bloomery"
+data_dir = "/home/brice/.local/share/bloomery/data"
 tier = { name = "enthusiast-16gb", emulated = false }
 assay = { enabled = false, python = "python3" }
 
@@ -148,8 +148,9 @@ Hermes MCP config the profile already uses):
 ```yaml
 mcp_servers:
   bloomery_swap:
-    command: /home/brice/bloomery/target/release/bloomery-swap
-    args: ["--mcp"]
+    command: /home/brice/.local/share/bloomery/bin/bloomery-swap
+    args:
+      - --mcp
 ```
 
 If that Hermes build uses a different MCP key, keep the command and args
@@ -162,35 +163,54 @@ bloomery-swap --prompt "..."
 
 ## Hermes desktop launcher
 
-`/home/brice/bin/hermes-with-basalt.sh` currently starts Basalt when 8081 is
-free. After this change it should also start bloomery when 8181 is free,
-and stop bloomery on exit only if that launcher started it. Do not stop
-Basalt independently of the existing session logic.
+`/home/brice/bin/hermes-with-basalt.sh` starts Basalt when 8081 is free
+and starts `bloomery-daemon` when 8181 is free. On Hermes desktop exit it
+stops bloomery only if that launcher started it. Basalt start and stop
+behavior is unchanged.
 
-Suggested additions, using the same "start only if the port is free"
-rule:
+The launcher uses the installed daemon binary and config:
 
 ```bash
-BLOOMERY_BIN="/home/brice/bloomery/target/release/bloomery-daemon"
+BLOOMERY_BIN="/home/brice/.local/share/bloomery/bin/bloomery-daemon"
 BLOOMERY_CONFIG="/home/brice/.config/bloomery/daemon.toml"
 BLOOMERY_LOG="/tmp/bloomery-daemon.log"
 BLOOMERY_PORT=8181
-
-bloomery_port_open() {
-  timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BLOOMERY_PORT" 2>/dev/null
-}
-
-# after Basalt is started or confirmed already running:
-if ! bloomery_port_open && [ -x "$BLOOMERY_BIN" ]; then
-  "$BLOOMERY_BIN" --config "$BLOOMERY_CONFIG" >>"$BLOOMERY_LOG" 2>&1 &
-  BLOOMERY_PID=$!
-fi
-
-# in cleanup, after Hermes has exited:
-if [ -n "$BLOOMERY_PID" ]; then
-  kill -TERM "$BLOOMERY_PID" 2>/dev/null
-fi
 ```
 
 Wait for Basalt on 8081 before expecting Hermes chat to succeed. Bloomery
 holds a chat request during a swap, then forwards it once Basalt is back.
+
+## Live result on the RTX 5080 (Dec 23, 2026)
+
+These results are recorded in
+[the evidence note](superpowers/evidence/2026-12-23-gpu-swap-live.md).
+
+`bloomery-swap` with default settings stopped Basalt, generated an image
+in ComfyUI, stopped ComfyUI, and restored Basalt in 15.2 seconds.
+
+The Hermes basalt profile points at `http://127.0.0.1:8181/v1`. Chat
+through bloomery reached Basalt. Hermes called `generate_image` through
+`bloomery-swap --mcp` and an image swap completed in about 27 seconds,
+with Basalt restored afterward.
+
+Streaming through the passthrough closes after `data: [DONE]`, including
+plain curl over HTTP/1.1.
+
+Installed binaries:
+
+* `/home/brice/.local/share/bloomery/bin/bloomery-daemon`
+* `/home/brice/.local/share/bloomery/bin/bloomery-swap`
+
+Installed daemon config: `/home/brice/.config/bloomery/daemon.toml` with
+`data_dir = "/home/brice/.local/share/bloomery/data"`, port 8181, and
+passthrough to `http://127.0.0.1:8081/v1` for `Qwen4-35B-A3B`.
+
+The Hermes basalt profile MCP entry:
+
+```yaml
+mcp_servers:
+  bloomery_swap:
+    command: /home/brice/.local/share/bloomery/bin/bloomery-swap
+    args:
+      - --mcp
+```

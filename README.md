@@ -123,11 +123,13 @@ semantic store, appliance boot) is not built. See
   (`GET /v1/models`, `POST /v1/chat/completions`). When `[passthrough]` is
   enabled, those two routes for the configured Basalt model are forwarded
   to Basalt unchanged, including streaming SSE. See
-  [GPU swap and Basalt passthrough](docs/gpu-swap.md).
+  [GPU swap and Basalt passthrough](docs/gpu-swap.md) and
+  [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` stops Basalt, runs
   ComfyUI, restores Basalt, and prints the image path. The supervisor runs
   outside Basalt. Hermes can call the same binary as a CLI or as
-  `bloomery-swap --mcp`.
+  `bloomery-swap --mcp`. The GPU swap tool and Basalt passthrough were
+  live-verified on the RTX 5080 on Dec 23, 2026.
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every
   admission, decision, paging op, refusal and degradation is a line in it, and
   every row carries its writer's wall-clock stamp (`epoch_ms`) so a row can be
@@ -540,6 +542,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Documents
 
 * [GPU swap and Basalt passthrough](docs/gpu-swap.md), agent command, Hermes profile, launcher notes
+* [GPU swap live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md), RTX 5080 run on Dec 23, 2026
 * [Design spec](docs/superpowers/specs/2026-08-14-bloomery-design.md), mission, laws, architecture, phases
 * [Kill gates G1–G4](docs/gates.md), pre-registered, frozen before any instrument existed
 * [G4 codec-landing protocol](docs/superpowers/evidence/2026-08-15-g4-protocol.md), pre-registered before the codec-gate instrument existed
