@@ -154,12 +154,12 @@ fn main() {
                     serde_json::json!({
                         "images": paths,
                         "restored_basalt": false,
-                        "error": "ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
+                        "error": "ComfyUI is still running and holding the GPU; the inference engine was not restored. Close ComfyUI and the engine will be restored."
                     })
                 );
             }
             eprintln!(
-                "bloomery-swap: ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
+                "bloomery-swap: ComfyUI is still running and holding the GPU; the inference engine was not restored. Close ComfyUI and the engine will be restored."
             );
             std::process::exit(1);
         }

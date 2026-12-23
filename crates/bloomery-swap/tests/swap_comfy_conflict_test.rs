@@ -124,12 +124,28 @@ fn does_not_restart_basalt_while_user_comfy_holds_the_gpu() {
         text.contains("ComfyUI is still running"),
         "conflict must be reported clearly: {text}"
     );
+    assert!(
+        text.contains("the inference engine was not restored"),
+        "conflict must say the engine was not restored: {text}"
+    );
+    assert!(
+        text.contains("Close ComfyUI and the engine will be restored"),
+        "conflict must say the engine returns after ComfyUI closes: {text}"
+    );
+    assert!(
+        !text.contains("Basalt was not restarted"),
+        "conflict must not name only Basalt: {text}"
+    );
     let mcp = bloomery_swap::mcp::error_result(&err);
     assert_eq!(mcp["isError"], true);
     let body = mcp["content"][0]["text"].as_str().expect("mcp text");
     assert!(
         body.contains("ComfyUI is still running"),
         "MCP must keep the conflict report: {body}"
+    );
+    assert!(
+        body.contains("the inference engine was not restored"),
+        "MCP conflict must say the engine was not restored: {body}"
     );
     assert!(
         body.contains("/tmp/out.png"),

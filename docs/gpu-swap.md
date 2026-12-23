@@ -11,6 +11,9 @@ Bloomery's daemon can sit in front of the chosen engine. Hermes then talks to
 forwarded to that engine unchanged. If a swap holds the GPU lock, those
 requests wait until the engine is back.
 
+Agents that need to pick up this tool can follow the
+[GPU swap skill](../skills/gpu-swap/SKILL.md).
+
 ## Agent command
 
 ```bash

@@ -117,7 +117,7 @@ pub fn serve_stdio(cfg: SwapConfig) -> i32 {
             "tools/list" => json!({
                 "tools": [{
                     "name": "generate_image",
-                    "description": "Swap the GPU from Basalt to ComfyUI, generate one or more images, then restore Basalt.",
+                    "description": "Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate one or more images, then restore that engine.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
