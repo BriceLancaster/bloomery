@@ -61,6 +61,10 @@ impl PassthroughConfig {
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         match (method, parts.as_slice()) {
             ("GET", ["v1", "models"]) => true,
+            ("GET", ["health"])
+            | ("GET", ["props"])
+            | ("GET", ["slots"])
+            | ("GET", ["metrics"]) => true,
             ("POST", ["v1", "chat", "completions"]) => request_model(body)
                 .map(|model| model == self.model)
                 .unwrap_or(false),
@@ -164,7 +168,13 @@ fn parse_base_url(url: &str) -> Result<(String, u16, String), String> {
 }
 
 fn join_path(prefix: &str, path: &str) -> String {
-    if prefix.is_empty() || (path.starts_with("/v1") && prefix == "/v1") {
+    // Basalt serves /health, /props, and similar read endpoints at the
+    // origin root. The configured base_url usually ends in /v1, which
+    // must not be prepended to those paths.
+    if !path.starts_with("/v1") {
+        return path.to_string();
+    }
+    if prefix.is_empty() || prefix == "/v1" {
         path.to_string()
     } else {
         format!("{prefix}{path}")

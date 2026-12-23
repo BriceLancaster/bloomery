@@ -139,14 +139,14 @@ impl Host for LiveHost {
     }
 
     fn wait_comfy_ready(&mut self) -> Result<(), SwapError> {
-        comfy::wait_ready(&self.cfg)
+        comfy::wait_ready(&self.cfg, self.abort.as_ref())
     }
 
     fn generate(&mut self, prompt: &str) -> Result<PathBuf, SwapError> {
         if self.abort.load(Ordering::SeqCst) {
             return Err(SwapError::Interrupted);
         }
-        comfy::generate_image(&self.cfg, prompt)
+        comfy::generate_image(&self.cfg, prompt, self.abort.as_ref())
     }
 
     fn used_vram_bytes(&mut self) -> Option<u64> {

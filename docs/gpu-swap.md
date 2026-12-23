@@ -114,6 +114,10 @@ after the process that restored it exits. Closing `bloomery-swap --mcp` or
 its process tree does not stop that restored Basalt. A later swap still
 finds Basalt by its listen port and can stop it.
 
+A cancel during ComfyUI generation, including an MCP
+`notifications/cancelled` for `generate_image`, interrupts the in-flight
+prompt and then restores Basalt if the swap owes a restore.
+
 `bloomery-swap` does not stop a ComfyUI process it did not start. If that
 ComfyUI is still running after generation, Basalt is left stopped and the
 swap reports the conflict. The generate_image result still includes the
@@ -147,6 +151,15 @@ is copied as it arrives, and the passthrough finishes the client response
 when Basalt finishes the stream. After that response ends, the daemon closes
 the client connection, including HTTP/1.1 keep-alive clients. Other bloomery
 model names keep the existing pager path.
+
+Basalt also answers read endpoints at the origin root. With passthrough
+enabled, bloomery forwards `GET /health`, `GET /props`, `GET /slots`, and
+`GET /metrics` to Basalt. Those paths are sent to Basalt's host root, not
+under `/v1`. Bloomery keeps its own routes, including `GET /status`.
+
+Held chats waiting for a swap, and chats forwarded to Basalt, run off the
+daemon HTTP workers. Later requests such as `GET /status` still get a
+worker. Basalt itself still handles one request at a time.
 
 Start:
 

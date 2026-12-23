@@ -35,7 +35,16 @@ use crate::task::TaskRegistry;
 /// Task 14 brief). Four workers are enough to keep the accept queue and a
 /// slow client from blocking every other connection while every actual
 /// pager call still runs one at a time, serialized by the `Mutex`.
+/// Passthrough holds and Basalt forwards run off these workers so a swap
+/// cannot stall later daemon requests. Basalt itself still sees one
+/// forwarded request at a time.
 const WORKER_COUNT: usize = 4;
+
+#[derive(Clone)]
+struct PassthroughRuntime {
+    cfg: PassthroughConfig,
+    gate: Arc<Mutex<()>>,
+}
 
 /// Cap on a request body's size. 1 MiB is generous for this API (the
 /// largest legitimate body is an `infer` prompt, and the pager's own
@@ -209,6 +218,10 @@ fn serve_inner<S: Substrate + Send + 'static>(
     memory: Option<Arc<MemoryContext>>,
     passthrough: Option<PassthroughConfig>,
 ) -> (u16, ServerHandle) {
+    let passthrough = passthrough.map(|cfg| PassthroughRuntime {
+        cfg,
+        gate: Arc::new(Mutex::new(())),
+    });
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("bloomery-daemon: failed to bind 127.0.0.1:{port}: {e}"));
     let bound_port = server
@@ -231,7 +244,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
     let (restore_stop, restore_watch) = if let Some(cfg) = &passthrough {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let lock_path = cfg.lock_path.clone();
+        let lock_path = cfg.cfg.lock_path.clone();
         let watch = std::thread::spawn(move || {
             let swap_cfg = bloomery_swap::SwapConfig::load(None).unwrap_or_default();
             while !stop_flag.load(Ordering::SeqCst) {
@@ -303,7 +316,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
     registry: &Arc<TaskRegistry>,
     swap: Option<&Arc<SwapContext>>,
     memory: Option<&Arc<MemoryContext>>,
-    passthrough: Option<&PassthroughConfig>,
+    passthrough: Option<&PassthroughRuntime>,
 ) {
     loop {
         let mut request = match server.recv() {
@@ -327,10 +340,17 @@ fn worker_loop<S: Substrate + Send + 'static>(
             .map(|h| h.value.as_str().to_string());
         match read_request(&mut request) {
             Ok((method, segments, body)) => {
-                if let Some(cfg) = passthrough {
-                    if cfg.should_forward(&method, &segments, &body) {
+                if let Some(runtime) = passthrough {
+                    if runtime.cfg.should_forward(&method, &segments, &body) {
                         let path = format!("/{}", segments.join("/"));
-                        cfg.forward(request, &method, &path, &body);
+                        let runtime = runtime.clone();
+                        std::thread::spawn(move || {
+                            let _guard = runtime
+                                .gate
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            runtime.cfg.forward(request, &method, &path, &body);
+                        });
                         continue;
                     }
                 }

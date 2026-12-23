@@ -122,18 +122,23 @@ semantic store, appliance boot) is not built. See
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). When `[passthrough]` is
   enabled, those two routes for the configured Basalt model are forwarded
-  to Basalt unchanged, including streaming SSE. See
+  to Basalt unchanged, including streaming SSE. Basalt read endpoints
+  `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are
+  forwarded as well. Bloomery keeps its own routes, including `GET /status`.
+  Held or forwarded Basalt chats do not occupy the daemon HTTP workers. See
   [GPU swap and Basalt passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
   chat, stops Basalt, runs ComfyUI, restores Basalt, and prints the image
   path. The supervisor runs outside Basalt. Restored Basalt keeps running
   if the swap process or the MCP server exits. If the swap dies after
-  stopping Basalt, the restore journal brings Basalt back. A ComfyUI the
-  user opened is left running, and Basalt is not restarted while that
-  ComfyUI still holds the GPU. Hermes can call the same binary as a CLI or
-  as `bloomery-swap --mcp`. The GPU swap tool and Basalt passthrough were
-  live-verified on the RTX 5080 on Dec 23, 2026.
+  stopping Basalt, the restore journal brings Basalt back. A cancel during
+  ComfyUI generation interrupts that prompt and restores Basalt when the
+  swap owes a restore. A ComfyUI the user opened is left running, and
+  Basalt is not restarted while that ComfyUI still holds the GPU. Hermes
+  can call the same binary as a CLI or as `bloomery-swap --mcp`. The GPU
+  swap tool and Basalt passthrough were live-verified on the RTX 5080 on
+  Dec 23, 2026.
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every
   admission, decision, paging op, refusal and degradation is a line in it, and
   every row carries its writer's wall-clock stamp (`epoch_ms`) so a row can be
