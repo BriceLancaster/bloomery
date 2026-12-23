@@ -209,6 +209,19 @@ pub enum ModelSpec {
         /// that model at all.
         #[serde(default)]
         g5_probe: bool,
+        /// Basalt binary for this pack. Absent -> `[basalt].bin`.
+        #[serde(default)]
+        basalt_bin: Option<PathBuf>,
+        /// Basalt `--kv` format for this pack. Absent -> `[basalt].kv`.
+        #[serde(default)]
+        kv: Option<String>,
+        /// Basalt `--max-context` for this pack. Absent -> `[basalt].max_context`.
+        #[serde(default)]
+        max_context: Option<u32>,
+        /// Basalt conversation cache size. Native paging keeps this at 0
+        /// so bloomery owns suspend and resume.
+        #[serde(default)]
+        conversation_cache_mib: Option<u64>,
     },
 }
 
@@ -346,6 +359,87 @@ impl ModelSpec {
             Self::Tuned { g5_probe, .. } => *g5_probe,
         }
     }
+
+    pub fn basalt_bin(&self) -> Option<&Path> {
+        match self {
+            Self::Path(_) => None,
+            Self::Tuned { basalt_bin, .. } => basalt_bin.as_deref(),
+        }
+    }
+
+    pub fn kv(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Tuned { kv, .. } => kv.as_deref(),
+        }
+    }
+
+    pub fn max_context(&self) -> Option<u32> {
+        match self {
+            Self::Path(_) => None,
+            Self::Tuned { max_context, .. } => *max_context,
+        }
+    }
+
+    pub fn conversation_cache_mib(&self) -> Option<u64> {
+        match self {
+            Self::Path(_) => None,
+            Self::Tuned {
+                conversation_cache_mib,
+                ..
+            } => *conversation_cache_mib,
+        }
+    }
+}
+
+/// Native Basalt process settings. Dark defaults keep conversation cache off.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BasaltDaemonConfig {
+    #[serde(default = "default_basalt_bin")]
+    pub bin: PathBuf,
+    /// Attach to a running server instead of spawning. Tests use this.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default = "default_basalt_host")]
+    pub host: String,
+    #[serde(default = "default_basalt_port")]
+    pub port: u16,
+    #[serde(default = "default_basalt_kv")]
+    pub kv: String,
+    #[serde(default = "default_basalt_max_context")]
+    pub max_context: u32,
+    #[serde(default)]
+    pub conversation_cache_mib: u64,
+}
+
+impl Default for BasaltDaemonConfig {
+    fn default() -> Self {
+        Self {
+            bin: default_basalt_bin(),
+            base_url: None,
+            host: default_basalt_host(),
+            port: default_basalt_port(),
+            kv: default_basalt_kv(),
+            max_context: default_basalt_max_context(),
+            conversation_cache_mib: 0,
+        }
+    }
+}
+
+fn default_basalt_bin() -> PathBuf {
+    PathBuf::from("basalt")
+}
+fn default_basalt_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_basalt_port() -> u16 {
+    8082
+}
+fn default_basalt_kv() -> String {
+    "int8".into()
+}
+fn default_basalt_max_context() -> u32 {
+    8192
 }
 
 fn default_port() -> u16 {
@@ -546,6 +640,9 @@ pub struct Config {
     /// `/v1` behavior is unchanged until an operator opts in.
     #[serde(default)]
     pub passthrough: crate::passthrough::PassthroughConfig,
+    /// Native Basalt substrate settings for `.basalt` packs in `[models]`.
+    #[serde(default)]
+    pub basalt: BasaltDaemonConfig,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

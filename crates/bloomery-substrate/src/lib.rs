@@ -25,6 +25,8 @@
 //! failure, never a model failure (project law 4). The `contract` module
 //! turns that into a first-class, catchable error via `enforce_contract`.
 
+#[cfg(feature = "basalt")]
+pub mod basalt;
 pub mod contract;
 pub mod fake;
 #[cfg(feature = "llama")]

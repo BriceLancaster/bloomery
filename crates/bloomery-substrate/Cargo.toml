@@ -14,6 +14,9 @@ llama = ["dep:llama-cpp-2", "dep:self_cell"]
 # Vulkan offload for the llama backend. Forwards to the crate's own
 # `vulkan` feature (llama-cpp-2 0.1.154: `vulkan = ["llama-cpp-sys-2/vulkan"]`).
 vulkan = ["llama-cpp-2?/vulkan"]
+# Native Basalt HTTP substrate. Off by default so the workspace stays
+# GPU-free; the implementation talks to `/v1/native/*` and needs no CUDA.
+basalt = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 # Pinned exactly: the D1 decision record (docs/priorart/2026-08-14-phase0-priorart.md)
@@ -21,3 +24,12 @@ vulkan = ["llama-cpp-2?/vulkan"]
 llama-cpp-2 = { version = "=0.1.154", optional = true }
 # Lets a model own the contexts borrowed from it without `unsafe` or leaks.
 self_cell = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+serde_json = { version = "1" }
+
+[[test]]
+name = "basalt_fake_test"
+required-features = ["basalt"]

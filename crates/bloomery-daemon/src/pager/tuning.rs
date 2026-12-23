@@ -156,6 +156,32 @@ impl<S: Substrate> crate::pager::Pager<S> {
     /// `ModelSpec::kv_per_token_bytes()` in alongside `set_model_tuning`.
     /// `None` means no override — the GGUF-derived value, unchanged.
     /// `UnknownModel` if `model` was never registered.
+    /// Replaces the GGUF-formula KV charge and recurrent-state charge with
+    /// numbers measured from Basalt `/v1/native/geometry`.
+    ///
+    /// A declared `kv_per_token_bytes` override still wins through
+    /// [`ModelEntry::effective_kv_per_token`]. `kv_bytes_per_token == 0` is
+    /// refused: that would skip the VRAM term of the window law.
+    pub fn apply_measured_geometry(
+        &mut self,
+        model: &str,
+        kv_bytes_per_token: u64,
+        running_bytes: u64,
+    ) -> Result<(), PagerError> {
+        if kv_bytes_per_token == 0 {
+            return Err(PagerError::Substrate(format!(
+                "model {model}: measured kv_bytes_per_token is 0"
+            )));
+        }
+        let entry = self
+            .models
+            .get_mut(model)
+            .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?;
+        entry.kv_per_token = kv_bytes_per_token;
+        entry.meta.recurrent_state_bytes = running_bytes;
+        Ok(())
+    }
+
     pub fn set_kv_per_token_bytes(
         &mut self,
         model: &str,

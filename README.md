@@ -120,7 +120,10 @@ semantic store, appliance boot) is not built. See
   `/suspend`, `/resume`, `DELETE /agents/{id}`, `/models/{m}/unload`, `/models/{m}/bless`,
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
-  (`GET /v1/models`, `POST /v1/chat/completions`). When `[passthrough]` is
+  (`GET /v1/models`, `POST /v1/chat/completions`). A `.basalt` pack can
+  also sit in `[models]` and load through the native Basalt substrate
+  (`--features basalt`), with KV suspend and resume owned by the pager.
+  When `[passthrough]` is
   enabled, those two routes for the configured model are forwarded
   to Basalt, llama.cpp, or Ollama unchanged, including streaming SSE.
   Basalt and llama.cpp read endpoints
@@ -434,7 +437,9 @@ Limits after Phase 2a, all known and none hidden:
 ## Quick start
 
 Needs a Rust toolchain, a llama.cpp-capable GPU stack, and a `.gguf` on disk.
-Everything except the `llama` feature builds and tests GPU-free.
+A native `.basalt` boot needs `--features basalt` and a Basalt server that
+speaks `/v1/native/*`. Everything except the `llama` feature builds and tests
+GPU-free.
 
 ```toml
 # bloomery.toml
@@ -474,6 +479,23 @@ path = "/mnt/extra/ollama-models/blobs/sha256-f5f1dd89…"
 n_gpu_layers = 28          # optional; omitted = full offload
 weights_vram_mib = 11264   # optional; omitted = charge full weights
 
+# Native Basalt pack. Build with `--features basalt`. The pager loads the
+# pack, pages KV through `/v1/native/sessions`, and charges VRAM from
+# `/v1/native/geometry` unless `kv_per_token_bytes` is declared.
+[models.qwen4]
+path = "/models/Qwen4-35B-A3B-abliterated-NVFP4.basalt"
+kv = "int8"
+max_context = 65536
+conversation_cache_mib = 0
+weights_vram_mib = 12288
+
+[basalt]
+bin = "basalt"
+port = 8082
+kv = "int8"
+max_context = 65536
+conversation_cache_mib = 0
+
 [tier]
 name = "enthusiast-16gb"
 emulated = false                   # false = these numbers came off real hardware
@@ -485,6 +507,7 @@ python = "python3"
 
 ```bash
 cargo build --release --features llama,vulkan -p bloomery-daemon
+cargo build --release --features basalt -p bloomery-daemon
 target/release/bloomery-daemon --config bloomery.toml
 
 curl -s localhost:8181/status
@@ -546,7 +569,7 @@ daemon and no GPU.
 | crate | what it owns |
 |---|---|
 | `bloomery-core` | GGUF parsing, window law, residency planner, budgets, profiles, journal |
-| `bloomery-substrate` | the `Substrate` trait, a fake for tests, and the llama.cpp backend |
+| `bloomery-substrate` | the `Substrate` trait, a fake for tests, the llama.cpp backend, and the native Basalt backend |
 | `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST, inference passthrough |
 | `bloomery-swap` | GPU handoff from Basalt, llama.cpp, or Ollama to ComfyUI and back, CLI and stdio MCP |
 | `bloomery-bench` | the G2 instrument: switch driver + pure report |

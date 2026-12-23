@@ -55,6 +55,8 @@ pub enum GgufError {
     UnsupportedVersion(u32),
     MissingKey(String),
     Io(std::io::Error),
+    /// A `.basalt` pack that could not be read as paging geometry.
+    Basalt(String),
 }
 
 impl fmt::Display for GgufError {
@@ -64,6 +66,7 @@ impl fmt::Display for GgufError {
             GgufError::UnsupportedVersion(v) => write!(f, "unsupported GGUF version: {v}"),
             GgufError::MissingKey(k) => write!(f, "missing GGUF key: {k}"),
             GgufError::Io(e) => write!(f, "GGUF I/O error: {e}"),
+            GgufError::Basalt(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -89,7 +92,7 @@ impl From<std::io::Error> for GgufError {
 /// parser needs lives inside array values, so elements are read only far
 /// enough to skip past them correctly.
 #[derive(Debug, Clone, PartialEq)]
-enum GgufValue {
+pub(crate) enum GgufValue {
     U8(u8),
     I8(i8),
     U16(u16),
@@ -428,21 +431,31 @@ pub fn parse_gguf_meta(path: &Path) -> Result<GgufMeta, GgufError> {
     check_len_bound(kv_count, file_len)?;
 
     let kvs = read_kv_map(&mut reader, kv_count, file_len)?;
+    meta_from_kvs(&kvs, file_len)
+}
 
-    let arch = lookup_string(&kvs, "general.architecture")?;
-    let block_count = lookup_u32(&kvs, &format!("{arch}.block_count"))?;
+/// Builds paging geometry from a GGUF-style key/value map.
+///
+/// Shared by the GGUF reader and the `.basalt` pack reader: a pack stores
+/// the same source keys in `meta.gguf_kv`.
+pub(crate) fn meta_from_kvs(
+    kvs: &HashMap<String, GgufValue>,
+    weights_bytes: u64,
+) -> Result<GgufMeta, GgufError> {
+    let arch = lookup_string(kvs, "general.architecture")?;
+    let block_count = lookup_u32(kvs, &format!("{arch}.block_count"))?;
     // R6 first: every layer count below is derived from the serving count.
-    let layers = resolve_serving_block_count(&kvs, &arch, block_count)?;
-    let kv_heads = lookup_u32(&kvs, &format!("{arch}.attention.head_count_kv"))?;
-    let head_dim = resolve_head_dim(&kvs, &arch)?;
-    let training_ctx = lookup_u32(&kvs, &format!("{arch}.context_length"))?;
+    let layers = resolve_serving_block_count(kvs, &arch, block_count)?;
+    let kv_heads = lookup_u32(kvs, &format!("{arch}.attention.head_count_kv"))?;
+    let head_dim = resolve_head_dim(kvs, &arch)?;
+    let training_ctx = lookup_u32(kvs, &format!("{arch}.context_length"))?;
     // R9: the stated V width, verbatim. `None` when the key is absent — the
     // dense identity downstream, never 0.
-    let value_length = lookup_u32_opt(&kvs, &format!("{arch}.attention.value_length"))?;
+    let value_length = lookup_u32_opt(kvs, &format!("{arch}.attention.value_length"))?;
 
-    let attention_layers = resolve_attention_layers(&kvs, &arch, layers)?;
+    let attention_layers = resolve_attention_layers(kvs, &arch, layers)?;
     let recurrent_state_bytes =
-        resolve_recurrent_state_bytes(&kvs, &arch, layers.saturating_sub(attention_layers))?;
+        resolve_recurrent_state_bytes(kvs, &arch, layers.saturating_sub(attention_layers))?;
 
     Ok(GgufMeta {
         arch,
@@ -451,8 +464,31 @@ pub fn parse_gguf_meta(path: &Path) -> Result<GgufMeta, GgufError> {
         kv_heads,
         head_dim,
         training_ctx,
-        weights_bytes: file_len,
+        weights_bytes,
         value_length,
         recurrent_state_bytes,
     })
+}
+
+/// True when `path` starts with the `.basalt` pack magic `BASALTMF`.
+pub fn is_basalt_pack(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && &magic == b"BASALTMF"
+}
+
+/// Parses paging geometry from a GGUF file or a `.basalt` pack.
+///
+/// `.basalt` packs are detected by magic `BASALTMF` and read through
+/// [`crate::basalt::parse_basalt_meta`]. The f16 GGUF KV formula is not a
+/// Basalt charge: callers that page a pack must replace `kv_per_token` with
+/// `/v1/native/geometry` or a declared override.
+pub fn parse_model_meta(path: &Path) -> Result<GgufMeta, GgufError> {
+    if is_basalt_pack(path) {
+        crate::basalt::parse_basalt_meta(path)
+    } else {
+        parse_gguf_meta(path)
+    }
 }
