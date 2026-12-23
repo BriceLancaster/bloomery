@@ -763,7 +763,12 @@ envelope = "v5"
     assert_eq!(lens.lens_name(), "bloomery-task-envelope-v5");
     assert!(lens.think_preseed() && lens.action_stop() && lens.grant_line());
     assert!(lens.done_declares());
-    for other in [EnvelopeLens::V1, EnvelopeLens::V2, EnvelopeLens::V3, EnvelopeLens::V4] {
+    for other in [
+        EnvelopeLens::V1,
+        EnvelopeLens::V2,
+        EnvelopeLens::V3,
+        EnvelopeLens::V4,
+    ] {
         assert!(!other.done_declares(), "{other:?}");
     }
 }

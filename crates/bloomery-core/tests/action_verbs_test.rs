@@ -145,7 +145,9 @@ fn done_unknown_attribute_values_are_kept_verbatim_never_an_error() {
     ))
     .unwrap();
     match a {
-        Action::Done { outcome, reason, .. } => {
+        Action::Done {
+            outcome, reason, ..
+        } => {
             assert_eq!(outcome.as_deref(), Some("banana"));
             assert_eq!(reason.as_deref(), Some("because"));
         }

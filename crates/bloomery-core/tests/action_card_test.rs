@@ -103,6 +103,8 @@ fn summary_done_card_is_byte_identical_to_the_pre_v5_output() {
         verb_card(PatchCodec::SearchReplace),
         verb_card_for(PatchCodec::SearchReplace, true, DoneCard::Summary)
     );
-    assert!(verb_card_for(PatchCodec::WholeFile, false, DoneCard::Summary)
-        .contains("fixed the failing test"));
+    assert!(
+        verb_card_for(PatchCodec::WholeFile, false, DoneCard::Summary)
+            .contains("fixed the failing test")
+    );
 }
