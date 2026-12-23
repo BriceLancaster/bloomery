@@ -137,11 +137,16 @@ semantic store, appliance boot) is not built. See
 
 Limits after Phase 2a, all known and none hidden:
 
-* **The VRAM budget is a static boot-time read.** The pager subtracts its own
-  weights and contexts from that number (reservation accounting) and never
-  re-reads the driver, so VRAM another process allocates after boot is
-  invisible to it. Deliberate: a live read already excludes what the pager
-  allocated, and subtracting residents from it would double-count.
+* **The VRAM budget is a static boot-time read.** Free VRAM is still a
+  one-shot sample taken at boot. The pager subtracts its own weights and
+  contexts from that number (reservation accounting) and never re-reads
+  driver free, because a live free read already excludes what the pager
+  allocated and subtracting residents from it would double-count. Driver
+  used is sampled at admission, and only there, to compute the external
+  residual (`used` minus the bytes bloomery has already charged). A missing
+  or self-contradictory used sample stays unmeasured (`None`, never zero)
+  and caps residency at one agent. A measured residual that does not fit
+  beside the current charges refuses with the arithmetic.
 * **Weights are charged but never evicted.** They spend from the same budget
   KV does, so residency planning is honest about them; nothing, however,
   unloads a model automatically to make room. `POST /models/{m}/unload` is the
@@ -211,14 +216,13 @@ Limits after Phase 2a, all known and none hidden:
   [pre-registration](docs/superpowers/evidence/2026-08-29-flywheel7-preregistration.md) ·
   [training](docs/superpowers/evidence/2026-08-29-flywheel7-training.md) ·
   [battery](docs/superpowers/evidence/2026-08-29-flywheel7-battery.md).
-* **A VRAM-bound window is un-placeable by exactly that reservation.** The
-  window law subtracts `weights` and `overhead_mib` from free VRAM, but not
-  `ctx_overhead_mib`; placement charges it. So an agent whose window is bound
-  by VRAM (rather than by `window_cap`, the training context, or a measured
-  ceiling) is sized to fill the budget and then reserves more than it, a
-  permanent, safe refusal with nothing allocated, and no recovery but a smaller
-  window or a smaller reservation. Fixing it properly means changing the window
-  law itself; it is [carried debt](docs/CARRIED-DEBT.md), not a surprise.
+* **The window law subtracts `ctx_overhead_mib`, and is still blind to a
+  resident sibling.** `usable_window` subtracts weights, `overhead_mib`, and
+  `ctx_overhead_mib` from free VRAM, matching what placement charges for a
+  first, otherwise-alone agent. The window law is blind to a resident
+  sibling: it still sizes an agent as if it were alone. The 2026-09-01
+  placement-time downsize stays rejected. The remaining sibling-blindness
+  is [carried debt](docs/CARRIED-DEBT.md), not a surprise.
 * **The VRAM probe is `nvidia-smi`-only.** Anywhere else it reports
   *unmeasured* (`None`, never zero) and residency falls back to a cap of one
   resident agent, journaled as a degradation.

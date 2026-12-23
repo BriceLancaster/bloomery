@@ -1891,7 +1891,13 @@ requested context window; still unaddressed, unchanged by this turn.
 
 - **Static VRAM budget convention**: the pager's `free_vram` closure is
   a boot-time budget, never a live driver read (live free already
-  excludes allocated contexts → double-count).
+  excludes allocated contexts → double-count). See the external
+  used-sample ruling below.
+- **External used-sample (2026-12-21):** a live `memory.used` read is allowed
+  at admission and only there. `external = used - charged`, or `None` when
+  the sample is missing or `used < charged`. `None` degrades like an
+  unmeasured free budget. This does not replace the boot-time free budget
+  and is never subtracted from it.
 - **Anti-ratchet**: self-measured (POST) profiles never clamp geometry
   via `measured_ceiling`; external profiles do.
 - **`SendLlama`**: the `unsafe impl Send` lives in the daemon beside
