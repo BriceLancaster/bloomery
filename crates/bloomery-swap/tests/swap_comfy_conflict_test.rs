@@ -99,8 +99,10 @@ fn policy() -> SwapPolicy {
 fn does_not_restart_basalt_while_user_comfy_holds_the_gpu() {
     let mut host = FakeHost::basalt_and_user_comfy();
     let err = run_swap(&mut host, &["keep comfy".into()], &policy()).expect_err("conflict");
-    match err {
-        SwapError::ComfyConflict => {}
+    match &err {
+        SwapError::ComfyConflict { images } => {
+            assert_eq!(images, &vec![PathBuf::from("/tmp/out.png")]);
+        }
         other => panic!("expected ComfyUI conflict, got {other}"),
     }
     assert!(
@@ -121,5 +123,16 @@ fn does_not_restart_basalt_while_user_comfy_holds_the_gpu() {
     assert!(
         text.contains("ComfyUI is still running"),
         "conflict must be reported clearly: {text}"
+    );
+    let mcp = bloomery_swap::mcp::error_result(&err);
+    assert_eq!(mcp["isError"], true);
+    let body = mcp["content"][0]["text"].as_str().expect("mcp text");
+    assert!(
+        body.contains("ComfyUI is still running"),
+        "MCP must keep the conflict report: {body}"
+    );
+    assert!(
+        body.contains("/tmp/out.png"),
+        "MCP must still return the generated image path: {body}"
     );
 }

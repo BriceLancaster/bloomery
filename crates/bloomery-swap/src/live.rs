@@ -6,7 +6,7 @@ use crate::host::Host;
 use crate::http;
 use crate::journal::{clear_journal, journal_path_for, write_journal, RestoreJournal};
 use crate::proc;
-use crate::recover::process_starttime;
+use crate::recover::{process_starttime, record_watchdog, watchdog_running};
 use bloomery_core::vram::{process_vram_bytes, used_vram_bytes};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -20,7 +20,6 @@ pub struct LiveHost {
     cfg: SwapConfig,
     abort: Arc<AtomicBool>,
     comfy_child: Option<Child>,
-    watchdog_spawned: bool,
 }
 
 impl LiveHost {
@@ -29,7 +28,6 @@ impl LiveHost {
             cfg,
             abort,
             comfy_child: None,
-            watchdog_spawned: false,
         }
     }
 
@@ -181,10 +179,7 @@ impl Host for LiveHost {
         let path = journal_path_for(&self.cfg);
         let journal = RestoreJournal::from_config(&self.cfg, true, started_comfy);
         write_journal(&path, &journal)?;
-        if !self.watchdog_spawned {
-            spawn_restore_watchdog(&path)?;
-            self.watchdog_spawned = true;
-        }
+        spawn_restore_watchdog(&path)?;
         Ok(())
     }
 
@@ -193,12 +188,32 @@ impl Host for LiveHost {
     }
 }
 
-fn spawn_restore_watchdog(journal: &std::path::Path) -> Result<(), SwapError> {
+fn wait_for_starttime(pid: u32) -> Option<String> {
+    for _ in 0..20 {
+        if let Some(starttime) = process_starttime(pid) {
+            return Some(starttime);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+pub fn spawn_restore_watchdog(journal: &std::path::Path) -> Result<(), SwapError> {
     let exe = std::env::current_exe()
         .map_err(|e| SwapError::Io(format!("could not find bloomery-swap binary: {e}")))?;
+    spawn_restore_watchdog_with(&exe, journal)
+}
+
+pub fn spawn_restore_watchdog_with(
+    exe: &std::path::Path,
+    journal: &std::path::Path,
+) -> Result<(), SwapError> {
+    if watchdog_running(journal) {
+        return Ok(());
+    }
     let pid = std::process::id();
     let starttime = process_starttime(pid).unwrap_or_else(|| "0".into());
-    Command::new(exe)
+    let child = Command::new(exe)
         .arg("--watch-restore")
         .arg(journal)
         .arg(pid.to_string())
@@ -209,6 +224,13 @@ fn spawn_restore_watchdog(journal: &std::path::Path) -> Result<(), SwapError> {
         .process_group(0)
         .spawn()
         .map_err(|e| SwapError::Host(format!("start restore watchdog: {e}")))?;
+    let watch_pid = child.id();
+    let watch_start = wait_for_starttime(watch_pid).unwrap_or_else(|| "0".into());
+    record_watchdog(journal, watch_pid, &watch_start)?;
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
     Ok(())
 }
 

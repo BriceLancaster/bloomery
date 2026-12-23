@@ -1,7 +1,10 @@
 use bloomery_swap::chats::established_in_table;
 use bloomery_swap::journal::{journal_path_for, write_journal, RestoreJournal};
+use bloomery_swap::live::spawn_restore_watchdog_with;
 use bloomery_swap::lock::restore_path;
-use bloomery_swap::recover::{process_starttime, recover_abandoned};
+use bloomery_swap::recover::{
+    process_starttime, recover_abandoned, watchdog_pid_path, watchdog_running,
+};
 use bloomery_swap::SwapConfig;
 use std::fs;
 use std::io::{Read, Write};
@@ -135,6 +138,33 @@ fn watchdog_restores_basalt_after_the_swap_process_is_killed() {
     let _ = parent.wait();
     wait_port(basalt_port, true);
     let _ = watchdog.wait();
+}
+
+#[test]
+fn watchdog_exits_when_the_restore_journal_is_cleared() {
+    let dir = tempfile_dir("watch-clear");
+    let basalt_port = free_port();
+    let comfy_port = free_port();
+    let cfg = test_cfg(&dir, basalt_port, comfy_port);
+    write_owed_restore(&cfg, true, false);
+    let journal = journal_path_for(&cfg);
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_bloomery-swap"));
+    spawn_restore_watchdog_with(&bin, &journal).expect("spawn watchdog");
+    assert!(watchdog_running(&journal), "watchdog should be recorded");
+    let first = fs::read_to_string(watchdog_pid_path(&journal)).unwrap();
+    spawn_restore_watchdog_with(&bin, &journal).expect("second spawn");
+    let second = fs::read_to_string(watchdog_pid_path(&journal)).unwrap();
+    assert_eq!(first, second, "must not stack a second idle watchdog");
+
+    fs::remove_file(&journal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !watchdog_running(&journal) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("watchdog stayed alive after the restore journal was cleared");
 }
 
 #[test]

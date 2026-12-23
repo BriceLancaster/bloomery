@@ -16,7 +16,7 @@ pub enum SwapError {
     Config(String),
     Io(String),
     ImageMissing(PathBuf),
-    ComfyConflict,
+    ComfyConflict { images: Vec<PathBuf> },
 }
 
 impl fmt::Display for SwapError {
@@ -42,7 +42,7 @@ impl fmt::Display for SwapError {
             | Self::Config(msg)
             | Self::Io(msg) => write!(f, "{msg}"),
             Self::ImageMissing(path) => write!(f, "generated image missing: {}", path.display()),
-            Self::ComfyConflict => write!(
+            Self::ComfyConflict { .. } => write!(
                 f,
                 "ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
             ),

@@ -105,13 +105,16 @@ If the swap process dies after it stopped Basalt, a restore journal beside
 the lock file records that Basalt must come back. A watchdog started with
 the swap, the daemon, and the next `bloomery-swap` run all read that
 journal and restore Basalt. If Basalt was already stopped before the swap,
-the journal does not ask for a restore.
+the journal does not ask for a restore. The watchdog exits when that
+journal is cleared, so a long-lived MCP server does not keep one idle
+watchdog per swap.
 
 `bloomery-swap` does not stop a ComfyUI process it did not start. If that
 ComfyUI is still running after generation, Basalt is left stopped and the
-swap reports the conflict. The restore journal stays in place, so Basalt
-comes back after ComfyUI is closed. Starting Basalt while that ComfyUI
-still holds the GPU is refused.
+swap reports the conflict. The generate_image result still includes the
+image paths that were written. The restore journal stays in place, so
+Basalt comes back after ComfyUI is closed. Starting Basalt while that
+ComfyUI still holds the GPU is refused.
 
 ## Daemon passthrough
 
