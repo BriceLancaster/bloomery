@@ -9,6 +9,7 @@ pub struct SwapPolicy {
     pub idle_limit_bytes: u64,
     pub vram_wait_ms: u64,
     pub poll_ms: u64,
+    pub chat_wait_ms: u64,
 }
 
 /// Paths, ports, and timeouts. Defaults match Brice's Linux PC.
@@ -31,6 +32,7 @@ pub struct SwapConfig {
     pub ready_wait_secs: u64,
     pub generate_wait_secs: u64,
     pub stop_wait_secs: u64,
+    pub chat_wait_secs: u64,
     pub poll_ms: u64,
 }
 
@@ -56,6 +58,7 @@ impl Default for SwapConfig {
             ready_wait_secs: 180,
             generate_wait_secs: 600,
             stop_wait_secs: 30,
+            chat_wait_secs: 120,
             poll_ms: 250,
         }
     }
@@ -67,6 +70,7 @@ impl SwapConfig {
             idle_limit_bytes: self.idle_vram_mib.saturating_mul(1024 * 1024),
             vram_wait_ms: self.vram_wait_secs.saturating_mul(1000),
             poll_ms: self.poll_ms,
+            chat_wait_ms: self.chat_wait_secs.saturating_mul(1000),
         }
     }
 
@@ -148,6 +152,9 @@ impl SwapConfig {
         if let Some(v) = file.swap.stop_wait_secs {
             self.stop_wait_secs = v;
         }
+        if let Some(v) = file.swap.chat_wait_secs {
+            self.chat_wait_secs = v;
+        }
         if let Some(v) = file.swap.poll_ms {
             self.poll_ms = v;
         }
@@ -226,5 +233,6 @@ struct SwapSection {
     ready_wait_secs: Option<u64>,
     generate_wait_secs: Option<u64>,
     stop_wait_secs: Option<u64>,
+    chat_wait_secs: Option<u64>,
     poll_ms: Option<u64>,
 }

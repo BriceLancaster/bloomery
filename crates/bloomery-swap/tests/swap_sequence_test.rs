@@ -125,6 +125,7 @@ fn policy() -> SwapPolicy {
         idle_limit_bytes: 1024 * MIB,
         vram_wait_ms: 5_000,
         poll_ms: 1,
+        chat_wait_ms: 50,
     }
 }
 
@@ -155,6 +156,9 @@ fn swap_stops_basalt_runs_comfy_and_restores_basalt() {
             "wait_comfy_ready",
             "generate:a red bicycle",
             "stop_comfy",
+            "comfy_running",
+            "comfy_running",
+            "basalt_running",
             "start_basalt",
         ]
     );
@@ -225,6 +229,7 @@ fn desktop_vram_after_basalt_release_does_not_block_comfy() {
         idle_limit_bytes: 1024 * MIB,
         vram_wait_ms: 1_000,
         poll_ms: 1,
+        chat_wait_ms: 50,
     };
     run_swap(&mut host, &["desktop".into()], &policy).expect("desktop leftover must not block");
     assert!(host.events.iter().any(|e| e == "start_comfy"));
@@ -239,6 +244,7 @@ fn basalt_still_holding_vram_does_not_start_comfy() {
         idle_limit_bytes: 4096 * MIB,
         vram_wait_ms: 20,
         poll_ms: 1,
+        chat_wait_ms: 50,
     };
     let err = run_swap(&mut host, &["held".into()], &policy).expect_err("Basalt still holds");
     match err {

@@ -1,9 +1,12 @@
+use crate::chats;
 use crate::comfy;
 use crate::config::SwapConfig;
 use crate::error::SwapError;
 use crate::host::Host;
 use crate::http;
+use crate::journal::{clear_journal, journal_path_for, write_journal, RestoreJournal};
 use crate::proc;
+use crate::recover::process_starttime;
 use bloomery_core::vram::{process_vram_bytes, used_vram_bytes};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -17,6 +20,7 @@ pub struct LiveHost {
     cfg: SwapConfig,
     abort: Arc<AtomicBool>,
     comfy_child: Option<Child>,
+    watchdog_spawned: bool,
 }
 
 impl LiveHost {
@@ -25,6 +29,7 @@ impl LiveHost {
             cfg,
             abort,
             comfy_child: None,
+            watchdog_spawned: false,
         }
     }
 
@@ -86,9 +91,6 @@ impl Host for LiveHost {
             .map_err(|e| SwapError::Host(format!("start Basalt: {e}")))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(self.cfg.ready_wait_secs);
         while std::time::Instant::now() < deadline {
-            if self.abort.load(Ordering::SeqCst) {
-                return Err(SwapError::Interrupted);
-            }
             if http::port_open(&self.cfg.basalt_host, self.cfg.basalt_port) {
                 return Ok(());
             }
@@ -170,6 +172,44 @@ impl Host for LiveHost {
     fn aborted(&self) -> bool {
         self.abort.load(Ordering::SeqCst)
     }
+
+    fn chats_in_flight(&mut self) -> bool {
+        chats::established_on_port(self.cfg.basalt_port) > 0
+    }
+
+    fn note_restore_needed(&mut self, started_comfy: bool) -> Result<(), SwapError> {
+        let path = journal_path_for(&self.cfg);
+        let journal = RestoreJournal::from_config(&self.cfg, true, started_comfy);
+        write_journal(&path, &journal)?;
+        if !self.watchdog_spawned {
+            spawn_restore_watchdog(&path)?;
+            self.watchdog_spawned = true;
+        }
+        Ok(())
+    }
+
+    fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
+        clear_journal(&journal_path_for(&self.cfg))
+    }
+}
+
+fn spawn_restore_watchdog(journal: &std::path::Path) -> Result<(), SwapError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| SwapError::Io(format!("could not find bloomery-swap binary: {e}")))?;
+    let pid = std::process::id();
+    let starttime = process_starttime(pid).unwrap_or_else(|| "0".into());
+    Command::new(exe)
+        .arg("--watch-restore")
+        .arg(journal)
+        .arg(pid.to_string())
+        .arg(starttime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| SwapError::Host(format!("start restore watchdog: {e}")))?;
+    Ok(())
 }
 
 impl Drop for LiveHost {

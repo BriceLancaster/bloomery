@@ -12,8 +12,10 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tiny_http::{Header, Request, Response, StatusCode};
 
@@ -61,6 +63,8 @@ pub struct ServerHandle {
     /// this, nothing ever cleans those up and they accumulate in the OS
     /// tempdir across every test run forever.
     scratch_dir: Option<PathBuf>,
+    restore_stop: Option<Arc<AtomicBool>>,
+    restore_watch: Option<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -81,11 +85,17 @@ impl ServerHandle {
     /// blocked forever, so this calls it once per worker before joining any
     /// of them. Do not "simplify" this to a single call.
     pub fn shutdown(self) {
+        if let Some(stop) = &self.restore_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
         for _ in 0..self.workers.len() {
             self.server.unblock();
         }
         for worker in self.workers {
             let _ = worker.join();
+        }
+        if let Some(watch) = self.restore_watch {
+            let _ = watch.join();
         }
         if let Some(dir) = self.scratch_dir {
             let _ = std::fs::remove_dir_all(dir);
@@ -218,6 +228,32 @@ fn serve_inner<S: Substrate + Send + 'static>(
         swap.set_port(bound_port);
     }
 
+    let (restore_stop, restore_watch) = if let Some(cfg) = &passthrough {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let lock_path = cfg.lock_path.clone();
+        let watch = std::thread::spawn(move || {
+            let swap_cfg = bloomery_swap::SwapConfig::load(None).unwrap_or_default();
+            while !stop_flag.load(Ordering::SeqCst) {
+                if bloomery_swap::restore_pending(&lock_path)
+                    && !bloomery_swap::lock::swap_in_progress(&lock_path)
+                {
+                    if let Err(err) = bloomery_swap::recover_abandoned_at(&lock_path, &swap_cfg) {
+                        if !matches!(err, bloomery_swap::SwapError::ComfyConflict) {
+                            eprintln!(
+                                "bloomery-daemon: Basalt restore after swap crash failed: {err}"
+                            );
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        (Some(stop), Some(watch))
+    } else {
+        (None, None)
+    };
+
     let workers = (0..WORKER_COUNT)
         .map(|_| {
             let server = Arc::clone(&server);
@@ -245,6 +281,8 @@ fn serve_inner<S: Substrate + Send + 'static>(
             server,
             workers,
             scratch_dir: None,
+            restore_stop,
+            restore_watch,
         },
     )
 }

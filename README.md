@@ -125,9 +125,12 @@ semantic store, appliance boot) is not built. See
   to Basalt unchanged, including streaming SSE. See
   [GPU swap and Basalt passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
-* **A GPU swap tool.** `bloomery-swap --prompt "..."` stops Basalt, runs
-  ComfyUI, restores Basalt, and prints the image path. The supervisor runs
-  outside Basalt. Hermes can call the same binary as a CLI or as
+* **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
+  chat, stops Basalt, runs ComfyUI, restores Basalt, and prints the image
+  path. The supervisor runs outside Basalt. If the swap dies after stopping
+  Basalt, the restore journal brings Basalt back. A ComfyUI the user opened
+  is left running, and Basalt is not restarted while that ComfyUI still
+  holds the GPU. Hermes can call the same binary as a CLI or as
   `bloomery-swap --mcp`. The GPU swap tool and Basalt passthrough were
   live-verified on the RTX 5080 on Dec 23, 2026.
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every

@@ -6,7 +6,7 @@ it keeps running after Basalt stops.
 
 Bloomery's daemon can sit in front of Basalt. Hermes then talks to
 `http://127.0.0.1:8181/v1`. Chat requests for `Qwen4-35B-A3B` are forwarded
-to Basalt unchanged. If a swap has Basalt stopped, those requests wait until
+to Basalt unchanged. If a swap holds the GPU lock, those requests wait until
 Basalt is back.
 
 ## Agent command
@@ -76,6 +76,7 @@ vram_wait_secs = 90
 ready_wait_secs = 180
 generate_wait_secs = 600
 stop_wait_secs = 30
+chat_wait_secs = 120
 ```
 
 Environment overrides: `BLOOMERY_SWAP_CONFIG`, `BLOOMERY_SWAP_BASALT_HOST`,
@@ -90,10 +91,27 @@ API prompt format before `POST /prompt`.
 One swap runs at a time. The lock file is the same path the daemon watches
 when it holds chat requests.
 
+Before stopping Basalt, the supervisor waits for an in-flight chat to
+finish. The wait is bounded by `chat_wait_secs` (default 120) so a stuck
+request cannot block the swap forever. New chats that arrive during the
+swap wait until Basalt is back.
+
 After Basalt stops, the supervisor waits until that occupant has released
 the card. Leftover desktop memory under `idle_vram_mib` (default 4096) does
 not block ComfyUI. If Basalt is still holding the card, ComfyUI is not
 started. The limit stays configurable.
+
+If the swap process dies after it stopped Basalt, a restore journal beside
+the lock file records that Basalt must come back. A watchdog started with
+the swap, the daemon, and the next `bloomery-swap` run all read that
+journal and restore Basalt. If Basalt was already stopped before the swap,
+the journal does not ask for a restore.
+
+`bloomery-swap` does not stop a ComfyUI process it did not start. If that
+ComfyUI is still running after generation, Basalt is left stopped and the
+swap reports the conflict. The restore journal stays in place, so Basalt
+comes back after ComfyUI is closed. Starting Basalt while that ComfyUI
+still holds the GPU is refused.
 
 ## Daemon passthrough
 
@@ -179,6 +197,8 @@ BLOOMERY_PORT=8181
 
 Wait for Basalt on 8081 before expecting Hermes chat to succeed. Bloomery
 holds a chat request during a swap, then forwards it once Basalt is back.
+If a swap dies after stopping Basalt, the daemon restores Basalt from the
+restore journal.
 
 ## Live result on the RTX 5080 (Dec 23, 2026)
 

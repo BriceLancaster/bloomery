@@ -2,6 +2,7 @@ use bloomery_swap::config::SwapConfig;
 use bloomery_swap::live::{install_abort_handler, LiveHost};
 use bloomery_swap::lock::SwapLock;
 use bloomery_swap::mcp::serve_stdio;
+use bloomery_swap::recover::{recover_abandoned, recover_abandoned_locked, wait_for_parent_exit};
 use bloomery_swap::swap::run_swap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -16,10 +17,31 @@ fn main() {
     let mut config_path = None;
     let mut prompts = Vec::new();
     let mut mcp = false;
+    let mut recover = false;
+    let mut watch_restore: Option<(PathBuf, u32, String)> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--mcp" => mcp = true,
+            "--recover" => recover = true,
+            "--watch-restore" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("bloomery-swap: --watch-restore requires a journal path, pid, and start time");
+                    std::process::exit(2);
+                };
+                i += 1;
+                let Some(pid) = args.get(i).and_then(|p| p.parse().ok()) else {
+                    eprintln!("bloomery-swap: --watch-restore requires a journal path, pid, and start time");
+                    std::process::exit(2);
+                };
+                i += 1;
+                let Some(starttime) = args.get(i) else {
+                    eprintln!("bloomery-swap: --watch-restore requires a journal path, pid, and start time");
+                    std::process::exit(2);
+                };
+                watch_restore = Some((PathBuf::from(path), pid, starttime.clone()));
+            }
             "--config" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -53,6 +75,32 @@ fn main() {
         }
     };
 
+    if let Some((journal, pid, starttime)) = watch_restore {
+        wait_for_parent_exit(pid, &starttime);
+        let lock_path = journal.with_extension("lock");
+        match bloomery_swap::recover_abandoned_at(&lock_path, &cfg) {
+            Ok(_) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("bloomery-swap: restore after crash failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if recover {
+        match recover_abandoned(&cfg) {
+            Ok(true) => {
+                println!("{}", serde_json::json!({ "restored_basalt": true }));
+            }
+            Ok(false) => {
+                println!("{}", serde_json::json!({ "restored_basalt": false }));
+            }
+            Err(err) => {
+                eprintln!("bloomery-swap: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if mcp {
         std::process::exit(serve_stdio(cfg));
     }
@@ -70,6 +118,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(err) = recover_abandoned_locked(&cfg) {
+        eprintln!("bloomery-swap: leftover restore failed: {err}");
+        std::process::exit(1);
+    }
     let mut host = LiveHost::new(cfg.clone(), abort);
     match run_swap(&mut host, &prompts, &cfg.policy()) {
         Ok(outcome) => {
@@ -100,6 +152,7 @@ fn print_help() {
 Usage:
   bloomery-swap --prompt <text> [--prompt <text> ...]
   bloomery-swap --mcp
+  bloomery-swap --recover
   bloomery-swap --config <path> --prompt <text>
 
 The supervisor runs outside Basalt. Paths and ports default to Brice's PC

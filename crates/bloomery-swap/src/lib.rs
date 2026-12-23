@@ -10,15 +10,18 @@
 //! The supervisor lives in this crate so it can keep running after Basalt
 //! stops. Admission in the daemon is unchanged.
 
+pub mod chats;
 pub mod comfy;
 pub mod config;
 pub mod error;
 pub mod host;
 pub mod http;
+pub mod journal;
 pub mod live;
 pub mod lock;
 pub mod mcp;
 pub mod proc;
+pub mod recover;
 pub mod swap;
 pub mod vram_gate;
 pub mod workflow;
@@ -26,6 +29,9 @@ pub mod workflow;
 pub use config::{SwapConfig, SwapPolicy};
 pub use error::SwapError;
 pub use host::Host;
+pub use recover::{
+    recover_abandoned, recover_abandoned_at, recover_abandoned_locked, restore_pending,
+};
 pub use swap::{run_swap, SwapOutcome};
 pub use vram_gate::{card_ready_after_occupant_stop, card_ready_for_next_occupant};
 pub use workflow::prepare_api_prompt;
