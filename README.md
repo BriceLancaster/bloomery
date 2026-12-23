@@ -124,8 +124,10 @@ semantic store, appliance boot) is not built. See
   enabled, those two routes for the configured Basalt model are forwarded
   to Basalt unchanged, including streaming SSE. Basalt read endpoints
   `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are
-  forwarded as well. Bloomery keeps its own routes, including `GET /status`.
-  Held or forwarded Basalt chats do not occupy the daemon HTTP workers. See
+  forwarded as well. Those read endpoints answer without waiting behind a
+  held or in-flight chat. Bloomery keeps its own routes, including
+  `GET /status`. Held or forwarded Basalt chats do not occupy the daemon
+  HTTP workers. See
   [GPU swap and Basalt passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight

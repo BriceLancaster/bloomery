@@ -156,10 +156,13 @@ Basalt also answers read endpoints at the origin root. With passthrough
 enabled, bloomery forwards `GET /health`, `GET /props`, `GET /slots`, and
 `GET /metrics` to Basalt. Those paths are sent to Basalt's host root, not
 under `/v1`. Bloomery keeps its own routes, including `GET /status`.
+These read endpoints do not wait behind a held or in-flight chat. If
+Basalt is down during a swap, they report that promptly.
 
 Held chats waiting for a swap, and chats forwarded to Basalt, run off the
 daemon HTTP workers. Later requests such as `GET /status` still get a
-worker. Basalt itself still handles one request at a time.
+worker. Chat forwards stay serialized so Basalt still handles one chat at
+a time.
 
 Start:
 

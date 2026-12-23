@@ -36,8 +36,8 @@ use crate::task::TaskRegistry;
 /// slow client from blocking every other connection while every actual
 /// pager call still runs one at a time, serialized by the `Mutex`.
 /// Passthrough holds and Basalt forwards run off these workers so a swap
-/// cannot stall later daemon requests. Basalt itself still sees one
-/// forwarded request at a time.
+/// cannot stall later daemon requests. Chat forwards stay serialized so
+/// Basalt still sees one chat at a time. Read endpoints skip that gate.
 const WORKER_COUNT: usize = 4;
 
 #[derive(Clone)]
@@ -343,12 +343,19 @@ fn worker_loop<S: Substrate + Send + 'static>(
                 if let Some(runtime) = passthrough {
                     if runtime.cfg.should_forward(&method, &segments, &body) {
                         let path = format!("/{}", segments.join("/"));
+                        let serialize_chat = runtime.cfg.is_chat_forward(&method, &segments, &body);
                         let runtime = runtime.clone();
                         std::thread::spawn(move || {
-                            let _guard = runtime
-                                .gate
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let _guard = if serialize_chat {
+                                Some(
+                                    runtime
+                                        .gate
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                                )
+                            } else {
+                                None
+                            };
                             runtime.cfg.forward(request, &method, &path, &body);
                         });
                         continue;
