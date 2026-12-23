@@ -1,16 +1,17 @@
 use crate::chats;
 use crate::comfy;
-use crate::config::SwapConfig;
+use crate::config::{EngineKind, SwapConfig};
 use crate::error::SwapError;
 use crate::host::Host;
 use crate::http;
 use crate::journal::{clear_journal, journal_path_for, write_journal, RestoreJournal};
+use crate::ollama;
 use crate::proc;
 use crate::recover::{process_starttime, record_watchdog, watchdog_running};
 use bloomery_core::vram::{process_vram_bytes, used_vram_bytes};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,14 +21,17 @@ pub struct LiveHost {
     cfg: SwapConfig,
     abort: Arc<AtomicBool>,
     comfy_child: Option<Child>,
+    ollama_models: Vec<String>,
 }
 
 impl LiveHost {
     pub fn new(cfg: SwapConfig, abort: Arc<AtomicBool>) -> Self {
+        let ollama_models = cfg.ollama_restore_models.clone();
         Self {
             cfg,
             abort,
             comfy_child: None,
+            ollama_models,
         }
     }
 
@@ -50,47 +54,59 @@ impl LiveHost {
 
 impl Host for LiveHost {
     fn basalt_running(&mut self) -> Result<bool, SwapError> {
-        Ok(http::port_open(&self.cfg.basalt_host, self.cfg.basalt_port))
+        match self.cfg.engine {
+            EngineKind::Ollama => ollama::occupant_running(&self.cfg),
+            EngineKind::Basalt | EngineKind::LlamaCpp => Ok(http::port_open(
+                self.cfg.engine_host(),
+                self.cfg.engine_port(),
+            )),
+        }
     }
 
     fn stop_basalt(&mut self) -> Result<(), SwapError> {
-        proc::stop_matching(
-            self.cfg.basalt_port,
-            Duration::from_secs(self.cfg.stop_wait_secs),
-            |cmd| cmd.contains("basalt"),
-            "Basalt",
-        )
+        match self.cfg.engine {
+            EngineKind::Basalt => proc::stop_matching(
+                self.cfg.basalt_port,
+                Duration::from_secs(self.cfg.stop_wait_secs),
+                |cmd| cmd.contains("basalt"),
+                "Basalt",
+            ),
+            EngineKind::LlamaCpp => {
+                let needle = self.cfg.llama_match.clone();
+                proc::stop_matching(
+                    self.cfg.llama_port,
+                    Duration::from_secs(self.cfg.stop_wait_secs),
+                    |cmd| {
+                        cmd.contains(&needle)
+                            || cmd.contains("llama-server")
+                            || cmd.contains("llama.cpp")
+                    },
+                    "llama.cpp",
+                )
+            }
+            EngineKind::Ollama => {
+                let unloaded = ollama::unload_loaded_models(&self.cfg)?;
+                if !unloaded.is_empty() {
+                    self.ollama_models = unloaded;
+                    self.cfg.ollama_restore_models = self.ollama_models.clone();
+                }
+                Ok(())
+            }
+        }
     }
 
     fn start_basalt(&mut self) -> Result<(), SwapError> {
-        if http::port_open(&self.cfg.basalt_host, self.cfg.basalt_port) {
-            return Ok(());
-        }
-        if !self.cfg.basalt_launcher.exists() {
-            return Err(SwapError::Host(format!(
-                "Basalt launcher missing: {}",
-                self.cfg.basalt_launcher.display()
-            )));
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.cfg.basalt_log)
-            .map_err(|e| SwapError::Io(format!("Basalt log: {e}")))?;
-        let log_err = log
-            .try_clone()
-            .map_err(|e| SwapError::Io(format!("Basalt log clone: {e}")))?;
-        proc::spawn_detached(&self.cfg.basalt_launcher, log, log_err)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.cfg.ready_wait_secs);
-        while std::time::Instant::now() < deadline {
-            if http::port_open(&self.cfg.basalt_host, self.cfg.basalt_port) {
-                return Ok(());
+        match self.cfg.engine {
+            EngineKind::Ollama => {
+                let models = if !self.ollama_models.is_empty() {
+                    self.ollama_models.clone()
+                } else {
+                    self.cfg.ollama_restore_models.clone()
+                };
+                ollama::load_models(&self.cfg, &models)
             }
-            std::thread::sleep(Duration::from_millis(self.cfg.poll_ms.max(50)));
+            EngineKind::Basalt | EngineKind::LlamaCpp => self.start_process_engine(),
         }
-        Err(SwapError::Host(
-            "Basalt did not listen after restore".into(),
-        ))
     }
 
     fn comfy_running(&mut self) -> Result<bool, SwapError> {
@@ -166,10 +182,21 @@ impl Host for LiveHost {
     }
 
     fn chats_in_flight(&mut self) -> bool {
-        chats::established_on_port(self.cfg.basalt_port) > 0
+        chats::established_on_port(self.cfg.engine_port()) > 0
     }
 
     fn note_restore_needed(&mut self, started_comfy: bool) -> Result<(), SwapError> {
+        if self.cfg.engine == EngineKind::Ollama {
+            let loaded = ollama::loaded_models(&self.cfg)?;
+            if !loaded.is_empty() {
+                self.ollama_models = loaded;
+                self.cfg.ollama_restore_models = self.ollama_models.clone();
+            } else if self.cfg.ollama_restore_models.is_empty() && !self.cfg.ollama_model.is_empty()
+            {
+                self.cfg.ollama_restore_models = vec![self.cfg.ollama_model.clone()];
+                self.ollama_models = self.cfg.ollama_restore_models.clone();
+            }
+        }
         let path = journal_path_for(&self.cfg);
         let journal = RestoreJournal::from_config(&self.cfg, true, started_comfy);
         write_journal(&path, &journal)?;
@@ -180,6 +207,52 @@ impl Host for LiveHost {
     fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
         clear_journal(&journal_path_for(&self.cfg))
     }
+}
+
+impl LiveHost {
+    fn start_process_engine(&mut self) -> Result<(), SwapError> {
+        if http::port_open(self.cfg.engine_host(), self.cfg.engine_port()) {
+            return Ok(());
+        }
+        let label = self.cfg.engine_label();
+        let launcher = self.cfg.engine_launcher().clone();
+        let log_path = self.cfg.engine_log().clone();
+        if launcher.as_os_str().is_empty() || !launcher.exists() {
+            return Err(SwapError::Host(format!(
+                "{label} launcher missing: {}",
+                launcher.display()
+            )));
+        }
+        spawn_launcher(&launcher, &log_path, label)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(self.cfg.ready_wait_secs);
+        while std::time::Instant::now() < deadline {
+            if http::port_open(self.cfg.engine_host(), self.cfg.engine_port()) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(self.cfg.poll_ms.max(50)));
+        }
+        Err(SwapError::Host(format!(
+            "{label} did not listen after restore"
+        )))
+    }
+}
+
+pub(crate) fn spawn_launcher(
+    launcher: &Path,
+    log_path: &Path,
+    label: &str,
+) -> Result<(), SwapError> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| SwapError::Io(format!("{label} log: {e}")))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| SwapError::Io(format!("{label} log clone: {e}")))?;
+    proc::spawn_detached(launcher, log, log_err)
+        .map_err(|e| SwapError::Host(format!("start {label}: {e}")))?;
+    Ok(())
 }
 
 fn wait_for_starttime(pid: u32) -> Option<String> {

@@ -1,5 +1,5 @@
 use crate::error::SwapError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 
@@ -12,13 +12,58 @@ pub struct SwapPolicy {
     pub chat_wait_ms: u64,
 }
 
+/// Local inference engine that currently holds the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EngineKind {
+    #[default]
+    #[serde(rename = "basalt")]
+    Basalt,
+    #[serde(rename = "llama.cpp", alias = "llama-cpp", alias = "llamacpp")]
+    LlamaCpp,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
+impl EngineKind {
+    pub fn parse(value: &str) -> Result<Self, SwapError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "basalt" => Ok(Self::Basalt),
+            "llama.cpp" | "llama-cpp" | "llamacpp" => Ok(Self::LlamaCpp),
+            "ollama" => Ok(Self::Ollama),
+            other => Err(SwapError::Config(format!(
+                "unknown engine kind {other:?}; use basalt, llama.cpp, or ollama"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basalt => "basalt",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
 /// Paths, ports, and timeouts. Defaults match Brice's Linux PC.
 #[derive(Debug, Clone)]
 pub struct SwapConfig {
+    pub engine: EngineKind,
     pub basalt_host: String,
     pub basalt_port: u16,
     pub basalt_launcher: PathBuf,
     pub basalt_log: PathBuf,
+    pub llama_host: String,
+    pub llama_port: u16,
+    pub llama_launcher: PathBuf,
+    pub llama_log: PathBuf,
+    pub llama_match: String,
+    pub ollama_host: String,
+    pub ollama_port: u16,
+    pub ollama_model: String,
+    pub ollama_launcher: PathBuf,
+    pub ollama_log: PathBuf,
+    pub ollama_restore_models: Vec<String>,
     pub comfy_host: String,
     pub comfy_port: u16,
     pub comfy_dir: PathBuf,
@@ -39,10 +84,22 @@ pub struct SwapConfig {
 impl Default for SwapConfig {
     fn default() -> Self {
         Self {
+            engine: EngineKind::Basalt,
             basalt_host: "127.0.0.1".into(),
             basalt_port: 8081,
             basalt_launcher: PathBuf::from("/home/brice/run-qwen4-basalt-64k.sh"),
             basalt_log: PathBuf::from("/tmp/qwen4-basalt-64k.log"),
+            llama_host: "127.0.0.1".into(),
+            llama_port: 8080,
+            llama_launcher: PathBuf::new(),
+            llama_log: PathBuf::from("/tmp/llama-server.log"),
+            llama_match: "llama-server".into(),
+            ollama_host: "127.0.0.1".into(),
+            ollama_port: 11434,
+            ollama_model: String::new(),
+            ollama_launcher: PathBuf::new(),
+            ollama_log: PathBuf::from("/tmp/ollama-serve.log"),
+            ollama_restore_models: Vec::new(),
             comfy_host: "127.0.0.1".into(),
             comfy_port: 8188,
             comfy_dir: PathBuf::from("/home/brice/AI/ComfyUI"),
@@ -74,6 +131,46 @@ impl SwapConfig {
         }
     }
 
+    pub fn engine_host(&self) -> &str {
+        match self.engine {
+            EngineKind::Basalt => &self.basalt_host,
+            EngineKind::LlamaCpp => &self.llama_host,
+            EngineKind::Ollama => &self.ollama_host,
+        }
+    }
+
+    pub fn engine_port(&self) -> u16 {
+        match self.engine {
+            EngineKind::Basalt => self.basalt_port,
+            EngineKind::LlamaCpp => self.llama_port,
+            EngineKind::Ollama => self.ollama_port,
+        }
+    }
+
+    pub fn engine_launcher(&self) -> &PathBuf {
+        match self.engine {
+            EngineKind::Basalt => &self.basalt_launcher,
+            EngineKind::LlamaCpp => &self.llama_launcher,
+            EngineKind::Ollama => &self.ollama_launcher,
+        }
+    }
+
+    pub fn engine_log(&self) -> &PathBuf {
+        match self.engine {
+            EngineKind::Basalt => &self.basalt_log,
+            EngineKind::LlamaCpp => &self.llama_log,
+            EngineKind::Ollama => &self.ollama_log,
+        }
+    }
+
+    pub fn engine_label(&self) -> &'static str {
+        match self.engine {
+            EngineKind::Basalt => "Basalt",
+            EngineKind::LlamaCpp => "llama.cpp",
+            EngineKind::Ollama => "Ollama",
+        }
+    }
+
     pub fn load(path: Option<&PathBuf>) -> Result<Self, SwapError> {
         let mut cfg = Self::default();
         let file_path = path
@@ -88,7 +185,7 @@ impl SwapConfig {
                 let file: FileConfig = toml::from_str(&text).map_err(|e| {
                     SwapError::Config(format!("could not parse {}: {e}", file_path.display()))
                 })?;
-                cfg.apply_file(file);
+                cfg.apply_file(file)?;
             } else if path.is_some() {
                 return Err(SwapError::Config(format!(
                     "config file not found: {}",
@@ -96,11 +193,14 @@ impl SwapConfig {
                 )));
             }
         }
-        cfg.apply_env();
+        cfg.apply_env()?;
         Ok(cfg)
     }
 
-    fn apply_file(&mut self, file: FileConfig) {
+    fn apply_file(&mut self, file: FileConfig) -> Result<(), SwapError> {
+        if let Some(v) = file.engine.kind {
+            self.engine = EngineKind::parse(&v)?;
+        }
         if let Some(v) = file.basalt.host {
             self.basalt_host = v;
         }
@@ -112,6 +212,36 @@ impl SwapConfig {
         }
         if let Some(v) = file.basalt.log {
             self.basalt_log = v;
+        }
+        if let Some(v) = file.llama.host {
+            self.llama_host = v;
+        }
+        if let Some(v) = file.llama.port {
+            self.llama_port = v;
+        }
+        if let Some(v) = file.llama.launcher {
+            self.llama_launcher = v;
+        }
+        if let Some(v) = file.llama.log {
+            self.llama_log = v;
+        }
+        if let Some(v) = file.llama.r#match {
+            self.llama_match = v;
+        }
+        if let Some(v) = file.ollama.host {
+            self.ollama_host = v;
+        }
+        if let Some(v) = file.ollama.port {
+            self.ollama_port = v;
+        }
+        if let Some(v) = file.ollama.model {
+            self.ollama_model = v;
+        }
+        if let Some(v) = file.ollama.launcher {
+            self.ollama_launcher = v;
+        }
+        if let Some(v) = file.ollama.log {
+            self.ollama_log = v;
         }
         if let Some(v) = file.comfy.host {
             self.comfy_host = v;
@@ -158,9 +288,13 @@ impl SwapConfig {
         if let Some(v) = file.swap.poll_ms {
             self.poll_ms = v;
         }
+        Ok(())
     }
 
-    fn apply_env(&mut self) {
+    fn apply_env(&mut self) -> Result<(), SwapError> {
+        if let Ok(v) = env::var("BLOOMERY_SWAP_ENGINE") {
+            self.engine = EngineKind::parse(&v)?;
+        }
         if let Ok(v) = env::var("BLOOMERY_SWAP_BASALT_HOST") {
             self.basalt_host = v;
         }
@@ -171,6 +305,28 @@ impl SwapConfig {
         }
         if let Ok(v) = env::var("BLOOMERY_SWAP_BASALT_LAUNCHER") {
             self.basalt_launcher = PathBuf::from(v);
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_LLAMA_HOST") {
+            self.llama_host = v;
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_LLAMA_PORT") {
+            if let Ok(port) = v.parse() {
+                self.llama_port = port;
+            }
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_LLAMA_LAUNCHER") {
+            self.llama_launcher = PathBuf::from(v);
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_OLLAMA_HOST") {
+            self.ollama_host = v;
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_OLLAMA_PORT") {
+            if let Ok(port) = v.parse() {
+                self.ollama_port = port;
+            }
+        }
+        if let Ok(v) = env::var("BLOOMERY_SWAP_OLLAMA_MODEL") {
+            self.ollama_model = v;
         }
         if let Ok(v) = env::var("BLOOMERY_SWAP_COMFY_PORT") {
             if let Ok(port) = v.parse() {
@@ -186,6 +342,7 @@ impl SwapConfig {
         if let Ok(v) = env::var("BLOOMERY_SWAP_LOCK") {
             self.lock_path = PathBuf::from(v);
         }
+        Ok(())
     }
 }
 
@@ -199,7 +356,13 @@ fn default_config_path() -> Option<PathBuf> {
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
     #[serde(default)]
+    engine: EngineSection,
+    #[serde(default)]
     basalt: BasaltSection,
+    #[serde(default)]
+    llama: LlamaSection,
+    #[serde(default)]
+    ollama: OllamaSection,
     #[serde(default)]
     comfy: ComfySection,
     #[serde(default)]
@@ -207,9 +370,32 @@ struct FileConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct EngineSection {
+    kind: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct BasaltSection {
     host: Option<String>,
     port: Option<u16>,
+    launcher: Option<PathBuf>,
+    log: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LlamaSection {
+    host: Option<String>,
+    port: Option<u16>,
+    launcher: Option<PathBuf>,
+    log: Option<PathBuf>,
+    r#match: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OllamaSection {
+    host: Option<String>,
+    port: Option<u16>,
+    model: Option<String>,
     launcher: Option<PathBuf>,
     log: Option<PathBuf>,
 }

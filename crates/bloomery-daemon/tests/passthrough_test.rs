@@ -791,3 +791,68 @@ fn read_endpoints_are_not_blocked_by_held_or_forwarded_chats() {
     assert_eq!(st, 200, "{body}");
     handle.shutdown();
 }
+
+#[test]
+fn passthrough_forwards_llama_cpp_openai_chat() {
+    let engine_port = free_port();
+    spawn_basalt(engine_port, |path, body| {
+        if path == "/v1/models" {
+            (
+                200,
+                "application/json",
+                r#"{"object":"list","data":[{"id":"local-gguf","object":"model"}]}"#.into(),
+            )
+        } else {
+            assert!(body.contains("local-gguf"), "{body}");
+            (
+                200,
+                "application/json",
+                r#"{"model":"local-gguf","choices":[{"message":{"content":"from-llama"}}]}"#.into(),
+            )
+        }
+    });
+    let lock = std::env::temp_dir().join(format!("bloomery-pt-llama-{}", std::process::id()));
+    let mut cfg = cfg(engine_port, lock);
+    cfg.model = "local-gguf".into();
+    let (port, handle) = serve_fake_with_passthrough(cfg);
+    let addr = format!("127.0.0.1:{port}");
+    let req = r#"{"model":"local-gguf","messages":[{"role":"user","content":"hi"}]}"#;
+    let (st, body) = http(&addr, "POST", "/v1/chat/completions", req);
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from-llama"), "{body}");
+    handle.shutdown();
+}
+
+#[test]
+fn passthrough_forwards_ollama_openai_chat() {
+    let engine_port = free_port();
+    spawn_basalt(engine_port, |path, body| {
+        if path == "/v1/models" {
+            (
+                200,
+                "application/json",
+                r#"{"object":"list","data":[{"id":"llama3.2","object":"model"}]}"#.into(),
+            )
+        } else {
+            assert!(body.contains("llama3.2"), "{body}");
+            (
+                200,
+                "application/json",
+                r#"{"model":"llama3.2","choices":[{"message":{"content":"from-ollama"}}]}"#.into(),
+            )
+        }
+    });
+    let lock = std::env::temp_dir().join(format!("bloomery-pt-ollama-{}", std::process::id()));
+    let mut cfg = cfg(engine_port, lock);
+    cfg.model = "llama3.2".into();
+    let (port, handle) = serve_fake_with_passthrough(cfg);
+    let addr = format!("127.0.0.1:{port}");
+    let (st, body) = http(&addr, "GET", "/v1/models", "");
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("llama3.2"), "{body}");
+    let req = r#"{"model":"llama3.2","messages":[{"role":"user","content":"hi"}]}"#;
+    let (st, body) = http(&addr, "POST", "/v1/chat/completions", req);
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("from-ollama"), "{body}");
+    handle.shutdown();
+}

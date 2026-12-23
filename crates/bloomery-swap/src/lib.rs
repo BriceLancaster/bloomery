@@ -5,10 +5,11 @@
 // under the terms of the GNU Affero General Public License, version 3, as
 // published by the Free Software Foundation.
 
-//! GPU occupant swap: hand the card from Basalt to ComfyUI and back.
+//! GPU occupant swap: hand the card from Basalt, llama.cpp, or Ollama to
+//! ComfyUI and back.
 //!
-//! The supervisor lives in this crate so it can keep running after Basalt
-//! stops. Admission in the daemon is unchanged.
+//! The supervisor lives in this crate so it can keep running after the
+//! inference engine stops or unloads. Admission in the daemon is unchanged.
 
 pub mod chats;
 pub mod comfy;
@@ -20,13 +21,14 @@ pub mod journal;
 pub mod live;
 pub mod lock;
 pub mod mcp;
+pub mod ollama;
 pub mod proc;
 pub mod recover;
 pub mod swap;
 pub mod vram_gate;
 pub mod workflow;
 
-pub use config::{SwapConfig, SwapPolicy};
+pub use config::{EngineKind, SwapConfig, SwapPolicy};
 pub use error::SwapError;
 pub use host::Host;
 pub use recover::{

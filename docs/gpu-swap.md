@@ -1,13 +1,15 @@
-# GPU swap and Basalt passthrough
+# GPU swap and inference passthrough
 
-`bloomery-swap` hands the RTX 5080 from Basalt to ComfyUI, generates one or
-more images, then restores Basalt. The supervisor is a separate process, so
-it keeps running after Basalt stops.
+`bloomery-swap` hands the GPU from the local inference engine to ComfyUI,
+generates one or more images, then restores that engine. The default engine
+is Basalt. The same tool can target llama.cpp or Ollama. The supervisor is a
+separate process, so it keeps running after Basalt or llama.cpp stops, and
+after Ollama unloads its model.
 
-Bloomery's daemon can sit in front of Basalt. Hermes then talks to
-`http://127.0.0.1:8181/v1`. Chat requests for `Qwen4-35B-A3B` are forwarded
-to Basalt unchanged. If a swap holds the GPU lock, those requests wait until
-Basalt is back.
+Bloomery's daemon can sit in front of the chosen engine. Hermes then talks to
+`http://127.0.0.1:8181/v1`. Chat requests for the configured model are
+forwarded to that engine unchanged. If a swap holds the GPU lock, those
+requests wait until the engine is back.
 
 ## Agent command
 
@@ -53,7 +55,13 @@ Defaults match Brice's Linux PC. Override them in
 `~/.config/bloomery/swap.toml` or with `BLOOMERY_SWAP_*` environment
 variables.
 
+The default engine is Basalt. Leave `[engine]` unset, or set
+`kind = "basalt"`, to keep the current Basalt handoff.
+
 ```toml
+[engine]
+kind = "basalt"
+
 [basalt]
 host = "127.0.0.1"
 port = 8081
@@ -79,10 +87,52 @@ stop_wait_secs = 30
 chat_wait_secs = 120
 ```
 
-Environment overrides: `BLOOMERY_SWAP_CONFIG`, `BLOOMERY_SWAP_BASALT_HOST`,
-`BLOOMERY_SWAP_BASALT_PORT`, `BLOOMERY_SWAP_BASALT_LAUNCHER`,
-`BLOOMERY_SWAP_COMFY_PORT`, `BLOOMERY_SWAP_COMFY_DIR`,
-`BLOOMERY_SWAP_WORKFLOW`, `BLOOMERY_SWAP_LOCK`.
+Environment overrides: `BLOOMERY_SWAP_CONFIG`, `BLOOMERY_SWAP_ENGINE`,
+`BLOOMERY_SWAP_BASALT_HOST`, `BLOOMERY_SWAP_BASALT_PORT`,
+`BLOOMERY_SWAP_BASALT_LAUNCHER`, `BLOOMERY_SWAP_LLAMA_HOST`,
+`BLOOMERY_SWAP_LLAMA_PORT`, `BLOOMERY_SWAP_LLAMA_LAUNCHER`,
+`BLOOMERY_SWAP_OLLAMA_HOST`, `BLOOMERY_SWAP_OLLAMA_PORT`,
+`BLOOMERY_SWAP_OLLAMA_MODEL`, `BLOOMERY_SWAP_COMFY_PORT`,
+`BLOOMERY_SWAP_COMFY_DIR`, `BLOOMERY_SWAP_WORKFLOW`, `BLOOMERY_SWAP_LOCK`.
+
+## Select llama.cpp or Ollama
+
+Set `[engine] kind` in `swap.toml`, or set `BLOOMERY_SWAP_ENGINE`.
+
+For llama.cpp, the swap stops the `llama-server` process on the configured
+port and starts it again from the launcher after ComfyUI finishes. The
+listener command must contain `llama-server`, `llama.cpp`, or the optional
+`match` string.
+
+```toml
+[engine]
+kind = "llama.cpp"
+
+[llama]
+host = "127.0.0.1"
+port = 8080
+launcher = "/path/to/start-llama-server.sh"
+log = "/tmp/llama-server.log"
+match = "llama-server"
+```
+
+For Ollama, the swap leaves `ollama serve` running. It unloads the loaded
+model with `keep_alive` 0 so the GPU is free, then loads that model again
+after ComfyUI finishes. If `model` is omitted, the swap unloads and restores
+whatever `/api/ps` reports.
+
+```toml
+[engine]
+kind = "ollama"
+
+[ollama]
+host = "127.0.0.1"
+port = 11434
+model = "llama3.2"
+```
+
+`BLOOMERY_SWAP_ENGINE=llama.cpp` or `BLOOMERY_SWAP_ENGINE=ollama` selects the
+same engines from the environment.
 
 The saved workflow is ComfyUI's UI format. The tool injects the caller
 prompt into node 5 (`TextEncodeQwenImage21`) and converts the graph to the
@@ -91,39 +141,41 @@ API prompt format before `POST /prompt`.
 One swap runs at a time. The lock file is the same path the daemon watches
 when it holds chat requests.
 
-Before stopping Basalt, the supervisor waits for an in-flight chat to
-finish. The wait is bounded by `chat_wait_secs` (default 120) so a stuck
-request cannot block the swap forever. New chats that arrive during the
-swap wait until Basalt is back.
+Before stopping or unloading the engine, the supervisor waits for an
+in-flight chat to finish. The wait is bounded by `chat_wait_secs` (default
+120) so a stuck request cannot block the swap forever. New chats that
+arrive during the swap wait until the engine is back.
 
-After Basalt stops, the supervisor waits until that occupant has released
-the card. Leftover desktop memory under `idle_vram_mib` (default 4096) does
-not block ComfyUI. If Basalt is still holding the card, ComfyUI is not
-started. The limit stays configurable.
+After the engine stops or unloads, the supervisor waits until that occupant
+has released the card. Leftover desktop memory under `idle_vram_mib`
+(default 4096) does not block ComfyUI. If the engine is still holding the
+card, ComfyUI is not started. The limit stays configurable.
 
-If the swap process dies after it stopped Basalt, a restore journal beside
-the lock file records that Basalt must come back. A watchdog started with
-the swap, the daemon, and the next `bloomery-swap` run all read that
-journal and restore Basalt. If Basalt was already stopped before the swap,
-the journal does not ask for a restore. The watchdog exits when that
-journal is cleared, so a long-lived MCP server does not keep one idle
-watchdog per swap.
+If the swap process dies after it stopped or unloaded the engine, a restore
+journal beside the lock file records that the engine must come back. A
+watchdog started with the swap, the daemon, and the next `bloomery-swap`
+run all read that journal and restore the engine. If the engine was already
+stopped before the swap, the journal does not ask for a restore. The
+watchdog exits when that journal is cleared, so a long-lived MCP server
+does not keep one idle watchdog per swap.
 
-Every restore path starts Basalt in its own session and leaves it running
-after the process that restored it exits. Closing `bloomery-swap --mcp` or
-its process tree does not stop that restored Basalt. A later swap still
-finds Basalt by its listen port and can stop it.
+Every restore path starts Basalt or llama.cpp in its own session and leaves
+it running after the process that restored it exits. Closing
+`bloomery-swap --mcp` or its process tree does not stop that restored
+server. A later swap still finds Basalt or llama.cpp by its listen port and
+can stop it. Ollama restore loads the model again and leaves `ollama serve`
+running.
 
 A cancel during ComfyUI generation, including an MCP
 `notifications/cancelled` for `generate_image`, interrupts the in-flight
-prompt and then restores Basalt if the swap owes a restore.
+prompt and then restores the engine if the swap owes a restore.
 
 `bloomery-swap` does not stop a ComfyUI process it did not start. If that
-ComfyUI is still running after generation, Basalt is left stopped and the
-swap reports the conflict. The generate_image result still includes the
-image paths that were written. The restore journal stays in place, so
-Basalt comes back after ComfyUI is closed. Starting Basalt while that
-ComfyUI still holds the GPU is refused.
+ComfyUI is still running after generation, the engine is left stopped or
+unloaded and the swap reports the conflict. The generate_image result still
+includes the image paths that were written. The restore journal stays in
+place, so the engine comes back after ComfyUI is closed. Starting the
+engine while that ComfyUI still holds the GPU is refused.
 
 ## Daemon passthrough
 
@@ -145,24 +197,32 @@ lock_path = "/tmp/bloomery-swap.lock"
 hold_secs = 900
 ```
 
-`GET /v1/models` and `POST /v1/chat/completions` for `Qwen4-35B-A3B` go to
-Basalt. The request body and response body are not rewritten. Streaming SSE
-is copied as it arrives, and the passthrough finishes the client response
-when Basalt finishes the stream. After that response ends, the daemon closes
-the client connection, including HTTP/1.1 keep-alive clients. Other bloomery
-model names keep the existing pager path.
+Point `base_url` and `model` at the same engine `bloomery-swap` uses.
+llama.cpp OpenAI traffic uses `http://127.0.0.1:8080/v1` and the model name
+the client sends. Ollama OpenAI traffic uses `http://127.0.0.1:11434/v1`
+and the Ollama model name, for example `llama3.2`.
 
-Basalt also answers read endpoints at the origin root. With passthrough
-enabled, bloomery forwards `GET /health`, `GET /props`, `GET /slots`, and
-`GET /metrics` to Basalt. Those paths are sent to Basalt's host root, not
-under `/v1`. Bloomery keeps its own routes, including `GET /status`.
-These read endpoints do not wait behind a held or in-flight chat. If
-Basalt is down during a swap, they report that promptly.
+`GET /v1/models` and `POST /v1/chat/completions` for the configured model go
+to that engine. The request body and response body are not rewritten.
+Streaming SSE is copied as it arrives, and the passthrough finishes the
+client response when the engine finishes the stream. After that response
+ends, the daemon closes the client connection, including HTTP/1.1
+keep-alive clients. Other bloomery model names keep the existing pager
+path.
 
-Held chats waiting for a swap, and chats forwarded to Basalt, run off the
-daemon HTTP workers. Later requests such as `GET /status` still get a
-worker. Chat forwards stay serialized so Basalt still handles one chat at
-a time.
+Basalt and llama.cpp also answer read endpoints at the origin root. With
+passthrough enabled, bloomery forwards `GET /health`, `GET /props`,
+`GET /slots`, and `GET /metrics` to the configured host. Those paths are
+sent to the engine host root, not under `/v1`. Bloomery keeps its own
+routes, including `GET /status`. These read endpoints do not wait behind a
+held or in-flight chat. If the engine is down during a swap, they report
+that promptly.
+
+Held chats waiting for a swap, and chats forwarded to the engine, run off
+the daemon HTTP workers. Later requests such as `GET /status` still get a
+worker. Chat forwards stay serialized so the engine still handles one chat
+at a time. While a swap holds the lock, chats wait even if Ollama is still
+listening.
 
 Start:
 
