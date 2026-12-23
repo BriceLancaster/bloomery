@@ -44,7 +44,7 @@ impl fmt::Display for SwapError {
             Self::ImageMissing(path) => write!(f, "generated image missing: {}", path.display()),
             Self::ComfyConflict { .. } => write!(
                 f,
-                "ComfyUI is still running and holding the GPU; Basalt was not restarted. Close ComfyUI and Basalt will be restored."
+                "ComfyUI is still running and holding the GPU; the inference engine was not restored. Close ComfyUI and the engine will be restored."
             ),
         }
     }
