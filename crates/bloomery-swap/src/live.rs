@@ -80,13 +80,7 @@ impl Host for LiveHost {
         let log_err = log
             .try_clone()
             .map_err(|e| SwapError::Io(format!("Basalt log clone: {e}")))?;
-        Command::new(&self.cfg.basalt_launcher)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
-            .process_group(0)
-            .spawn()
-            .map_err(|e| SwapError::Host(format!("start Basalt: {e}")))?;
+        proc::spawn_detached(&self.cfg.basalt_launcher, log, log_err)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(self.cfg.ready_wait_secs);
         while std::time::Instant::now() < deadline {
             if http::port_open(&self.cfg.basalt_host, self.cfg.basalt_port) {

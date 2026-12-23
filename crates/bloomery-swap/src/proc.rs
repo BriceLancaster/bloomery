@@ -1,6 +1,33 @@
 use crate::error::SwapError;
-use std::fs;
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Start `program` in a new session and reparent it away from this process.
+///
+/// `setsid -f` forks, starts the program as a session leader, and exits, so
+/// the restored process is not a child of the swap, watchdog, or daemon that
+/// launched it.
+pub fn spawn_detached(program: &Path, stdout: File, stderr: File) -> Result<(), SwapError> {
+    let status = Command::new("setsid")
+        .arg("-f")
+        .arg("--")
+        .arg(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .status()
+        .map_err(|e| SwapError::Host(format!("start detached {}: {e}", program.display())))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(SwapError::Host(format!(
+            "detached start of {} failed: {status}",
+            program.display()
+        )))
+    }
+}
 
 pub fn port_open(host: &str, port: u16) -> bool {
     crate::http::port_open(host, port)

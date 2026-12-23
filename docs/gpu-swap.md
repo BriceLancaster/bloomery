@@ -109,6 +109,11 @@ the journal does not ask for a restore. The watchdog exits when that
 journal is cleared, so a long-lived MCP server does not keep one idle
 watchdog per swap.
 
+Every restore path starts Basalt in its own session and leaves it running
+after the process that restored it exits. Closing `bloomery-swap --mcp` or
+its process tree does not stop that restored Basalt. A later swap still
+finds Basalt by its listen port and can stop it.
+
 `bloomery-swap` does not stop a ComfyUI process it did not start. If that
 ComfyUI is still running after generation, Basalt is left stopped and the
 swap reports the conflict. The generate_image result still includes the
