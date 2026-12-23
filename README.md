@@ -145,7 +145,8 @@ semantic store, appliance boot) is not built. See
   the engine is not restored while that ComfyUI still holds the GPU. Hermes
   can call the same binary as a CLI or as `bloomery-swap --mcp`. The GPU
   swap tool and Basalt passthrough were live-verified on the RTX 5080 on
-  Dec 23, 2026.
+  Dec 23, 2026. Agents can follow the
+  [GPU swap skill](skills/gpu-swap/SKILL.md).
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every
   admission, decision, paging op, refusal and degradation is a line in it, and
   every row carries its writer's wall-clock stamp (`epoch_ms`) so a row can be
@@ -558,6 +559,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Documents
 
 * [GPU swap and inference passthrough](docs/gpu-swap.md), agent command, engine selection, Hermes profile, launcher notes
+* [GPU swap skill](skills/gpu-swap/SKILL.md), setup and operation for agents using bloomery-swap
 * [GPU swap live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md), RTX 5080 run on Dec 23, 2026
 * [Design spec](docs/superpowers/specs/2026-08-14-bloomery-design.md), mission, laws, architecture, phases
 * [Kill gates G1–G4](docs/gates.md), pre-registered, frozen before any instrument existed
