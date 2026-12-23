@@ -47,6 +47,16 @@ fn pager_with_probes(
     replies: usize,
     used: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 ) -> (Pager<FakeSubstrate>, std::path::PathBuf, Arc<AtomicUsize>) {
+    pager_with_budget(dir, replies, BUDGET, 0, used)
+}
+
+fn pager_with_budget(
+    dir: &std::path::Path,
+    replies: usize,
+    budget: u64,
+    boot_used: u64,
+    used: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+) -> (Pager<FakeSubstrate>, std::path::PathBuf, Arc<AtomicUsize>) {
     let jpath = dir.join("j.jsonl");
     let journal = bloomery_core::journal::Journal::open(&jpath).unwrap();
     let imgdir = dir.join("img");
@@ -63,9 +73,10 @@ fn pager_with_probes(
         images,
         Box::new(move || {
             free_calls_clone.fetch_add(1, Ordering::SeqCst);
-            Some(BUDGET)
+            Some(budget)
         }),
     );
+    p.set_boot_used_bytes(Some(boot_used));
     p.set_used_vram(Box::new(move || used()));
     (p, jpath, free_calls)
 }
@@ -222,8 +233,8 @@ fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
         "precondition: without the external residual, a2 would fit on the static budget"
     );
     assert!(
-        external + charged > BUDGET,
-        "precondition: external plus charged exceeds the boot-time total"
+        external + charged + KV_BYTES > BUDGET,
+        "precondition: growth plus charged plus the new demand exceeds the boot-time total"
     );
     used_sample.store(charged + external, Ordering::SeqCst);
 
@@ -261,8 +272,112 @@ fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
         "detail must name bytes needed: {detail}"
     );
     assert!(
-        detail.contains(&format!("external {external} B")),
-        "detail must name bytes external: {detail}"
+        detail.contains(&format!("growth {external} B")),
+        "detail must name post-boot growth: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("charged {charged} B")),
+        "detail must name bytes charged: {detail}"
+    );
+}
+
+/// Other processes already held VRAM at boot. That occupancy already lowered
+/// the boot-time free budget, so it must not be counted again as growth.
+/// A first admission that fits in the remaining room is admitted.
+#[test]
+fn occupancy_already_present_at_boot_does_not_refuse_a_fitting_admission() {
+    let dir = fresh_dir("bloomery-external-vram-boot-occupied");
+    // Live-run shape, scaled: boot free is the budget, boot used is large.
+    let budget = 830 * MIB;
+    let boot_used = 15_026 * MIB;
+    let demand = WEIGHTS + KV_BYTES;
+    assert!(
+        demand <= budget,
+        "precondition: the first admission fits in the remaining boot-time room"
+    );
+
+    let used_sample = Arc::new(AtomicU64::new(boot_used));
+    let used_sample_clone = Arc::clone(&used_sample);
+    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
+    let (mut p, _, _) = pager_with_budget(&dir, 1, budget, boot_used, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("boot occupancy already reduced free VRAM; a fitting admission must proceed");
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+}
+
+/// Outside VRAM grows after boot by enough that charged plus the new demand
+/// no longer fits in the remaining room. Refuse and journal the arithmetic,
+/// including the demand the old comparison omitted.
+#[test]
+fn post_boot_growth_that_leaves_no_room_for_demand_refuses() {
+    let dir = fresh_dir("bloomery-external-vram-growth");
+    let boot_used = 15_026 * MIB;
+    let used_sample = Arc::new(AtomicU64::new(boot_used));
+    let used_sample_clone = Arc::clone(&used_sample);
+    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_budget(&dir, 2, BUDGET, boot_used, used);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    used_sample.store(boot_used, Ordering::SeqCst);
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("no growth yet, and a1 fits in the boot-time budget");
+
+    let charged = WEIGHTS + KV_BYTES;
+    let growth = 100 * MIB;
+    assert!(
+        growth + charged <= BUDGET,
+        "precondition: growth plus charged still fits, so a check that omits demand would admit"
+    );
+    assert!(
+        growth + charged + KV_BYTES > BUDGET,
+        "precondition: growth plus charged plus a2's demand does not fit"
+    );
+    assert!(
+        charged + KV_BYTES <= BUDGET,
+        "precondition: without the growth, a2 would fit on the static budget"
+    );
+    used_sample.store(boot_used + charged + growth, Ordering::SeqCst);
+
+    let needed = KV_BYTES;
+    match p.infer(&a2.id, "hello from a2", 16, None) {
+        Err(PagerError::Refused {
+            needed: got_needed, ..
+        }) => {
+            assert_eq!(got_needed, needed);
+        }
+        other => panic!(
+            "expected Refused when post-boot growth leaves no room for demand, got {other:?}"
+        ),
+    }
+
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+    assert_eq!(agent_state(&p, &a2.id), "fresh");
+
+    let events = replay(&jpath).unwrap();
+    let detail = events.iter().find_map(|e| match e {
+        Event::Refusal { id, detail, .. } if id == &a2.id => Some(detail.clone()),
+        _ => None,
+    });
+    let detail = detail.expect("refusal journaled for a2");
+    assert!(
+        detail.contains(&format!("needed {needed} B")),
+        "detail must name bytes needed: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("growth {growth} B")),
+        "detail must name post-boot growth: {detail}"
     );
     assert!(
         detail.contains(&format!("charged {charged} B")),

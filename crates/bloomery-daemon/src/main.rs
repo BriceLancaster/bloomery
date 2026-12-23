@@ -153,6 +153,14 @@ fn run(config: Config, journal: Journal) -> ! {
     }
 
     let mut pager = Pager::new(substrate, journal, images, Box::new(move || probe));
+    // One-shot boot used-sample: the baseline for post-boot growth.
+    // Occupancy already present at boot has already lowered `probe`, so
+    // admission compares growth against that remaining free budget.
+    let boot_used = used_vram_bytes(|cmd, args| {
+        let output = Command::new(cmd).args(args).output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    pager.set_boot_used_bytes(boot_used);
     // Live used-sample, admission only: computes the external residual
     // (`used - charged`). It does not replace the boot-time free budget
     // closed over above, and it is never subtracted from that budget.

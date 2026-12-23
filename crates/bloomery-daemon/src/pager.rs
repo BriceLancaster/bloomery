@@ -206,6 +206,10 @@ pub struct Pager<S: Substrate> {
     /// `None` sample as unmeasured, which would cap every existing
     /// multi-resident test at one agent.
     used_vram_wired: bool,
+    /// Driver used-bytes captured once at boot. `None` means that sample
+    /// was missing. Growth is live external minus this baseline, so VRAM
+    /// other processes already held at boot is not counted twice.
+    boot_used_bytes: Option<u64>,
     overhead_bytes: u64,
     /// Per-context runtime reservation; see [`DEFAULT_CTX_OVERHEAD_BYTES`]
     /// and [`Pager::set_ctx_overhead_bytes`].
@@ -300,6 +304,7 @@ impl<S: Substrate> Pager<S> {
             free_vram,
             used_vram: Box::new(|| None),
             used_vram_wired: false,
+            boot_used_bytes: None,
             overhead_bytes: DEFAULT_OVERHEAD_BYTES,
             ctx_overhead_bytes: DEFAULT_CTX_OVERHEAD_BYTES,
             n_gpu_layers: DEFAULT_N_GPU_LAYERS,

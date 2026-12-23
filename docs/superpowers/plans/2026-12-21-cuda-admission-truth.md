@@ -178,7 +178,7 @@ Behavior, pinned by tests with an injectable `used_vram` closure:
 
 - Used sample missing, or used below charged: journal once `external vram unmeasured; residency capped at 1 agent`, and a second new agent is refused the same way an unmeasured free budget already refuses a second resident. The static `free_vram` closure is not called again.
 - Used sample equals charged (`external == Some(0)`): placement proceeds on the static budget alone.
-- Used sample exceeds charged, and `external + charged` exceeds the static total the pager already stored at boot: `place` returns the existing refusal type with bytes needed, bytes external, and bytes charged in the detail. No context is opened.
+- Used sample exceeds charged, and post-boot growth plus charged plus the new demand exceeds the static total the pager already stored at boot: `place` returns the existing refusal type with bytes needed, bytes growth, and bytes charged in the detail. No context is opened. Absolute external occupancy is not compared to the free budget: boot occupancy already lowered that budget.
 - An agent that is already resident is not evicted because the external sample appeared.
 
 The `free_vram` closure passed to `Pager::new` remains `Box::new(move || probe)` with `probe` captured once at boot. The new closure calls `used_vram_bytes` on each `place`. Tests pass a fake, so they do not spawn `nvidia-smi`.
@@ -233,3 +233,7 @@ git commit -m "docs: record the external used-sample ruling"
 - Spec coverage: external residual is Tasks 1–3. The standing-ruling amendment is Task 4. The window-law subtraction is explicitly not a task because `usable_window` already does it. Sibling-blindness and test-command landing are named and deferred. CUDA is a recording gap, not a code claim.
 - Rejected designs are listed so a later agent does not re-propose them: live free reread, `GeometryInput` sibling terms, placement-time downsize, redefining `fixture_landed`.
 - Types: `external_used_bytes(Option<u64>, u64) -> Option<u64>` and `used_vram_bytes` match across Tasks 1–3.
+
+## Amendment (2026-12-23)
+
+A live RTX 5080 boot found that Task 3 compared absolute `external + charged` to the boot-time free budget. Occupancy already present at boot had already lowered that free budget, so the same bytes were counted twice, and the new demand was omitted from the comparison. The corrected fit is `growth + charged + demand` against the boot-time free budget, where `growth = external - boot_used`. A missing boot used sample stays `None`.

@@ -3,6 +3,8 @@
 //! The boot-time `free_vram` closure stays the static budget. This module
 //! samples driver used-bytes only at `place`, and only to compute the
 //! external residual. A missing or self-contradictory sample stays `None`.
+//! Boot occupancy is already reflected in the free budget, so the fit
+//! decision uses post-boot growth, not the absolute used sample.
 
 use bloomery_core::vram::external_used_bytes;
 use bloomery_substrate::Substrate;
@@ -29,6 +31,15 @@ impl<S: Substrate> Pager<S> {
         self.used_vram_wired = true;
     }
 
+    /// Records the one-shot driver used-bytes sample taken at boot.
+    ///
+    /// `None` means that sample was missing. The admission check then
+    /// cannot tell boot occupancy from later growth, so it degrades like
+    /// any other unmeasured used sample.
+    pub fn set_boot_used_bytes(&mut self, boot_used_bytes: Option<u64>) {
+        self.boot_used_bytes = boot_used_bytes;
+    }
+
     /// Bytes this pager has already charged: loaded effective weights plus
     /// resident reservations. The same two sums placement already uses.
     pub(super) fn charged_bytes(&self) -> u64 {
@@ -38,10 +49,11 @@ impl<S: Substrate> Pager<S> {
 
     /// Samples used bytes and decides whether this admission may proceed
     /// on the static budget, must fall back to the unmeasured cap, or
-    /// must refuse because a measured external residual does not fit.
+    /// must refuse because post-boot external growth leaves no room for
+    /// the new demand.
     ///
     /// Does not read `memory.free`. The static budget is consulted only
-    /// when a residual was actually measured, and only as the boot-time
+    /// when growth was actually measured, and only as the boot-time
     /// total already stored on the pager.
     pub(super) fn check_external_admission(
         &mut self,
@@ -54,7 +66,14 @@ impl<S: Substrate> Pager<S> {
         }
 
         let charged = self.charged_bytes();
-        match external_used_bytes((self.used_vram)(), charged) {
+        let growth = match (
+            external_used_bytes((self.used_vram)(), charged),
+            self.boot_used_bytes,
+        ) {
+            (Some(external), Some(boot_used)) => Some(external.saturating_sub(boot_used)),
+            _ => None,
+        };
+        match growth {
             None => {
                 if !self.external_vram_unmeasured_logged {
                     self.external_vram_unmeasured_logged = true;
@@ -65,13 +84,13 @@ impl<S: Substrate> Pager<S> {
                 }
                 Ok(ExternalAdmission::UnmeasuredCap)
             }
-            Some(external) => {
+            Some(growth) => {
                 if let Some(total) = self.probe_free_vram()? {
-                    if external.saturating_add(charged) > total {
+                    if growth.saturating_add(charged).saturating_add(demand) > total {
                         jrnl::scheduler_decision(&mut self.journal, id, "refuse", &[])?;
-                        let free = total.saturating_sub(charged).saturating_sub(external);
+                        let free = total.saturating_sub(charged).saturating_sub(growth);
                         let detail = format!(
-                            "external vram: needed {demand} B, external {external} B, \
+                            "external vram: needed {demand} B, growth {growth} B, \
                              charged {charged} B vs budget {total} B"
                         );
                         jrnl::refusal(

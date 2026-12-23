@@ -142,11 +142,14 @@ Limits after Phase 2a, all known and none hidden:
   contexts from that number (reservation accounting) and never re-reads
   driver free, because a live free read already excludes what the pager
   allocated and subtracting residents from it would double-count. Driver
-  used is sampled at admission, and only there, to compute the external
-  residual (`used` minus the bytes bloomery has already charged). A missing
-  or self-contradictory used sample stays unmeasured (`None`, never zero)
-  and caps residency at one agent. A measured residual that does not fit
-  beside the current charges refuses with the arithmetic.
+  used is sampled once at boot and again at admission, and only to compute
+  the external residual (`used` minus the bytes bloomery has already
+  charged). Boot occupancy is already reflected in the free budget, so the
+  fit decision uses post-boot growth (`external` minus the boot used
+  sample), plus current charges, plus the new demand. A missing or
+  self-contradictory used sample stays unmeasured (`None`, never zero) and
+  caps residency at one agent. Growth that leaves no room for the new
+  admission refuses with the arithmetic.
 * **Weights are charged but never evicted.** They spend from the same budget
   KV does, so residency planning is honest about them; nothing, however,
   unloads a model automatically to make room. `POST /models/{m}/unload` is the

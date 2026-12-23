@@ -1898,6 +1898,13 @@ requested context window; still unaddressed, unchanged by this turn.
   the sample is missing or `used < charged`. `None` degrades like an
   unmeasured free budget. This does not replace the boot-time free budget
   and is never subtracted from it.
+- **External growth, not absolute occupancy (2026-12-23):** VRAM other
+  processes already held at boot has already lowered the boot-time free
+  budget. Admission therefore compares post-boot growth, not absolute
+  external bytes: `growth = external - boot_used`, or `None` when either
+  sample is missing. Refuse when `growth + charged + demand` exceeds the
+  boot-time free budget. A fitting admission is allowed when the only
+  external occupancy was already present at boot.
 - **Anti-ratchet**: self-measured (POST) profiles never clamp geometry
   via `measured_ceiling`; external profiles do.
 - **`SendLlama`**: the `unsafe impl Send` lives in the daemon beside
