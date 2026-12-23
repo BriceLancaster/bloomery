@@ -20,3 +20,18 @@ pub fn free_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(run: R) 
     // Parse as u64 MiB, multiply by 1024*1024 to get bytes (checked for overflow)
     first_line.parse::<u64>().ok()?.checked_mul(1024 * 1024)
 }
+
+/// Bytes some other occupant is holding, given one driver used-sample
+/// and the bytes this pager has already charged.
+///
+/// `None` when the sample is missing or when `used_bytes < charged_bytes`
+/// (the driver and the books disagree). Never returns a clamped zero for
+/// that disagreement. A real zero is `Some(0)`: the driver used exactly
+/// what bloomery charged.
+pub fn external_used_bytes(used_bytes: Option<u64>, charged_bytes: u64) -> Option<u64> {
+    let used = used_bytes?;
+    if used < charged_bytes {
+        return None;
+    }
+    Some(used - charged_bytes)
+}
