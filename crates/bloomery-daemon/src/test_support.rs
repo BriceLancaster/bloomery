@@ -13,9 +13,10 @@ use bloomery_substrate::fake::FakeSubstrate;
 use bloomery_substrate::Reply;
 
 use crate::agents::ImageStore;
-use crate::http::{serve, serve_shared_with_memory, ServerHandle};
+use crate::http::{serve, serve_shared_with_memory, serve_shared_with_passthrough, ServerHandle};
 use crate::memory::MemoryContext;
 use crate::pager::Pager;
+use crate::passthrough::PassthroughConfig;
 
 /// Plenty for any test that infers a handful of times without running dry —
 /// draining the queue with none left is a hard error in `FakeSubstrate`,
@@ -148,6 +149,18 @@ pub fn serve_fake_with_tier(name: &str, emulated: bool) -> (u16, ServerHandle) {
 /// config the caller has no way to hand in here — the tests that need this
 /// (forcing a load failure via a directory at the store path, e.g.) need
 /// control of `memory`'s own construction anyway.
+/// [`serve_fake`] with Basalt passthrough enabled, for proxy tests.
+pub fn serve_fake_with_passthrough(passthrough: PassthroughConfig) -> (u16, ServerHandle) {
+    let (dir, pager) = build_fake_pager();
+    let (port, mut handle) = serve_shared_with_passthrough(
+        std::sync::Arc::new(std::sync::Mutex::new(pager)),
+        0,
+        passthrough,
+    );
+    handle.set_scratch_dir(dir);
+    (port, handle)
+}
+
 pub fn serve_fake_with_memory(memory: std::sync::Arc<MemoryContext>) -> (u16, ServerHandle) {
     let (dir, pager) = build_fake_pager();
     let (port, mut handle) =

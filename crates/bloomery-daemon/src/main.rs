@@ -123,7 +123,7 @@ fn run(config: Config, journal: Journal) -> ! {
         G5_POST_DISABLED_SKIP_REASON, POST_DISABLED_CODEC_SKIP_REASON,
     };
     use bloomery_daemon::drift::ProfileStore;
-    use bloomery_daemon::http::serve_shared_with_swap_and_memory;
+    use bloomery_daemon::http::serve_daemon;
     use bloomery_daemon::llama_send::SendLlama;
     use bloomery_daemon::memory::build_memory;
     use bloomery_daemon::pager::Pager;
@@ -280,8 +280,13 @@ fn run(config: Config, journal: Journal) -> ! {
     // operator's `[memory]` config — a load failure degrades to
     // `disabled_reason` rather than blocking boot, so this call never fails.
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) =
-        serve_shared_with_swap_and_memory(Arc::clone(&pager), config.port, swap, memory);
+    let (bound_port, _handle) = serve_daemon(
+        Arc::clone(&pager),
+        config.port,
+        swap,
+        memory,
+        config.passthrough.clone(),
+    );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (data_dir={}; models: {}; tier: {} \
          {}; POST: {})",
@@ -422,9 +427,52 @@ fn run(config: Config, journal: Journal) -> ! {
 /// instead of a daemon that looks alive and answers every request with
 /// `unknown_model`.
 #[cfg(not(feature = "llama"))]
-fn run(_config: Config, _journal: Journal) -> ! {
-    fail(
-        "built without the `llama` feature; this daemon build cannot load models and serves no \
-         requests (rebuild with `--features llama`)",
-    )
+fn run(config: Config, journal: Journal) -> ! {
+    if !config.passthrough.enabled {
+        fail(
+            "built without the `llama` feature; this daemon build cannot load models and serves no \
+             requests (rebuild with `--features llama`, or enable [passthrough] for a Basalt proxy)",
+        )
+    }
+    use std::sync::{Arc, Mutex};
+
+    use bloomery_daemon::agents::ImageStore;
+    use bloomery_daemon::drift::ProfileStore;
+    use bloomery_daemon::http::serve_daemon;
+    use bloomery_daemon::memory::build_memory;
+    use bloomery_daemon::pager::Pager;
+    use bloomery_daemon::swap::SwapContext;
+    use bloomery_substrate::fake::FakeSubstrate;
+
+    if !config.models.is_empty() {
+        fail("passthrough-only boot cannot register local models without the `llama` feature")
+    }
+
+    let images_dir = config.data_dir.join("images");
+    let images = ImageStore::new(&images_dir)
+        .unwrap_or_else(|e| fail(format!("failed to open image store: {e}")));
+    let pager = Pager::new(FakeSubstrate::new(), journal, images, Box::new(|| None));
+    let pager = Arc::new(Mutex::new(pager));
+    let profiles_dir = config.data_dir.join("profiles");
+    let swap = Arc::new(SwapContext::new(
+        config.assay.python.clone(),
+        std::time::Duration::from_secs(config.assay.probe_timeout_secs),
+        ProfileStore::new(profiles_dir),
+        config.tier.clone(),
+    ));
+    let memory = build_memory(&config.memory, &config.data_dir);
+    let (bound_port, _handle) = serve_daemon(
+        Arc::clone(&pager),
+        config.port,
+        swap,
+        memory,
+        config.passthrough.clone(),
+    );
+    println!(
+        "bloomery-daemon serving on 127.0.0.1:{bound_port} (passthrough to {}; model: {})",
+        config.passthrough.base_url, config.passthrough.model
+    );
+    loop {
+        std::thread::park();
+    }
 }

@@ -5,6 +5,7 @@ members = [
     "crates/bloomery-substrate",
     "crates/bloomery-daemon",
     "crates/bloomery-bench",
+    "crates/bloomery-swap",
 ]
 
 [workspace.dependencies]
