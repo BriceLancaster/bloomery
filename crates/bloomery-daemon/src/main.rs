@@ -172,7 +172,7 @@ fn run(config: Config, journal: Journal) -> ! {
     // (driver used minus bloomery's own process memory). It does not
     // replace the boot-time free budget closed over above, and it is
     // never subtracted from that budget.
-    pager.set_used_vram(Box::new(|| used_vram_bytes(smi)));
+    pager.set_used_vram(Box::new(move || used_vram_bytes(smi)));
     pager.set_own_vram(Box::new(move || process_vram_bytes(smi, pid)));
     // Binding obligation carried from Task 13: `Pager`'s own default
     // overhead is zero, and this is the daemon's real construction path, so
