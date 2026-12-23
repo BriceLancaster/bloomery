@@ -29,6 +29,7 @@ pub mod http;
 pub mod llama_send;
 pub mod memory;
 pub mod pager;
+pub mod passthrough;
 pub mod post;
 pub mod swap;
 pub mod task;

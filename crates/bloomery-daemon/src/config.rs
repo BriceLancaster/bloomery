@@ -542,6 +542,10 @@ pub struct Config {
     /// rather than the organ turning itself on under an existing config.
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// Transparent OpenAI passthrough to Basalt. Dark by default so existing
+    /// `/v1` behavior is unchanged until an operator opts in.
+    #[serde(default)]
+    pub passthrough: crate::passthrough::PassthroughConfig,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

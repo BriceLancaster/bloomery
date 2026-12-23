@@ -25,6 +25,7 @@ use crate::api_task;
 use crate::api_v1::{self, V1Body, V1Result};
 use crate::memory::MemoryContext;
 use crate::pager::Pager;
+use crate::passthrough::PassthroughConfig;
 use crate::swap::SwapContext;
 use crate::task::TaskRegistry;
 
@@ -118,7 +119,7 @@ pub fn serve_shared_with_memory<S: Substrate + Send + 'static>(
     port: u16,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, Some(memory))
+    serve_inner(pager, port, None, Some(memory), None)
 }
 
 /// [`serve`] for a caller that needs to keep its own handle on the pager.
@@ -133,7 +134,7 @@ pub fn serve_shared<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None)
+    serve_inner(pager, port, None, None, None)
 }
 
 /// [`serve_shared`] for a daemon that also serves the swap-candidate routes
@@ -149,7 +150,7 @@ pub fn serve_shared_with_swap<S: Substrate + Send + 'static>(
     port: u16,
     swap: Arc<SwapContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), None)
+    serve_inner(pager, port, Some(swap), None, None)
 }
 
 /// [`serve_shared_with_swap`] for a daemon that also serves the memory
@@ -162,7 +163,33 @@ pub fn serve_shared_with_swap_and_memory<S: Substrate + Send + 'static>(
     swap: Arc<SwapContext>,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), Some(memory))
+    serve_inner(pager, port, Some(swap), Some(memory), None)
+}
+
+/// [`serve_shared_with_swap_and_memory`] plus an optional Basalt passthrough.
+pub fn serve_daemon<S: Substrate + Send + 'static>(
+    pager: Arc<Mutex<Pager<S>>>,
+    port: u16,
+    swap: Arc<SwapContext>,
+    memory: Arc<MemoryContext>,
+    passthrough: PassthroughConfig,
+) -> (u16, ServerHandle) {
+    let passthrough = if passthrough.enabled {
+        Some(passthrough)
+    } else {
+        None
+    };
+    serve_inner(pager, port, Some(swap), Some(memory), passthrough)
+}
+
+/// Serve with an optional Basalt passthrough. Existing serve helpers leave
+/// passthrough off so current `/v1` tests keep their pager path.
+pub fn serve_shared_with_passthrough<S: Substrate + Send + 'static>(
+    pager: Arc<Mutex<Pager<S>>>,
+    port: u16,
+    passthrough: PassthroughConfig,
+) -> (u16, ServerHandle) {
+    serve_inner(pager, port, None, None, Some(passthrough))
 }
 
 fn serve_inner<S: Substrate + Send + 'static>(
@@ -170,6 +197,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
     port: u16,
     swap: Option<Arc<SwapContext>>,
     memory: Option<Arc<MemoryContext>>,
+    passthrough: Option<PassthroughConfig>,
 ) -> (u16, ServerHandle) {
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("bloomery-daemon: failed to bind 127.0.0.1:{port}: {e}"));
@@ -197,8 +225,16 @@ fn serve_inner<S: Substrate + Send + 'static>(
             let registry = Arc::clone(&registry);
             let swap = swap.clone();
             let memory = memory.clone();
+            let passthrough = passthrough.clone();
             std::thread::spawn(move || {
-                worker_loop(&server, &pager, &registry, swap.as_ref(), memory.as_ref())
+                worker_loop(
+                    &server,
+                    &pager,
+                    &registry,
+                    swap.as_ref(),
+                    memory.as_ref(),
+                    passthrough.as_ref(),
+                )
             })
         })
         .collect();
@@ -229,6 +265,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
     registry: &Arc<TaskRegistry>,
     swap: Option<&Arc<SwapContext>>,
     memory: Option<&Arc<MemoryContext>>,
+    passthrough: Option<&PassthroughConfig>,
 ) {
     loop {
         let mut request = match server.recv() {
@@ -252,6 +289,13 @@ fn worker_loop<S: Substrate + Send + 'static>(
             .map(|h| h.value.as_str().to_string());
         match read_request(&mut request) {
             Ok((method, segments, body)) => {
+                if let Some(cfg) = passthrough {
+                    if cfg.should_forward(&method, &segments, &body) {
+                        let path = format!("/{}", segments.join("/"));
+                        cfg.forward(request, &method, &path, &body);
+                        continue;
+                    }
+                }
                 if segments.first().map(String::as_str) == Some("v1") {
                     let result =
                         api_v1::dispatch(pager, &method, &segments, &body, agent_header.as_deref());

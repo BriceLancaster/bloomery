@@ -1,0 +1,17 @@
+[package]
+name = "bloomery-swap"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "bloomery-swap"
+path = "src/main.rs"
+
+[dependencies]
+bloomery-core = { path = "../bloomery-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+libc = { workspace = true }

@@ -120,7 +120,14 @@ semantic store, appliance boot) is not built. See
   `/suspend`, `/resume`, `DELETE /agents/{id}`, `/models/{m}/unload`, `/models/{m}/bless`,
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
-  (`GET /v1/models`, `POST /v1/chat/completions`).
+  (`GET /v1/models`, `POST /v1/chat/completions`). When `[passthrough]` is
+  enabled, those two routes for the configured Basalt model are forwarded
+  to Basalt unchanged, including streaming SSE. See
+  [GPU swap and Basalt passthrough](docs/gpu-swap.md).
+* **A GPU swap tool.** `bloomery-swap --prompt "..."` stops Basalt, runs
+  ComfyUI, restores Basalt, and prints the image path. The supervisor runs
+  outside Basalt. Hermes can call the same binary as a CLI or as
+  `bloomery-swap --mcp`.
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every
   admission, decision, paging op, refusal and degradation is a line in it, and
   every row carries its writer's wall-clock stamp (`epoch_ms`) so a row can be
@@ -521,7 +528,8 @@ daemon and no GPU.
 |---|---|
 | `bloomery-core` | GGUF parsing, window law, residency planner, budgets, profiles, journal |
 | `bloomery-substrate` | the `Substrate` trait, a fake for tests, and the llama.cpp backend |
-| `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST |
+| `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST, Basalt passthrough |
+| `bloomery-swap` | GPU handoff from Basalt to ComfyUI and back, CLI and stdio MCP |
 | `bloomery-bench` | the G2 instrument: switch driver + pure report |
 
 ```bash
@@ -531,6 +539,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Documents
 
+* [GPU swap and Basalt passthrough](docs/gpu-swap.md), agent command, Hermes profile, launcher notes
 * [Design spec](docs/superpowers/specs/2026-08-14-bloomery-design.md), mission, laws, architecture, phases
 * [Kill gates G1–G4](docs/gates.md), pre-registered, frozen before any instrument existed
 * [G4 codec-landing protocol](docs/superpowers/evidence/2026-08-15-g4-protocol.md), pre-registered before the codec-gate instrument existed
