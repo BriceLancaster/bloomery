@@ -201,14 +201,18 @@ pub struct Pager<S: Substrate> {
     /// so existing GPU-free tests keep the static-budget path; `main.rs`
     /// and the external-VRAM tests install a real or fake sample.
     used_vram: UsedVramFn,
+    /// Live sample of bloomery's own process GPU memory. Subtracted from
+    /// the driver used total so uncharged context memory is not treated
+    /// as outside growth.
+    own_vram: UsedVramFn,
     /// True once [`Pager::set_used_vram`] has installed a probe. Unwired
     /// pagers skip the external check rather than treating the default
     /// `None` sample as unmeasured, which would cap every existing
     /// multi-resident test at one agent.
     used_vram_wired: bool,
-    /// Driver used-bytes captured once at boot. `None` means that sample
-    /// was missing. Growth is live external minus this baseline, so VRAM
-    /// other processes already held at boot is not counted twice.
+    /// Outside used-bytes captured once at boot: driver used minus
+    /// bloomery's own process memory. `None` means that sample was
+    /// missing. Growth is live external minus this baseline.
     boot_used_bytes: Option<u64>,
     overhead_bytes: u64,
     /// Per-context runtime reservation; see [`DEFAULT_CTX_OVERHEAD_BYTES`]
@@ -303,6 +307,7 @@ impl<S: Substrate> Pager<S> {
             models: HashMap::new(),
             free_vram,
             used_vram: Box::new(|| None),
+            own_vram: Box::new(|| None),
             used_vram_wired: false,
             boot_used_bytes: None,
             overhead_bytes: DEFAULT_OVERHEAD_BYTES,

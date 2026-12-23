@@ -5,8 +5,9 @@
 //! external residual. A missing or self-contradictory sample stays `None`.
 //! Boot occupancy is already reflected in the free budget, so the fit
 //! decision uses post-boot growth, not the absolute used sample.
+//! Bloomery's own process memory is subtracted from the driver total so
+//! uncharged context bytes are not treated as outside growth.
 
-use bloomery_core::vram::external_used_bytes;
 use bloomery_substrate::Substrate;
 
 use super::journal as jrnl;
@@ -16,22 +17,27 @@ use super::{Pager, PagerError, UsedVramFn};
 pub(super) enum ExternalAdmission {
     /// Probe unwired, or residual measured and fits beside current charges.
     Proceed,
-    /// Sample missing or used below charged: cap residency at one agent.
+    /// Sample missing or self-contradictory: cap residency at one agent.
     UnmeasuredCap,
 }
 
 impl<S: Substrate> Pager<S> {
     /// Installs the live used-bytes probe sampled at admission.
     ///
-    /// The sample is used only to compute external bytes
-    /// (`external_used_bytes`). It does not replace [`Pager::new`]'s
-    /// boot-time `free_vram` budget and is never subtracted from it.
+    /// The sample is used only to compute external bytes. It does not
+    /// replace [`Pager::new`]'s boot-time `free_vram` budget and is never
+    /// subtracted from it.
     pub fn set_used_vram(&mut self, used_vram: UsedVramFn) {
         self.used_vram = used_vram;
         self.used_vram_wired = true;
     }
 
-    /// Records the one-shot driver used-bytes sample taken at boot.
+    /// Installs the live sample of bloomery's own process GPU memory.
+    pub fn set_own_vram(&mut self, own_vram: UsedVramFn) {
+        self.own_vram = own_vram;
+    }
+
+    /// Records the one-shot outside used-bytes sample taken at boot.
     ///
     /// `None` means that sample was missing. The admission check then
     /// cannot tell boot occupancy from later growth, so it degrades like
@@ -67,10 +73,10 @@ impl<S: Substrate> Pager<S> {
 
         let charged = self.charged_bytes();
         let growth = match (
-            external_used_bytes((self.used_vram)(), charged),
+            outside_used_bytes((self.used_vram)(), (self.own_vram)()),
             self.boot_used_bytes,
         ) {
-            (Some(external), Some(boot_used)) => Some(external.saturating_sub(boot_used)),
+            (Some(external), Some(boot_external)) => Some(external.saturating_sub(boot_external)),
             _ => None,
         };
         match growth {
@@ -112,4 +118,15 @@ impl<S: Substrate> Pager<S> {
             }
         }
     }
+}
+
+/// Outside bytes: driver used minus bloomery's own process memory.
+/// `None` when either sample is missing or own exceeds the driver total.
+fn outside_used_bytes(used_bytes: Option<u64>, own_bytes: Option<u64>) -> Option<u64> {
+    let used = used_bytes?;
+    let own = own_bytes?;
+    if used < own {
+        return None;
+    }
+    Some(used - own)
 }

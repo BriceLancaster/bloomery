@@ -116,7 +116,7 @@ fn run(config: Config, journal: Journal) -> ! {
     use std::sync::{Arc, Mutex};
 
     use bloomery_core::gguf::parse_gguf_meta;
-    use bloomery_core::vram::{free_vram_bytes, used_vram_bytes};
+    use bloomery_core::vram::{free_vram_bytes, process_vram_bytes, used_vram_bytes};
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::codec_probe::{
         run_boot_codec_probe, run_boot_g5_probe, should_run_codec_probe,
@@ -156,20 +156,24 @@ fn run(config: Config, journal: Journal) -> ! {
     // One-shot boot used-sample: the baseline for post-boot growth.
     // Occupancy already present at boot has already lowered `probe`, so
     // admission compares growth against that remaining free budget.
-    let boot_used = used_vram_bytes(|cmd, args| {
+    let smi = |cmd: &str, args: &[&str]| {
         let output = Command::new(cmd).args(args).output()?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    });
-    pager.set_boot_used_bytes(boot_used);
+    };
+    let pid = std::process::id();
+    let boot_total = used_vram_bytes(smi);
+    let boot_own = process_vram_bytes(smi, pid);
+    let boot_external = match (boot_total, boot_own) {
+        (Some(total), Some(own)) if total >= own => Some(total - own),
+        _ => None,
+    };
+    pager.set_boot_used_bytes(boot_external);
     // Live used-sample, admission only: computes the external residual
-    // (`used - charged`). It does not replace the boot-time free budget
-    // closed over above, and it is never subtracted from that budget.
-    pager.set_used_vram(Box::new(|| {
-        used_vram_bytes(|cmd, args| {
-            let output = Command::new(cmd).args(args).output()?;
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        })
-    }));
+    // (driver used minus bloomery's own process memory). It does not
+    // replace the boot-time free budget closed over above, and it is
+    // never subtracted from that budget.
+    pager.set_used_vram(Box::new(|| used_vram_bytes(smi)));
+    pager.set_own_vram(Box::new(move || process_vram_bytes(smi, pid)));
     // Binding obligation carried from Task 13: `Pager`'s own default
     // overhead is zero, and this is the daemon's real construction path, so
     // it must wire the operator's configured overhead itself. The same

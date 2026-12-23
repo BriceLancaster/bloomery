@@ -143,10 +143,11 @@ Limits after Phase 2a, all known and none hidden:
   driver free, because a live free read already excludes what the pager
   allocated and subtracting residents from it would double-count. Driver
   used is sampled once at boot and again at admission, and only to compute
-  the external residual (`used` minus the bytes bloomery has already
-  charged). Boot occupancy is already reflected in the free budget, so the
-  fit decision uses post-boot growth (`external` minus the boot used
-  sample), plus current charges, plus the new demand. A missing or
+  the external residual (driver used minus bloomery's own process GPU
+  memory). Boot occupancy is already reflected in the free budget, so the
+  fit decision uses post-boot growth (`external` minus the boot external
+  sample), plus current charges, plus the new demand. Bloomery's own
+  post-boot GPU memory is not external growth. A missing or
   self-contradictory used sample stays unmeasured (`None`, never zero) and
   caps residency at one agent. Growth that leaves no room for the new
   admission refuses with the arithmetic.

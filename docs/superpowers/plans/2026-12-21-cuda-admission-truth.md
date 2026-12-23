@@ -236,4 +236,6 @@ git commit -m "docs: record the external used-sample ruling"
 
 ## Amendment (2026-12-23)
 
-A live RTX 5080 boot found that Task 3 compared absolute `external + charged` to the boot-time free budget. Occupancy already present at boot had already lowered that free budget, so the same bytes were counted twice, and the new demand was omitted from the comparison. The corrected fit is `growth + charged + demand` against the boot-time free budget, where `growth = external - boot_used`. A missing boot used sample stays `None`.
+A live RTX 5080 boot found that Task 3 compared absolute `external + charged` to the boot-time free budget. Occupancy already present at boot had already lowered that free budget, so the same bytes were counted twice, and the new demand was omitted from the comparison. The corrected fit is `growth + charged + demand` against the boot-time free budget, where `growth = external - boot_external`. A missing boot used sample stays `None`.
+
+A later 5080 rerun found that `external = used - charged` treated bloomery's own uncharged CUDA context as outside growth. External bytes are now driver used minus bloomery's own process sample (`nvidia-smi --query-compute-apps=pid,used_memory`). A successful listing that does not name bloomery's pid is a measured zero. A failed or unparseable own-process sample stays `None`.

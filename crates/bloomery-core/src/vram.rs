@@ -38,6 +38,50 @@ pub fn used_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(run: R) 
     first_line.parse::<u64>().ok()?.checked_mul(1024 * 1024)
 }
 
+/// One process's GPU used bytes, via `nvidia-smi --query-compute-apps`.
+///
+/// A successful listing that does not name `pid` is a measured zero: that
+/// process currently holds no compute memory. A missing binary, a failed
+/// query, or an unparseable row for `pid` is `None`. Never zero-fills a
+/// failed sample.
+pub fn process_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(
+    run: R,
+    pid: u32,
+) -> Option<u64> {
+    let output = run(
+        "nvidia-smi",
+        &[
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ],
+    )
+    .ok()?;
+
+    let mut found = 0u64;
+    let mut saw_pid = false;
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (pid_text, mem_text) = line.split_once(',')?;
+        let row_pid = pid_text.trim().parse::<u32>().ok()?;
+        if row_pid != pid {
+            // A foreign row still has to parse, or the listing is untrustworthy.
+            mem_text.trim().parse::<u64>().ok()?;
+            continue;
+        }
+        let mib = mem_text.trim().parse::<u64>().ok()?;
+        found = found.saturating_add(mib.checked_mul(1024 * 1024)?);
+        saw_pid = true;
+    }
+    if saw_pid {
+        Some(found)
+    } else {
+        Some(0)
+    }
+}
+
 /// Bytes some other occupant is holding, given one driver used-sample
 /// and the bytes this pager has already charged.
 ///

@@ -1894,17 +1894,19 @@ requested context window; still unaddressed, unchanged by this turn.
   excludes allocated contexts → double-count). See the external
   used-sample ruling below.
 - **External used-sample (2026-12-21):** a live `memory.used` read is allowed
-  at admission and only there. `external = used - charged`, or `None` when
-  the sample is missing or `used < charged`. `None` degrades like an
-  unmeasured free budget. This does not replace the boot-time free budget
-  and is never subtracted from it.
+  at admission and only there. `external = used - own`, where `own` is
+  bloomery's own process GPU memory, or `None` when either sample is
+  missing or `used < own`. `None` degrades like an unmeasured free budget.
+  This does not replace the boot-time free budget and is never subtracted
+  from it.
 - **External growth, not absolute occupancy (2026-12-23):** VRAM other
   processes already held at boot has already lowered the boot-time free
   budget. Admission therefore compares post-boot growth, not absolute
-  external bytes: `growth = external - boot_used`, or `None` when either
+  external bytes: `growth = external - boot_external`, or `None` when either
   sample is missing. Refuse when `growth + charged + demand` exceeds the
   boot-time free budget. A fitting admission is allowed when the only
-  external occupancy was already present at boot.
+  external occupancy was already present at boot. Bloomery's own post-boot
+  GPU memory, including an uncharged CUDA context, is not external growth.
 - **Anti-ratchet**: self-measured (POST) profiles never clamp geometry
   via `measured_ceiling`; external profiles do.
 - **`SendLlama`**: the `unsafe impl Send` lives in the daemon beside

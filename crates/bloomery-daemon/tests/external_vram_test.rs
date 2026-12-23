@@ -78,6 +78,20 @@ fn pager_with_budget(
     );
     p.set_boot_used_bytes(Some(boot_used));
     p.set_used_vram(Box::new(move || used()));
+    p.set_own_vram(Box::new(|| Some(0)));
+    (p, jpath, free_calls)
+}
+
+fn pager_with_own(
+    dir: &std::path::Path,
+    replies: usize,
+    budget: u64,
+    boot_external: u64,
+    used: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    own: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+) -> (Pager<FakeSubstrate>, std::path::PathBuf, Arc<AtomicUsize>) {
+    let (mut p, jpath, free_calls) = pager_with_budget(dir, replies, budget, boot_external, used);
+    p.set_own_vram(Box::new(move || own()));
     (p, jpath, free_calls)
 }
 
@@ -132,16 +146,18 @@ fn missing_used_sample_caps_residency_at_one_and_does_not_reread_free() {
     assert_eq!(degraded, 1, "said once, not once per placement");
 }
 
-/// A used sample below bloomery's charged bytes is the probe disagreeing
-/// with the books: `None`, never a clamped zero, and the same cap of one.
+/// Own process memory above the driver total is the probe disagreeing
+/// with itself: `None`, never a clamped zero, and the same cap of one.
 #[test]
 fn used_below_charged_is_unmeasured_and_caps_residency_at_one() {
     let dir = fresh_dir("bloomery-external-vram-below-charged");
-    // 100 B is above the empty pager's charged 0, so the first admission
-    // still proceeds; after a1 is resident, charged exceeds 100 and the
-    // sample becomes unmeasured.
-    let used = Arc::new(|| Some(100));
-    let (mut p, jpath, free_calls) = pager_with_probes(&dir, 2, used);
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, free_calls) = pager_with_own(&dir, 2, BUDGET, 0, used, own);
     register_qwen(&mut p, &dir);
 
     let a1 = p
@@ -152,10 +168,12 @@ fn used_below_charged_is_unmeasured_and_caps_residency_at_one() {
         .unwrap();
 
     p.infer(&a1.id, "hello from a1", 16, None).unwrap();
+    used_sample.store(100, Ordering::SeqCst);
+    own_sample.store(200, Ordering::SeqCst);
     let free_after_first = free_calls.load(Ordering::SeqCst);
     match p.infer(&a2.id, "hello from a2", 16, None) {
         Err(PagerError::Refused { .. }) => {}
-        other => panic!("expected refusal when used is below charged, got {other:?}"),
+        other => panic!("expected refusal when own memory exceeds the driver total, got {other:?}"),
     }
     assert_eq!(
         free_calls.load(Ordering::SeqCst),
@@ -179,9 +197,12 @@ fn used_below_charged_is_unmeasured_and_caps_residency_at_one() {
 fn used_equal_to_charged_places_on_the_static_budget() {
     let dir = fresh_dir("bloomery-external-vram-zero");
     let used_sample = Arc::new(AtomicU64::new(0));
-    let used_sample_clone = Arc::clone(&used_sample);
-    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
-    let (mut p, _, _) = pager_with_probes(&dir, 2, used);
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, _, _) = pager_with_own(&dir, 2, BUDGET, 0, used, own);
     register_qwen(&mut p, &dir);
 
     let a1 = p
@@ -192,11 +213,13 @@ fn used_equal_to_charged_places_on_the_static_budget() {
         .unwrap();
 
     used_sample.store(0, Ordering::SeqCst);
+    own_sample.store(0, Ordering::SeqCst);
     p.infer(&a1.id, "hello from a1", 16, None)
         .expect("empty books and used 0 means external 0");
 
     let charged_after_a1 = WEIGHTS + KV_BYTES;
     used_sample.store(charged_after_a1, Ordering::SeqCst);
+    own_sample.store(charged_after_a1, Ordering::SeqCst);
     p.infer(&a2.id, "hello from a2", 16, None)
         .expect("external 0 leaves the static budget in charge, and both contexts fit");
 
@@ -211,9 +234,12 @@ fn used_equal_to_charged_places_on_the_static_budget() {
 fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
     let dir = fresh_dir("bloomery-external-vram-refuse");
     let used_sample = Arc::new(AtomicU64::new(0));
-    let used_sample_clone = Arc::clone(&used_sample);
-    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
-    let (mut p, jpath, _) = pager_with_probes(&dir, 2, used);
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_own(&dir, 2, BUDGET, 0, used, own);
     register_qwen(&mut p, &dir);
 
     let a1 = p
@@ -224,6 +250,7 @@ fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
         .unwrap();
 
     used_sample.store(0, Ordering::SeqCst);
+    own_sample.store(0, Ordering::SeqCst);
     p.infer(&a1.id, "hello from a1", 16, None).unwrap();
 
     let charged = WEIGHTS + KV_BYTES;
@@ -237,6 +264,7 @@ fn measured_external_that_does_not_fit_refuses_without_opening_a_context() {
         "precondition: growth plus charged plus the new demand exceeds the boot-time total"
     );
     used_sample.store(charged + external, Ordering::SeqCst);
+    own_sample.store(charged, Ordering::SeqCst);
 
     let creates_before = substrate_calls(&p, "create_context");
     let needed = KV_BYTES;
@@ -318,9 +346,12 @@ fn post_boot_growth_that_leaves_no_room_for_demand_refuses() {
     let dir = fresh_dir("bloomery-external-vram-growth");
     let boot_used = 15_026 * MIB;
     let used_sample = Arc::new(AtomicU64::new(boot_used));
-    let used_sample_clone = Arc::clone(&used_sample);
-    let used = Arc::new(move || Some(used_sample_clone.load(Ordering::SeqCst)));
-    let (mut p, jpath, _) = pager_with_budget(&dir, 2, BUDGET, boot_used, used);
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_own(&dir, 2, BUDGET, boot_used, used, own);
     register_qwen(&mut p, &dir);
 
     let a1 = p
@@ -331,6 +362,7 @@ fn post_boot_growth_that_leaves_no_room_for_demand_refuses() {
         .unwrap();
 
     used_sample.store(boot_used, Ordering::SeqCst);
+    own_sample.store(0, Ordering::SeqCst);
     p.infer(&a1.id, "hello from a1", 16, None)
         .expect("no growth yet, and a1 fits in the boot-time budget");
 
@@ -349,6 +381,7 @@ fn post_boot_growth_that_leaves_no_room_for_demand_refuses() {
         "precondition: without the growth, a2 would fit on the static budget"
     );
     used_sample.store(boot_used + charged + growth, Ordering::SeqCst);
+    own_sample.store(charged, Ordering::SeqCst);
 
     let needed = KV_BYTES;
     match p.infer(&a2.id, "hello from a2", 16, None) {
@@ -382,5 +415,95 @@ fn post_boot_growth_that_leaves_no_room_for_demand_refuses() {
     assert!(
         detail.contains(&format!("charged {charged} B")),
         "detail must name bytes charged: {detail}"
+    );
+}
+
+/// Bloomery's own post-boot GPU memory, such as a CUDA context that is not
+/// yet in `charged`, must not be counted as external growth.
+#[test]
+fn bloomery_own_post_boot_gpu_memory_is_not_external_growth() {
+    let dir = fresh_dir("bloomery-external-vram-own-context");
+    let demand = WEIGHTS + KV_BYTES;
+    let budget = demand + MIB;
+    let own = 264 * MIB;
+    assert!(
+        demand <= budget,
+        "precondition: the demand alone fits the boot-time budget"
+    );
+    assert!(
+        own + demand > budget,
+        "precondition: counting own memory as growth would refuse"
+    );
+
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own_fn = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, _, _) = pager_with_own(&dir, 1, budget, 0, used, own_fn);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    used_sample.store(own, Ordering::SeqCst);
+    own_sample.store(own, Ordering::SeqCst);
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("bloomery's own post-boot GPU memory is not external growth");
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+}
+
+/// Real outside growth after boot is still counted, even when bloomery also
+/// holds its own post-boot GPU memory.
+#[test]
+fn outside_growth_is_still_counted_beside_bloomery_own_memory() {
+    let dir = fresh_dir("bloomery-external-vram-outside-beside-own");
+    let own = 264 * MIB;
+    let outside = 388 * MIB;
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let own_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let own_clone = Arc::clone(&own_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let own_fn = Arc::new(move || Some(own_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_own(&dir, 2, BUDGET, 0, used, own_fn);
+    register_qwen(&mut p, &dir);
+
+    let a1 = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let a2 = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    used_sample.store(own, Ordering::SeqCst);
+    own_sample.store(own, Ordering::SeqCst);
+    p.infer(&a1.id, "hello from a1", 16, None)
+        .expect("own memory alone is not growth");
+
+    let charged = WEIGHTS + KV_BYTES;
+    assert!(
+        outside + charged + KV_BYTES > BUDGET,
+        "precondition: outside growth plus charged plus demand does not fit"
+    );
+    used_sample.store(own + charged + outside, Ordering::SeqCst);
+    own_sample.store(own + charged, Ordering::SeqCst);
+
+    match p.infer(&a2.id, "hello from a2", 16, None) {
+        Err(PagerError::Refused { .. }) => {}
+        other => panic!("expected refusal when outside growth still counts, got {other:?}"),
+    }
+    assert_eq!(agent_state(&p, &a1.id), "resident");
+
+    let events = replay(&jpath).unwrap();
+    let detail = events.iter().find_map(|e| match e {
+        Event::Refusal { id, detail, .. } if id == &a2.id => Some(detail.clone()),
+        _ => None,
+    });
+    let detail = detail.expect("refusal journaled for a2");
+    assert!(
+        detail.contains(&format!("growth {outside} B")),
+        "detail must name outside growth, not bloomery's own memory: {detail}"
     );
 }

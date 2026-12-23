@@ -1,4 +1,6 @@
-use bloomery_core::vram::{external_used_bytes, free_vram_bytes, used_vram_bytes};
+use bloomery_core::vram::{
+    external_used_bytes, free_vram_bytes, process_vram_bytes, used_vram_bytes,
+};
 use std::cell::RefCell;
 
 #[test]
@@ -133,4 +135,54 @@ fn used_overflow_mib_is_none() {
     });
     assert_eq!(out, None);
     assert!(*seen.borrow(), "runner must be invoked with memory.used");
+}
+
+fn assert_compute_apps_query(cmd: &str, args: &[&str]) {
+    assert_eq!(cmd, "nvidia-smi");
+    assert_eq!(
+        args,
+        &[
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits"
+        ]
+    );
+}
+
+#[test]
+fn process_vram_reads_this_pid() {
+    let out = process_vram_bytes(
+        |cmd, args| {
+            assert_compute_apps_query(cmd, args);
+            Ok("111, 10\n222, 264\n".to_string())
+        },
+        222,
+    );
+    assert_eq!(out, Some(264 * 1024 * 1024));
+}
+
+#[test]
+fn process_vram_absent_pid_is_measured_zero() {
+    let out = process_vram_bytes(|_, _| Ok("111, 10\n".to_string()), 222);
+    assert_eq!(out, Some(0));
+}
+
+#[test]
+fn process_vram_empty_list_is_measured_zero() {
+    let out = process_vram_bytes(|_, _| Ok(String::new()), 222);
+    assert_eq!(out, Some(0));
+}
+
+#[test]
+fn process_vram_missing_binary_is_none() {
+    let out = process_vram_bytes(
+        |_, _| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        222,
+    );
+    assert_eq!(out, None);
+}
+
+#[test]
+fn process_vram_unparseable_own_row_is_none() {
+    let out = process_vram_bytes(|_, _| Ok("222, N/A\n".to_string()), 222);
+    assert_eq!(out, None);
 }
