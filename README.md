@@ -120,9 +120,12 @@ semantic store, appliance boot) is not built. See
   `/suspend`, `/resume`, `DELETE /agents/{id}`, `/models/{m}/unload`, `/models/{m}/bless`,
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
-  (`GET /v1/models`, `POST /v1/chat/completions`). A `.basalt` pack can
-  also sit in `[models]` and load through the native Basalt substrate
-  (`--features basalt`), with KV suspend and resume owned by the pager.
+  (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
+  stops at the fallback template's `\nuser:` boundary when the caller does
+  not pass `stop`, and strips that boundary from the assistant reply. A
+  `.basalt` pack can also sit in `[models]` and load through the native
+  Basalt substrate (`--features basalt`), with KV suspend and resume owned
+  by the pager.
   When `[passthrough]` is
   enabled, those two routes for the configured model are forwarded
   to Basalt, llama.cpp, or Ollama unchanged, including streaming SSE.
@@ -438,8 +441,10 @@ Limits after Phase 2a, all known and none hidden:
 
 Needs a Rust toolchain, a llama.cpp-capable GPU stack, and a `.gguf` on disk.
 A native `.basalt` boot needs `--features basalt` and a Basalt server that
-speaks `/v1/native/*`. Everything except the `llama` feature builds and tests
-GPU-free.
+speaks `/v1/native/*`. After Basalt is loaded, the daemon credits that
+server's resident VRAM back into the boot free sample so the pager does not
+subtract the same weights twice. Everything except the `llama` feature builds
+and tests GPU-free.
 
 ```toml
 # bloomery.toml
@@ -491,10 +496,14 @@ weights_vram_mib = 12288
 
 [basalt]
 bin = "basalt"
+host = "127.0.0.1"                 # passed as `--host` when spawning
 port = 8082
 kv = "int8"
 max_context = 65536
 conversation_cache_mib = 0
+ple_io = "direct"                  # `--ple-io direct`: keep the n-gram table off RAM
+max_running = 1                    # `--max-running 1`
+extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
 
 [tier]
 name = "enthusiast-16gb"

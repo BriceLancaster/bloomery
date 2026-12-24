@@ -559,6 +559,9 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
             .unwrap_or(config.basalt.conversation_cache_mib),
         ready_wait: Duration::from_secs(180),
         model: name.clone(),
+        ple_io: config.basalt.ple_io.clone(),
+        max_running: config.basalt.max_running,
+        extra_args: config.basalt.extra_args.clone(),
     };
     if substrate_cfg.conversation_cache_mib != 0 {
         eprintln!(
@@ -582,10 +585,22 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     let images = ImageStore::new(&images_dir)
         .unwrap_or_else(|e| fail(format!("failed to open image store: {e}")));
 
-    let probe = free_vram_bytes(|cmd, args| {
+    let smi = |cmd: &str, args: &[&str]| {
         let output = Command::new(cmd).args(args).output()?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    });
+    };
+    let weights_vram_bytes = bloomery_daemon::basalt_boot::basalt_weights_charge_bytes(
+        spec.weights_vram_mib(),
+        geometry.weights_vram_bytes,
+    );
+    let basalt_pids = basalt_gpu_pids(&substrate);
+    let probed_free = free_vram_bytes(smi);
+    let basalt_own = sum_process_vram_bytes(smi, &basalt_pids);
+    let resident = bloomery_daemon::basalt_boot::basalt_resident_bytes(
+        basalt_own,
+        weights_vram_bytes.unwrap_or(0),
+    );
+    let probe = bloomery_daemon::basalt_boot::basalt_boot_vram_budget(probed_free, resident);
     if probe.is_none() {
         eprintln!(
             "bloomery-daemon: warning: could not measure free VRAM (nvidia-smi missing or its \
@@ -594,20 +609,25 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     }
 
     let mut pager = Pager::new(substrate, journal, images, Box::new(move || probe));
-    let smi = |cmd: &str, args: &[&str]| {
-        let output = Command::new(cmd).args(args).output()?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    };
     let pid = std::process::id();
     let boot_total = used_vram_bytes(smi);
-    let boot_own = process_vram_bytes(smi, pid);
+    let boot_own = bloomery_daemon::basalt_boot::own_vram_with_basalt(
+        process_vram_bytes(smi, pid),
+        basalt_own.or(Some(0)),
+    );
     let boot_external = match (boot_total, boot_own) {
         (Some(total), Some(own)) if total >= own => Some(total - own),
         _ => None,
     };
     pager.set_boot_used_bytes(boot_external);
     pager.set_used_vram(Box::new(move || used_vram_bytes(smi)));
-    pager.set_own_vram(Box::new(move || process_vram_bytes(smi, pid)));
+    let own_pids = basalt_pids.clone();
+    pager.set_own_vram(Box::new(move || {
+        bloomery_daemon::basalt_boot::own_vram_with_basalt(
+            process_vram_bytes(smi, pid),
+            sum_process_vram_bytes(smi, &own_pids).or(Some(0)),
+        )
+    }));
     pager.set_overhead_bytes(config.overhead_mib.saturating_mul(1024 * 1024));
     pager.set_ctx_overhead_bytes(config.ctx_overhead_mib.saturating_mul(1024 * 1024));
     pager.set_defaults(config.default_priority, config.default_budget_tokens);
@@ -637,14 +657,6 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager
         .apply_measured_geometry(name, geometry.kv_bytes_per_token, geometry.running_bytes)
         .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
-    let weights_vram_bytes = spec
-        .weights_vram_mib()
-        .map(|mib| mib.saturating_mul(1024 * 1024))
-        .or(if geometry.weights_vram_bytes > 0 {
-            Some(geometry.weights_vram_bytes)
-        } else {
-            None
-        });
     pager
         .set_model_tuning(name, spec.n_gpu_layers(), weights_vram_bytes)
         .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
@@ -705,7 +717,14 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         let probe_timeout = std::time::Duration::from_secs(config.assay.probe_timeout_secs);
         std::thread::spawn(move || {
             let runner = PostRunner::new(python, probe_timeout);
-            match run_post(&post_pager, &runner, &models, bound_port, &tier, &profiles_dir) {
+            match run_post(
+                &post_pager,
+                &runner,
+                &models,
+                bound_port,
+                &tier,
+                &profiles_dir,
+            ) {
                 Ok(()) => {
                     if should_run_codec_probe(true, tasks_enabled) {
                         if let Err(e) =
@@ -746,4 +765,40 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     loop {
         std::thread::park();
     }
+}
+
+/// PIDs that may hold the already-loaded Basalt pack: the spawned child and
+/// its descendants, or the listeners on an attached `base_url` port.
+#[cfg(feature = "basalt")]
+fn basalt_gpu_pids(substrate: &bloomery_substrate::basalt::BasaltSubstrate) -> Vec<u32> {
+    let mut roots = Vec::new();
+    if let Some(pid) = substrate.child_pid() {
+        roots.push(pid);
+    } else {
+        roots.extend(bloomery_swap::proc::listener_pids(substrate.listen_port()));
+    }
+    let mut pids = roots.clone();
+    for root in roots {
+        pids.extend(bloomery_swap::proc::descendants(root));
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// Sum of `nvidia-smi` process memory for `pids`. Empty or a failed sample
+/// is `None`, never a confident zero for a process we could not name.
+#[cfg(feature = "basalt")]
+fn sum_process_vram_bytes<R>(run: R, pids: &[u32]) -> Option<u64>
+where
+    R: Fn(&str, &[&str]) -> std::io::Result<String> + Copy,
+{
+    if pids.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for pid in pids {
+        total = total.saturating_add(bloomery_core::vram::process_vram_bytes(run, *pid)?);
+    }
+    Some(total)
 }

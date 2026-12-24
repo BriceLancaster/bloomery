@@ -117,7 +117,8 @@ fn route(
         st.next_session += 1;
         let id = format!("s{}", st.next_session);
         st.sessions.insert(id.clone(), b"fresh".to_vec());
-        let json = format!(r#"{{"session_id":"{id}","n_ctx":128,"kv_bytes":0,"running_bytes":65863680}}"#);
+        let json =
+            format!(r#"{{"session_id":"{id}","n_ctx":128,"kv_bytes":0,"running_bytes":65863680}}"#);
         return (200, "application/json", json.into_bytes());
     }
     if let Some(rest) = path.strip_prefix("/v1/native/sessions/") {
@@ -137,13 +138,13 @@ fn route(
             if !st.sessions.contains_key(id) {
                 return (404, "text/plain", b"unknown session".to_vec());
             }
-            let req: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let entry = st.sessions.get_mut(id).unwrap();
             entry.extend_from_slice(prompt.as_bytes());
-            let json = format!(
-                r#"{{"text":"ok:{prompt}","prompt_tokens":3,"completion_tokens":2}}"#
-            );
+            let json =
+                format!(r#"{{"text":"ok:{prompt}","prompt_tokens":3,"completion_tokens":2}}"#);
             return (200, "application/json", json.into_bytes());
         }
         if let Some(id) = rest.strip_suffix("/state") {
@@ -237,4 +238,51 @@ fn infer_window_overflow_is_marked() {
         }
         other => panic!("expected window refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn serve_args_pass_host_and_optional_spawn_flags() {
+    let cfg = BasaltConfig {
+        host: "127.0.0.1".into(),
+        port: 8082,
+        ple_io: Some("direct".into()),
+        max_running: Some(1),
+        extra_args: vec!["--fit-max-tokens".into(), "4096".into()],
+        ..BasaltConfig::default()
+    };
+    let args = BasaltSubstrate::serve_args(&cfg, std::path::Path::new("/models/qwen4.basalt"));
+    assert_eq!(
+        args,
+        vec![
+            "serve",
+            "/models/qwen4.basalt",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8082",
+            "--kv",
+            "int8",
+            "--max-context",
+            "8192",
+            "--conversation-cache-mib",
+            "0",
+            "--ple-io",
+            "direct",
+            "--max-running",
+            "1",
+            "--fit-max-tokens",
+            "4096",
+        ]
+    );
+}
+
+#[test]
+fn serve_args_omit_optional_flags_when_unset() {
+    let args = BasaltSubstrate::serve_args(
+        &BasaltConfig::default(),
+        std::path::Path::new("/models/qwen4.basalt"),
+    );
+    assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+    assert!(!args.iter().any(|a| a == "--ple-io"));
+    assert!(!args.iter().any(|a| a == "--max-running"));
 }

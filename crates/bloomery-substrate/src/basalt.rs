@@ -35,6 +35,12 @@ pub struct BasaltConfig {
     pub ready_wait: Duration,
     /// Name sent to `/v1/native/geometry` and session create. Empty uses the pack stem.
     pub model: String,
+    /// `--ple-io` mode, for example `direct`. Omitted when unset.
+    pub ple_io: Option<String>,
+    /// `--max-running` slot count. Omitted when unset.
+    pub max_running: Option<u32>,
+    /// Extra `basalt serve` flags appended after the known options.
+    pub extra_args: Vec<String>,
 }
 
 impl Default for BasaltConfig {
@@ -49,6 +55,9 @@ impl Default for BasaltConfig {
             conversation_cache_mib: 0,
             ready_wait: Duration::from_secs(180),
             model: String::new(),
+            ple_io: None,
+            max_running: None,
+            extra_args: Vec::new(),
         }
     }
 }
@@ -127,8 +136,56 @@ impl BasaltSubstrate {
         self.geometry.as_ref()
     }
 
+    /// PID of the child this substrate spawned, if it started Basalt itself.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Port Basalt listens on: the configured port, or the `base_url` port.
+    pub fn listen_port(&self) -> u16 {
+        if self.cfg.base_url.is_some() {
+            parse_origin(&self.origin())
+                .map(|(_, port)| port)
+                .unwrap_or(self.cfg.port)
+        } else {
+            self.cfg.port
+        }
+    }
+
+    /// Argv passed to `basalt serve`, excluding the binary itself.
+    pub fn serve_args(cfg: &BasaltConfig, model_path: &Path) -> Vec<String> {
+        let mut args = vec![
+            "serve".to_string(),
+            model_path.display().to_string(),
+            "--host".to_string(),
+            cfg.host.clone(),
+            "--port".to_string(),
+            cfg.port.to_string(),
+            "--kv".to_string(),
+            cfg.kv.clone(),
+            "--max-context".to_string(),
+            cfg.max_context.to_string(),
+            "--conversation-cache-mib".to_string(),
+            cfg.conversation_cache_mib.to_string(),
+        ];
+        if let Some(ple_io) = &cfg.ple_io {
+            args.push("--ple-io".to_string());
+            args.push(ple_io.clone());
+        }
+        if let Some(max_running) = cfg.max_running {
+            args.push("--max-running".to_string());
+            args.push(max_running.to_string());
+        }
+        args.extend(cfg.extra_args.iter().cloned());
+        args
+    }
+
     /// Starts or attaches, waits for `/health`, and reads geometry.
-    pub fn prepare(&mut self, model_path: &Path, model_name: &str) -> Result<NativeGeometry, SubstrateError> {
+    pub fn prepare(
+        &mut self,
+        model_path: &Path,
+        model_name: &str,
+    ) -> Result<NativeGeometry, SubstrateError> {
         self.ensure_server(model_path)?;
         self.wait_healthy()?;
         let geo = self.fetch_geometry(model_name)?;
@@ -148,7 +205,9 @@ impl BasaltSubstrate {
 
     fn origin(&self) -> String {
         if let Some(url) = &self.cfg.base_url {
-            url.trim_end_matches('/').trim_end_matches("/v1").to_string()
+            url.trim_end_matches('/')
+                .trim_end_matches("/v1")
+                .to_string()
         } else {
             format!("http://{}:{}", self.cfg.host, self.cfg.port)
         }
@@ -162,16 +221,7 @@ impl BasaltSubstrate {
             return Ok(());
         }
         let child = Command::new(&self.cfg.bin)
-            .arg("serve")
-            .arg(model_path)
-            .arg("--port")
-            .arg(self.cfg.port.to_string())
-            .arg("--kv")
-            .arg(&self.cfg.kv)
-            .arg("--max-context")
-            .arg(self.cfg.max_context.to_string())
-            .arg("--conversation-cache-mib")
-            .arg(self.cfg.conversation_cache_mib.to_string())
+            .args(Self::serve_args(&self.cfg, model_path))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -206,16 +256,15 @@ impl BasaltSubstrate {
 
     fn fetch_geometry(&self, model_name: &str) -> Result<NativeGeometry, SubstrateError> {
         let path = format!("/v1/native/geometry?model={model_name}");
-        let (status, body) = http_json("GET", &self.origin(), &path, None)
-            .map_err(SubstrateError::ModelLoad)?;
+        let (status, body) =
+            http_json("GET", &self.origin(), &path, None).map_err(SubstrateError::ModelLoad)?;
         if status != 200 {
             return Err(SubstrateError::ModelLoad(format!(
                 "geometry HTTP {status}: {body}"
             )));
         }
-        serde_json::from_str(&body).map_err(|e| {
-            SubstrateError::ModelLoad(format!("geometry JSON: {e}: {body}"))
-        })
+        serde_json::from_str(&body)
+            .map_err(|e| SubstrateError::ModelLoad(format!("geometry JSON: {e}: {body}")))
     }
 
     fn ctx(&self, c: CtxHandle) -> Result<&CtxSlot, SubstrateError> {
@@ -265,7 +314,9 @@ impl Substrate for BasaltSubstrate {
 
     fn unload_model(&mut self, m: ModelHandle) -> Result<(), SubstrateError> {
         if self.models.remove(&m).is_none() {
-            return Err(SubstrateError::ModelLoad(format!("unknown model handle {m}")));
+            return Err(SubstrateError::ModelLoad(format!(
+                "unknown model handle {m}"
+            )));
         }
         self.ctxs.retain(|_, ctx| ctx.model != m);
         if self.models.is_empty() {
@@ -357,8 +408,8 @@ impl Substrate for BasaltSubstrate {
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         let session_id = self.ctx(c)?.session_id.clone();
         let path = format!("/v1/native/sessions/{session_id}/state");
-        let (status, bytes) = http_bytes("GET", &self.origin(), &path, None, None)
-            .map_err(SubstrateError::State)?;
+        let (status, bytes) =
+            http_bytes("GET", &self.origin(), &path, None, None).map_err(SubstrateError::State)?;
         if status != 200 {
             return Err(state_error(status, &bytes));
         }
@@ -409,7 +460,9 @@ fn infer_error(status: u16, text: &str) -> SubstrateError {
 fn state_error(status: u16, body: &[u8]) -> SubstrateError {
     let text = String::from_utf8_lossy(body);
     if status == 409 || text.contains(STATE_SIZE_MISMATCH) {
-        SubstrateError::State(format!("state {STATE_SIZE_MISMATCH}: HTTP {status}: {text}"))
+        SubstrateError::State(format!(
+            "state {STATE_SIZE_MISMATCH}: HTTP {status}: {text}"
+        ))
     } else {
         SubstrateError::State(format!("HTTP {status}: {text}"))
     }
@@ -467,12 +520,8 @@ fn http_bytes(
     let (host, port) = parse_origin(origin)?;
     let mut stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .ok();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let payload = body.unwrap_or(&[]);
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
