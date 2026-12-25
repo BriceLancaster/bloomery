@@ -61,6 +61,7 @@ use serde_json::{json, Value};
 use bloomery_substrate::Substrate;
 
 use crate::api_native::lock_pager;
+use crate::chat_stops;
 use crate::pager::{Pager, PagerError};
 
 /// `max_tokens` a request omits entirely. Chosen as a small, safe default
@@ -68,27 +69,6 @@ use crate::pager::{Pager, PagerError};
 /// make a client's first request to a small-context model a surprise
 /// `prompt_too_large` refusal driven entirely by a field they never set.
 const DEFAULT_MAX_TOKENS: u32 = 256;
-
-/// Default `/v1` stop when the caller does not pass `stop`. The fallback
-/// template starts the next turn with `\nuser:`, so generation ends there
-/// instead of echoing another `user:` / `assistant:` pair. The substrate
-/// takes one stop string; other role markers, including space-prefixed
-/// `bot:` / `user:` leaks, are stripped from the returned content after
-/// infer.
-const DEFAULT_CHAT_STOP: &str = "\nuser:";
-
-/// Role names the fallback template writes as `{role}: `. A completion
-/// that continues into another turn can emit any of these, including
-/// `bot:` from models trained on that spelling. A marker is a boundary
-/// when it starts the reply or is preceded by whitespace, so `robot:`,
-/// `super_user:`, `subsystem:`, and `nonassistant:` stay intact.
-const CHAT_ROLE_MARKERS: &[&str] = &["user:", "assistant:", "system:", "bot:"];
-
-/// Special tokens native Basalt infer can leak into `Reply::text`.
-/// llama.cpp already drops control tokens by rendering them as empty
-/// pieces. `<|endoftext|>` is Qwen/GPT EOS; `<|im_end|>` is the Qwen
-/// chat terminator used on the llama.cpp path.
-const CHAT_EOS_TOKENS: &[&str] = &["<|endoftext|>", "<|im_end|>"];
 
 /// The wire's terminal SSE event, verbatim (D3): a bare `data: [DONE]`
 /// line, blank-line terminated like every other SSE event.
@@ -461,10 +441,14 @@ fn chat_completions<S: Substrate>(
     // Protocol §11: the `/v1` chat surface never passes the task-loop
     // `</action>` stop. It does pass the fallback-template `\nuser:`
     // boundary so a completion cannot run on into another `user:` turn.
-    // Other role markers, including space-prefixed `bot:` / `user:`
-    // leaks, and EOS special tokens are stripped from the returned
-    // content after infer.
-    let infer_result = p.infer(&agent_id, &prompt, max_tokens, Some(DEFAULT_CHAT_STOP));
+    // Other leaked turns and EOS special tokens are stripped from the
+    // returned content after infer; see `chat_stops`.
+    let infer_result = p.infer(
+        &agent_id,
+        &prompt,
+        max_tokens,
+        Some(chat_stops::DEFAULT_CHAT_STOP),
+    );
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
     // <term>)" parenthetical — looked up from the still-live agent, since
@@ -502,7 +486,15 @@ fn chat_completions<S: Substrate>(
             let completion_id = format!("chatcmpl-{agent_id}-{created}");
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
             let headers = vec![("X-Bloomery-Template", "fallback".to_string())];
-            let content = strip_chat_stops(&reply.text);
+            let turns: Vec<(&str, &str)> = req
+                .messages
+                .iter()
+                .map(|m| {
+                    let text = m.content.as_ref().and_then(Value::as_str).unwrap_or("");
+                    (m.role.as_str(), text)
+                })
+                .collect();
+            let content = chat_stops::strip_chat_stops(&reply.text, &turns);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
@@ -564,71 +556,6 @@ fn fallback_prompt(messages: &[ChatMessage]) -> String {
     }
     out.push_str("assistant: ");
     out
-}
-
-/// Drop the default turn boundary, leaked EOS tokens, and anything the
-/// model wrote after them, from the assistant message. A reply that never
-/// hit a role marker or EOS token is unchanged. Also drops a reply that
-/// is only a marker such as `bot:`.
-fn strip_chat_stops(text: &str) -> String {
-    let mut cut = text.len();
-    for token in CHAT_EOS_TOKENS {
-        if let Some(idx) = text.find(token) {
-            cut = cut.min(idx);
-        }
-    }
-    if let Some(idx) = first_role_boundary(&text[..cut]) {
-        cut = cut.min(idx);
-    }
-    if cut < text.len() {
-        cut = trim_end_whitespace_idx(text, cut);
-    }
-    text[..cut].to_string()
-}
-
-/// Byte index of the first role-boundary marker in `text`, or `None`.
-/// The returned index is the start of the marker itself; the caller
-/// trims the whitespace that introduced it.
-fn first_role_boundary(text: &str) -> Option<usize> {
-    let mut cut = None;
-    for marker in CHAT_ROLE_MARKERS {
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(marker) {
-            let idx = search_from + rel;
-            if is_role_boundary_at(text, idx) {
-                cut = Some(cut.map_or(idx, |prev: usize| prev.min(idx)));
-                break;
-            }
-            search_from = idx + marker.len();
-        }
-    }
-    cut
-}
-
-/// A role marker is a turn boundary at the start of the reply, or when
-/// the character immediately before it is whitespace. That keeps
-/// `robot:` and `subsystem:` from matching `bot:` and `system:`.
-fn is_role_boundary_at(text: &str, idx: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    text[..idx]
-        .chars()
-        .next_back()
-        .is_some_and(char::is_whitespace)
-}
-
-fn trim_end_whitespace_idx(text: &str, mut end: usize) -> usize {
-    while end > 0 {
-        let Some(ch) = text[..end].chars().next_back() else {
-            break;
-        };
-        if !ch.is_whitespace() {
-            break;
-        }
-        end -= ch.len_utf8();
-    }
-    end
 }
 
 /// Renders the buffered-SSE wire format D3 calls for: one delta chunk
@@ -815,81 +742,5 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 None,
             ),
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_chat_stops;
-
-    #[test]
-    fn strips_a_space_prefixed_bot_marker_on_the_same_line() {
-        assert_eq!(
-            strip_chat_stops("1. dog\n2. cat bot:\n1. fish\n2. hamster."),
-            "1. dog\n2. cat"
-        );
-    }
-
-    #[test]
-    fn strips_space_prefixed_bot_and_user_markers_in_one_reply() {
-        assert_eq!(
-            strip_chat_stops(
-                "1. dog\n2. cat bot: 1. dog\n2. cat user: Name two pets as a bulleted list."
-            ),
-            "1. dog\n2. cat"
-        );
-    }
-
-    #[test]
-    fn strips_a_newline_then_space_user_marker() {
-        assert_eq!(
-            strip_chat_stops("你好！\n user: Say hello in one short sentence."),
-            "你好！"
-        );
-    }
-
-    #[test]
-    fn strips_a_role_marker_at_the_start_of_the_reply() {
-        assert_eq!(strip_chat_stops("user: leaked"), "");
-        assert_eq!(strip_chat_stops(" bot: leaked"), "");
-    }
-
-    #[test]
-    fn strips_tab_prefixed_assistant_and_system_markers() {
-        assert_eq!(strip_chat_stops("hello\tassistant: leaked"), "hello");
-        assert_eq!(strip_chat_stops("hello system: leaked"), "hello");
-    }
-
-    #[test]
-    fn strips_endoftext_and_im_end_special_tokens() {
-        assert_eq!(
-            strip_chat_stops("1. dog\n2. cat bot:\n1. cat\n2. fish.<|endoftext|>"),
-            "1. dog\n2. cat"
-        );
-        assert_eq!(strip_chat_stops("hello<|endoftext|>"), "hello");
-        assert_eq!(strip_chat_stops("hello<|im_end|>"), "hello");
-        assert_eq!(strip_chat_stops("<|endoftext|>"), "");
-    }
-
-    #[test]
-    fn does_not_truncate_words_that_merely_end_in_a_role_name() {
-        assert_eq!(strip_chat_stops("Ask the robot: yes"), "Ask the robot: yes");
-        assert_eq!(
-            strip_chat_stops("contact super_user: now"),
-            "contact super_user: now"
-        );
-        assert_eq!(
-            strip_chat_stops("restart the subsystem: ok"),
-            "restart the subsystem: ok"
-        );
-        assert_eq!(
-            strip_chat_stops("a nonassistant: role"),
-            "a nonassistant: role"
-        );
-    }
-
-    #[test]
-    fn leaves_a_plain_reply_unchanged() {
-        assert_eq!(strip_chat_stops("hello there"), "hello there");
     }
 }
