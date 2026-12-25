@@ -205,7 +205,9 @@ impl<S: Substrate> Pager<S> {
         // the whole per-context reservation, not the KV half of it.
         let demand = reserved_bytes.saturating_add(weights_term);
 
-        let residents = self.table.residents();
+        // Timed priority (`pager::priority_hold`): a resident whose hold has
+        // run out is planned at its lapsed priority.
+        let residents = self.scheduling_residents();
         let resident_reserved = self.resident_reserved_bytes();
         let loaded_weights = self.loaded_weights_bytes();
         let (budget, growth) = match self.sample_external_growth()? {
@@ -486,6 +488,17 @@ impl<S: Substrate> Pager<S> {
                 .iter()
                 .all(|r| !r.busy && r.priority == req_priority);
         if !qualifies {
+            return None;
+        }
+        // Timed priority: an agent inside its hold (paused for a tool call,
+        // say) is never the time-share's victim. Its peers whose hold has
+        // run out still are. With timed priority off nobody is held, and
+        // this is the rule as it always was.
+        let candidates: Vec<&Resident> = candidates
+            .into_iter()
+            .filter(|r| !self.is_held(&r.id))
+            .collect();
+        if candidates.is_empty() {
             return None;
         }
         let now = (self.clock)();

@@ -477,6 +477,11 @@ default_budget_tokens = 200000
 allow_unprofiled = false           # true = serve models nobody measured, journaled
 time_share_quantum_secs = 30       # how long an equal-priority refusal waits
                                    # before the LRU peer is evicted anyway
+# priority_hold_secs = 300         # optional timed priority: an agent's KV keeps
+                                   # its priority, and is safe from the time-share,
+                                   # this long after its last use (a tool call),
+                                   # then lapses to priority_after_hold
+# priority_after_hold = 0
 ctx_overhead_mib = 384             # VRAM each resident context reserves beyond
                                    # its KV cache (llama.cpp compute buffers),
                                    # until a context of that model is measured

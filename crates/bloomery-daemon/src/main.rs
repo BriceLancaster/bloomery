@@ -238,6 +238,12 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
+    pager.set_priority_hold(
+        config
+            .priority_hold_secs
+            .map(|secs| secs.saturating_mul(1000)),
+        config.priority_after_hold,
+    );
     pager.set_tasks_enabled(config.tasks_enabled);
     pager.set_exec_bounds(bloomery_daemon::task::ExecBounds {
         read_cap_bytes: config.read_cap_bytes,
@@ -669,6 +675,12 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
+    pager.set_priority_hold(
+        config
+            .priority_hold_secs
+            .map(|secs| secs.saturating_mul(1000)),
+        config.priority_after_hold,
+    );
     pager.set_tasks_enabled(config.tasks_enabled);
     pager.set_exec_bounds(bloomery_daemon::task::ExecBounds {
         read_cap_bytes: config.read_cap_bytes,

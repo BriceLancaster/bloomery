@@ -78,6 +78,10 @@ pub struct AgentStatus {
     pub id: String,
     pub model: String,
     pub priority: u8,
+    /// The priority this agent's KV is planned at right now: `priority`,
+    /// unless timed priority is on and its hold has run out
+    /// (`pager::priority_hold`).
+    pub effective_priority: u8,
     /// `"resident"`, `"suspended"`, or `"fresh"`.
     pub state: &'static str,
     pub window_tokens: u32,
@@ -229,6 +233,12 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 id: a.id.clone(),
                 model: a.model.clone(),
                 priority: a.priority,
+                effective_priority: match a.state {
+                    crate::agents::AgentState::Resident { .. } => {
+                        self.effective_priority(&a.id, a.priority)
+                    }
+                    _ => a.priority,
+                },
                 state: state_str(&a.state),
                 window_tokens: a.window.tokens,
                 bound_by: bound_by_str(a.window.bound_by),

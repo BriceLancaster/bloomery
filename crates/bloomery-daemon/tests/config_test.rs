@@ -952,3 +952,19 @@ fn an_unknown_kv_cache_is_a_named_config_error() {
     let err = load_config(&path).unwrap_err();
     assert!(err.contains("model qwen") && err.contains("q4_0"), "{err}");
 }
+
+/// Timed priority is off unless configured.
+#[test]
+fn priority_hold_is_off_by_default_and_parses_when_set() {
+    let base = kv_cache_toml("");
+    let path = write_temp_toml("priority-hold-off.toml", &base);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.priority_hold_secs, None);
+    assert_eq!(config.priority_after_hold, 0);
+
+    let on = format!("priority_hold_secs = 300\npriority_after_hold = 20\n{base}");
+    let path = write_temp_toml("priority-hold-on.toml", &on);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.priority_hold_secs, Some(300));
+    assert_eq!(config.priority_after_hold, 20);
+}

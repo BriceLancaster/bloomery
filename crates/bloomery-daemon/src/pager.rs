@@ -29,6 +29,7 @@ mod external;
 mod journal;
 mod measured;
 mod paging;
+mod priority_hold;
 mod probing;
 mod status;
 mod task_config;
@@ -257,6 +258,9 @@ pub struct Pager<S: Substrate> {
     /// [`paging::try_time_share`] evicts the LRU resident anyway — see
     /// [`Pager::set_time_share_quantum_ms`].
     time_share_quantum_ms: u64,
+    /// Timed priority (`pager::priority_hold`): `None` unless the operator
+    /// configured `priority_hold_secs`, in which case priorities never lapse.
+    priority_hold: Option<priority_hold::PriorityHold>,
     /// `agent id -> clock reading at the FIRST qualifying refusal it hit`
     /// (Task 4). Cleared on any successful placement and on
     /// [`Pager::remove_agent`], so a stale mark from an earlier stand-off
@@ -349,6 +353,7 @@ impl<S: Substrate> Pager<S> {
             // nothing here needs to be swappable piecemeal.
             clock: Box::new(move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)),
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
+            priority_hold: None,
             waiting_since: HashMap::new(),
             last_use: HashMap::new(),
             // Dark by default (the P3 plan's binding constraint): a pager

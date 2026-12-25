@@ -664,6 +664,19 @@ pub struct Config {
     pub allow_unprofiled: bool,
     #[serde(default = "default_time_share_quantum_secs")]
     pub time_share_quantum_secs: u64,
+    /// Timed priority (`pager::priority_hold`): how long after its last use
+    /// an agent's KV keeps its priority — and is safe from the
+    /// equal-priority time-share — before the priority lapses to
+    /// `priority_after_hold`. Absent (the default) turns the feature off:
+    /// priorities never lapse, today's behavior. Size it to the longest tool
+    /// call an agent should survive.
+    #[serde(default)]
+    pub priority_hold_secs: Option<u64>,
+    /// The priority an agent's KV lapses to once its hold runs out (default
+    /// 0: anything can then take its room). Ignored without
+    /// `priority_hold_secs`, and never raises an agent above its own.
+    #[serde(default)]
+    pub priority_after_hold: u8,
     pub assay: AssayConfig,
     /// Dark by default (Phase 2b/2c P3's binding constraint): the task HTTP
     /// surface (`POST`/`GET /agents/{id}/task`) answers `501
