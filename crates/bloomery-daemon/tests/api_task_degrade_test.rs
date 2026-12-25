@@ -24,7 +24,8 @@ const SQUEEZE_GOAL: &str = "read the big file until the window squeezes";
 /// below.
 const SQUEEZE_FILE_BYTES: usize = 4_000;
 
-/// `pager.rs`'s CHARS_PER_TOKEN and `task_loop.rs`'s STEP_MAX_TOKENS, restated
+/// The fixture's fake tokenizer rate (set below with
+/// `FakeSubstrate::set_token_count`) and `task_loop.rs`'s STEP_MAX_TOKENS, restated
 /// as literals rather than imported for `task_ladder_test.rs`'s stated reason:
 /// a sizing computed from the real constants would agree with a mutation of
 /// them instead of catching it. If either ever drifts, the `rungs` assertion
@@ -97,6 +98,10 @@ fn serve_squeeze() -> (
     let cap = squeeze_window_cap();
     let agent_id = {
         let mut p = pager.lock().unwrap();
+        // The pager counts prompts with the substrate's tokenizer once the
+        // model is loaded; this one counts 3 bytes per token.
+        p.substrate_mut()
+            .set_token_count(Some(CHARS_PER_TOKEN as u32));
         p.set_codec_gate(
             "qwen",
             bloomery_daemon::pager::CodecGateResult {

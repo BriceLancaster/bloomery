@@ -226,6 +226,12 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
     /// A serializable snapshot of everything the pager is holding, sorted so
     /// two calls with the same state produce the same document.
     pub fn status(&self) -> StatusReport {
+        self.status_with_free_vram((self.free_vram)())
+    }
+
+    /// [`Self::status`] with the static VRAM budget already read, so a
+    /// caller that has the number need not ask the probe again.
+    pub(super) fn status_with_free_vram(&self, free_vram_bytes: Option<u64>) -> StatusReport {
         let mut agents: Vec<AgentStatus> = self
             .table
             .iter()
@@ -293,7 +299,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
             .collect();
         models.sort_by(|x, y| x.name.cmp(&y.name));
         StatusReport {
-            free_vram_bytes: (self.free_vram)(),
+            free_vram_bytes,
             overhead_bytes: self.overhead_bytes,
             ctx_overhead_bytes: self.ctx_overhead_bytes,
             resident_kv_bytes: self.resident_reserved_bytes(),

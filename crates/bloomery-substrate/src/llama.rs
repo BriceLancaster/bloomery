@@ -44,6 +44,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::token_type::LlamaTokenAttr;
 use llama_cpp_2::{
     list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
 };
@@ -94,6 +95,12 @@ pub struct LlamaSubstrate {
     /// image nobody has adopted a log for yet). See
     /// [`Substrate::context_tokens`].
     ctx_tokens: HashMap<CtxHandle, Vec<LlamaToken>>,
+    /// Each loaded model's control tokens, as text — read once at load. See
+    /// [`Substrate::control_tokens`].
+    control_tokens: HashMap<ModelHandle, Vec<String>>,
+    /// The same for user-defined tokens — see
+    /// [`Substrate::user_defined_tokens`].
+    user_defined_tokens: HashMap<ModelHandle, Vec<String>>,
     next_handle: u64,
 }
 
@@ -123,6 +130,8 @@ impl LlamaSubstrate {
             ctx_owner: HashMap::new(),
             ctx_device_bytes: HashMap::new(),
             ctx_tokens: HashMap::new(),
+            control_tokens: HashMap::new(),
+            user_defined_tokens: HashMap::new(),
             next_handle: 0,
         })
     }
@@ -154,6 +163,10 @@ impl Substrate for LlamaSubstrate {
         let model = LlamaModel::load_from_file(&self.backend, path, &params)
             .map_err(|e| SubstrateError::ModelLoad(format!("{}: {e}", path.display())))?;
         let handle = self.mint();
+        self.control_tokens
+            .insert(handle, vocab_tokens(&model, LlamaTokenAttr::Control));
+        self.user_defined_tokens
+            .insert(handle, vocab_tokens(&model, LlamaTokenAttr::UserDefined));
         self.models
             .insert(handle, ModelCell::new(model, |_| HashMap::new()));
         Ok(handle)
@@ -180,6 +193,8 @@ impl Substrate for LlamaSubstrate {
             self.ctx_device_bytes.remove(&c);
             self.ctx_tokens.remove(&c);
         }
+        self.control_tokens.remove(&m);
+        self.user_defined_tokens.remove(&m);
         Ok(())
     }
 
@@ -257,6 +272,32 @@ impl Substrate for LlamaSubstrate {
         // A new context is empty, which is a log we can vouch for.
         self.ctx_tokens.insert(handle, Vec::new());
         Ok(handle)
+    }
+
+    fn control_tokens(&self, m: ModelHandle) -> Vec<String> {
+        self.control_tokens.get(&m).cloned().unwrap_or_default()
+    }
+
+    fn user_defined_tokens(&self, m: ModelHandle) -> Vec<String> {
+        self.user_defined_tokens
+            .get(&m)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Tokenized the same way [`generate`] tokenizes a prompt (control
+    /// tokens parsed), minus the BOS, so the count is a floor of what infer
+    /// will decode.
+    fn count_tokens(&self, m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {
+        let arena = self
+            .models
+            .get(&m)
+            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
+        let tokens = arena
+            .borrow_owner()
+            .str_to_token(text, AddBos::Never)
+            .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
+        Ok(Some(u32::try_from(tokens.len()).unwrap_or(u32::MAX)))
     }
 
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
@@ -766,6 +807,28 @@ fn generate_from(
 /// is a rendering fact, not a failure, so it maps to an empty piece. The
 /// token is still counted — the model really did emit it and we really did
 /// decode it.
+/// The text of every token the vocabulary marks with `attr` — for
+/// [`LlamaTokenAttr::Control`], `<|im_start|>`, `<start_of_turn>`, `[INST]`,
+/// whatever this family uses — as [`generate`]'s tokenizer would match it in
+/// a prompt. A token whose text is not valid UTF-8 cannot appear in a prompt
+/// string and is skipped.
+fn vocab_tokens(model: &LlamaModel, attr: LlamaTokenAttr) -> Vec<String> {
+    (0..model.n_vocab())
+        .map(LlamaToken::new)
+        .filter(|t| model.token_attr(*t).contains(attr))
+        .filter_map(|t| {
+            let bytes = match model.token_to_piece_bytes(t, 64, true, None) {
+                Err(TokenToStringError::InsufficientBufferSpace(needed)) => {
+                    let size = usize::try_from(-needed).ok()?;
+                    model.token_to_piece_bytes(t, size, true, None).ok()?
+                }
+                other => other.ok()?,
+            };
+            String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+        })
+        .collect()
+}
+
 fn token_bytes(model: &LlamaModel, token: LlamaToken) -> Result<Vec<u8>, SubstrateError> {
     const FIRST_TRY: usize = 32;
     match model.token_to_piece_bytes(token, FIRST_TRY, false, None) {

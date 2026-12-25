@@ -11,6 +11,7 @@
 use bloomery_substrate::Substrate;
 
 use super::journal as jrnl;
+use super::unmeasured_log::UnmeasuredLog;
 use super::{Pager, PagerError, UsedVramFn};
 
 /// Outcome of the admission-time external residual check.
@@ -59,16 +60,17 @@ impl<S: Substrate> Pager<S> {
         }
         let external = outside_used_bytes((self.used_vram)(), (self.own_vram)());
         if let (Some(external), Some(boot_external)) = (external, self.boot_used_bytes) {
+            self.external_vram_unmeasured_log.measured();
             return Ok(ExternalAdmission::Growth(
                 external.saturating_sub(boot_external),
             ));
         }
-        if !self.external_vram_unmeasured_logged {
-            self.external_vram_unmeasured_logged = true;
-            jrnl::degraded(
-                &mut self.journal,
-                "external vram unmeasured; residency capped at 1 agent".to_string(),
-            )?;
+        // Said per stretch, and rate-limited while one goes on: see
+        // `pager::unmeasured_log`. A swap that makes `nvidia-smi` fail for a
+        // while is its own stretch, and shows.
+        let say = self.external_vram_unmeasured_log.unmeasured((self.clock)());
+        if let Some(reason) = UnmeasuredLog::sentence("external vram", &say) {
+            jrnl::degraded(&mut self.journal, reason)?;
         }
         Ok(ExternalAdmission::UnmeasuredCap)
     }

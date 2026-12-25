@@ -22,6 +22,8 @@ path = "src/bin/flywheel_tool.rs"
 llama = ["bloomery-substrate/llama"]
 # Vulkan offload, forwarded the same way.
 vulkan = ["llama", "bloomery-substrate/vulkan"]
+# CUDA offload, forwarded the same way.
+cuda = ["llama", "bloomery-substrate/cuda"]
 # Native Basalt substrate for `.basalt` packs in `[models]`.
 basalt = ["bloomery-substrate/basalt"]
 # Compiles `src/test_support.rs` for consumers outside this crate (its own
