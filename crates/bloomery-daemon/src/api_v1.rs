@@ -399,7 +399,10 @@ fn chat_completions<S: Substrate>(
             // layer's own constants.
             let (priority, budget) = (p.default_priority(), p.default_budget_tokens());
             match p.create_agent(&req.model, priority, None, budget) {
-                Ok(info) => (info.id, true),
+                Ok(info) => {
+                    p.take_up_anonymous_wait(&info.id, &req.model);
+                    (info.id, true)
+                }
                 Err(e) => {
                     let (status, value) = map_error(&e, None);
                     return V1Result::json(status, value);
@@ -478,6 +481,8 @@ fn chat_completions<S: Substrate>(
     };
 
     if ephemeral {
+        // The agent goes, but the wait its refusal promised must not.
+        p.keep_anonymous_wait(&agent_id, &req.model, &infer_result);
         // Best-effort cleanup regardless of outcome: an anonymous call must
         // never leave an agent behind, whether it succeeded or was refused.
         // A failure here is a real double-fault (whatever error `infer`

@@ -23,15 +23,15 @@ fn live_count_and_control_tokens() {
     let m = s.load_model(std::path::Path::new(&gguf), 0).unwrap();
 
     // The count is what infer decodes, minus the BOS infer adds to an empty
-    // cache.
+    // cache when the vocabulary asks for one (Qwen's does not).
     let text = "The quick brown fox jumps over the lazy dog.";
     let counted = s.count_tokens(m, text).unwrap().expect("llama can count");
     let c = s.create_context(m, 256).unwrap();
     let r = s.infer(c, text, 1, None).unwrap();
-    assert_eq!(
-        r.prompt_tokens.unwrap(),
-        counted + 1,
-        "BOS + the counted tokens"
+    let decoded = r.prompt_tokens.unwrap();
+    assert!(
+        decoded == counted || decoded == counted + 1,
+        "decoded {decoded}, counted {counted}: at most a BOS apart"
     );
 
     // Every model has some control tokens; whatever they are, a message that

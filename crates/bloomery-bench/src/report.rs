@@ -10,8 +10,8 @@
 //! pager-op sequence that serves one resume: the `EvictSave` of the victim,
 //! the `ResumeLoad` of the target, plus a `ModelLoaded` if the weights had to
 //! come back too. "Contiguous" is load-bearing and is enforced here: any event
-//! that is neither a `PagerOp` nor a `ModelLoaded` ends the sequence and
-//! discards whatever had accumulated. Without that rule a `ModelLoaded` with
+//! that is not a `PagerOp`, a `ModelLoaded` or a `ReservationMeasured` ends the
+//! sequence and discards whatever had accumulated. Without that rule a `ModelLoaded` with
 //! no image to restore after it (the very first cold start of a run) would be
 //! carried across the intervening request and charged to the *next* switch,
 //! inflating it by a whole weight load and flipping its class.
@@ -77,6 +77,10 @@ pub fn compute_report(events: &[Event]) -> SwitchReport {
                 }
             }
             Event::PagerOp { duration_ms, .. } => seq.saved(*duration_ms),
+            // Journaled as the target's context opens, between the victim's
+            // save and the image load: inside the switch, with no time of its
+            // own to add.
+            Event::ReservationMeasured { .. } => {}
             // Anything else ends the sequence: the pager ops that serve one
             // resume are emitted back to back, so an intervening event means
             // whatever accumulated belonged to some other operation.

@@ -22,6 +22,7 @@
 //! Everything here is generic over [`Substrate`], so the whole file is
 //! exercised GPU-free against `FakeSubstrate`.
 
+mod anonymous_wait;
 mod codec_gate;
 mod drift_watch;
 mod error;
@@ -287,6 +288,9 @@ pub struct Pager<S: Substrate> {
     /// can never make a later, unrelated refusal look like it has already
     /// waited a full quantum.
     waiting_since: HashMap<String, u64>,
+    /// `model -> the wait its anonymous /v1 callers share`: their agents last
+    /// one call each, too short to keep a wait — see `pager::anonymous_wait`.
+    anonymous_waits: HashMap<String, anonymous_wait::AnonymousWait>,
     /// Where this pager publishes its status for readers that cannot wait
     /// for its lock — see [`StatusBoard`] and [`Pager::status_board`].
     status_board: std::sync::Arc<StatusBoard>,
@@ -378,6 +382,7 @@ impl<S: Substrate> Pager<S> {
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
             priority_hold: None,
             waiting_since: HashMap::new(),
+            anonymous_waits: HashMap::new(),
             status_board: std::sync::Arc::new(StatusBoard::default()),
             last_use: HashMap::new(),
             // Dark by default (the P3 plan's binding constraint): a pager
