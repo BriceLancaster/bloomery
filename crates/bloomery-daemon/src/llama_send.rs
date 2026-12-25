@@ -54,7 +54,9 @@
 use std::path::Path;
 
 use bloomery_substrate::llama::LlamaSubstrate;
-use bloomery_substrate::{ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use bloomery_substrate::{
+    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
+};
 
 /// See the module doc for the full soundness argument behind this type's
 /// `Send` impl.
@@ -93,6 +95,19 @@ impl Substrate for SendLlama {
         self.0.create_context(m, n_ctx)
     }
 
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        self.0.create_context_with(m, n_ctx, kv)
+    }
+
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        self.0.supports_kv_cache_type(kv)
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         self.0.destroy_context(c)
     }
@@ -117,5 +132,21 @@ impl Substrate for SendLlama {
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {
         self.0.load_state(c, bytes)
+    }
+
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.0.context_device_bytes(c)
+    }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        self.0.context_tokens(c)
+    }
+
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        self.0.adopt_tokens(c, tokens)
+    }
+
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        self.0.prefill_tokens(c, tokens)
     }
 }

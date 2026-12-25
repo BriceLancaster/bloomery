@@ -222,6 +222,19 @@ pub enum ModelSpec {
         /// so bloomery owns suspend and resume.
         #[serde(default)]
         conversation_cache_mib: Option<u64>,
+        /// The KV cache element type an agent on this (llama.cpp) model gets
+        /// when it names none: `"f16"` (absent: today's behavior) or
+        /// `"q8_0"`. Validated by [`load_config`] through
+        /// [`ModelSpec::kv_cache_type`].
+        #[serde(default)]
+        kv_cache: Option<String>,
+        /// Whether agents may ask for a `q8_0` KV cache on this model, and
+        /// whether a 409 refusal advises the window available at q8_0.
+        /// Explicit opt-in, never inferred: quantized KV changes the model's
+        /// arithmetic, so the operator turns it on once assay says the
+        /// quality holds. `kv_cache = "q8_0"` implies it.
+        #[serde(default)]
+        allow_q8_0_kv: bool,
     },
 }
 
@@ -231,6 +244,28 @@ impl ModelSpec {
         match self {
             Self::Path(p) => p,
             Self::Tuned { path, .. } => path,
+        }
+    }
+
+    /// The model's default KV cache element type (`kv_cache`), validated:
+    /// absent (or the bare-path shape) is f16, an unknown spelling is a named
+    /// config error.
+    pub fn kv_cache_type(&self) -> Result<bloomery_substrate::KvCacheType, String> {
+        match self {
+            Self::Tuned {
+                kv_cache: Some(raw),
+                ..
+            } => bloomery_substrate::KvCacheType::parse(raw),
+            _ => Ok(bloomery_substrate::KvCacheType::F16),
+        }
+    }
+
+    /// Whether agents may ask for a q8_0 KV cache on this model
+    /// (`allow_q8_0_kv`). The bare-path shape is `false`.
+    pub fn allow_q8_0_kv(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Tuned { allow_q8_0_kv, .. } => *allow_q8_0_kv,
         }
     }
 
@@ -479,12 +514,16 @@ fn default_time_share_quantum_secs() -> u64 {
     30
 }
 
-/// What each resident context reserves beyond its KV cache, in MiB.
+/// What each resident context reserves beyond its KV cache, in MiB, until
+/// the substrate has measured a context of that model.
 ///
-/// **This default is derived from a measured floor; the active value is
-/// configured, not measured per-run.** bloomery never reads this number back
-/// from the substrate — see the honest limit in the README and carried-debt
-/// item 7. The derivation is committed as
+/// **This default is derived from a measured floor, and it is now the
+/// fallback.** A substrate that reads the device's free memory around each
+/// allocation (the llama backend) replaces it with the measured footprint
+/// for every later context of that model (`pager::measured`); the first
+/// context of a model and window, and every context on a substrate that
+/// measures nothing, is still charged this value — see the README's honest
+/// limit and carried-debt item 7. The derivation is committed as
 /// `docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt`: the
 /// 2026-08-14 natural-pressure run's `daemon.log` recorded, for every
 /// `n_ctx = 16384` context of qwen2.5-coder-7b-q8_0 on a Vulkan RTX 5080:
@@ -625,6 +664,19 @@ pub struct Config {
     pub allow_unprofiled: bool,
     #[serde(default = "default_time_share_quantum_secs")]
     pub time_share_quantum_secs: u64,
+    /// Timed priority (`pager::priority_hold`): how long after its last use
+    /// an agent's KV keeps its priority — and is safe from the
+    /// equal-priority time-share — before the priority lapses to
+    /// `priority_after_hold`. Absent (the default) turns the feature off:
+    /// priorities never lapse, today's behavior. Size it to the longest tool
+    /// call an agent should survive.
+    #[serde(default)]
+    pub priority_hold_secs: Option<u64>,
+    /// The priority an agent's KV lapses to once its hold runs out (default
+    /// 0: anything can then take its room). Ignored without
+    /// `priority_hold_secs`, and never raises an agent above its own.
+    #[serde(default)]
+    pub priority_after_hold: u8,
     pub assay: AssayConfig,
     /// Dark by default (Phase 2b/2c P3's binding constraint): the task HTTP
     /// surface (`POST`/`GET /agents/{id}/task`) answers `501
@@ -728,6 +780,8 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     // use.
     for (name, spec) in &config.models {
         spec.envelope_lens()
+            .map_err(|e| format!("model {name}: {e}"))?;
+        spec.kv_cache_type()
             .map_err(|e| format!("model {name}: {e}"))?;
     }
     Ok(config)

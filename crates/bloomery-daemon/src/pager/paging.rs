@@ -14,8 +14,8 @@ use bloomery_core::geometry::max_placeable_window;
 use bloomery_core::journal::{AgentId, PagerOpKind};
 use bloomery_core::scheduler::{plan_residency, Placement, ResidencyRequest, Resident};
 use bloomery_substrate::{
-    CtxHandle, ModelHandle, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError, SESSION_GONE,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
 use crate::agents::{AgentState, ImageFetch};
@@ -145,7 +145,10 @@ impl<S: Substrate> Pager<S> {
     /// instead — see that function's doc comment for the full rule and the
     /// determinism argument.
     fn place(&mut self, id: &str) -> Result<(), PagerError> {
-        let (priority, kv_bytes, reserved_bytes, window_tokens, model) = {
+        // A non-resident agent may have been created before any context of
+        // its model was measured; plan it against what the pager knows now.
+        self.refresh_reservation(id);
+        let (priority, kv_bytes, reserved_bytes, window_tokens, model, agent_kv) = {
             let a = self
                 .table
                 .get(id)
@@ -156,9 +159,10 @@ impl<S: Substrate> Pager<S> {
                 a.reserved_bytes,
                 a.window.tokens,
                 a.model.clone(),
+                a.kv_cache,
             )
         };
-        let (model_loaded, weights_bytes, declared_label, kv_per_token) = {
+        let (model_loaded, weights_bytes, declared_label, kv_per_token, q8_0_kv_per_token) = {
             let entry = self
                 .models
                 .get(&model)
@@ -178,10 +182,17 @@ impl<S: Substrate> Pager<S> {
                 entry.declared_weights_label(),
                 // Read here, from the same entry as the weights charge, for
                 // the refusal's `max_placeable_tokens` advice below — the
-                // same `effective_kv_per_token()` `create_agent` windowed
-                // against, so the advice and the original window are drawn
-                // from one number rather than two that could drift.
-                entry.effective_kv_per_token(),
+                // same per-token figure `create_agent` windowed against (at
+                // this agent's own KV type), so the advice and the original
+                // window are drawn from one number rather than two that
+                // could drift.
+                entry.kv_per_token_for(agent_kv),
+                // The q8_0 advice is offered for an f16 agent only, on a
+                // model that allows q8_0, on a substrate that can build it.
+                (agent_kv == KvCacheType::F16
+                    && entry.q8_0_allowed
+                    && self.substrate.supports_kv_cache_type(KvCacheType::Q8_0))
+                .then(|| entry.kv_per_token_for(KvCacheType::Q8_0)),
             )
         };
         // Loading is part of satisfying this request when the model is
@@ -194,7 +205,9 @@ impl<S: Substrate> Pager<S> {
         // the whole per-context reservation, not the KV half of it.
         let demand = reserved_bytes.saturating_add(weights_term);
 
-        let residents = self.table.residents();
+        // Timed priority (`pager::priority_hold`): a resident whose hold has
+        // run out is planned at its lapsed priority.
+        let residents = self.scheduling_residents();
         let resident_reserved = self.resident_reserved_bytes();
         let loaded_weights = self.loaded_weights_bytes();
         let (budget, growth) = match self.sample_external_growth()? {
@@ -324,11 +337,27 @@ impl<S: Substrate> Pager<S> {
                             window_tokens,
                         )
                     });
-                    let advice = match max_placeable_tokens {
-                        Some(tokens) => {
+                    // The same advice at q8_0 (see the field's doc). Its
+                    // per-context extra is whatever the pager would charge a
+                    // q8_0 context of this window — measured, or configured.
+                    let max_placeable_tokens_q8_0 =
+                        budget.and(q8_0_kv_per_token).and_then(|q8_kv_per_token| {
+                            max_placeable_window(
+                                avail.saturating_add(reclaimable).saturating_sub(shortfall),
+                                weights_term,
+                                self.ctx_extra_bytes(&model, KvCacheType::Q8_0, window_tokens),
+                                q8_kv_per_token,
+                                window_tokens,
+                            )
+                        });
+                    let advice = match (max_placeable_tokens, max_placeable_tokens_q8_0) {
+                        (Some(tokens), Some(q8)) => format!(
+                            ", largest placeable window {tokens} tokens ({q8} with a q8_0 KV cache)"
+                        ),
+                        (Some(tokens), None) => {
                             format!(", largest placeable window {tokens} tokens")
                         }
-                        None => String::new(),
+                        _ => String::new(),
                     };
                     let detail = match budget {
                         Some(budget) if growth > overhead => format!(
@@ -362,6 +391,7 @@ impl<S: Substrate> Pager<S> {
                         free,
                         reclaimable,
                         max_placeable_tokens,
+                        max_placeable_tokens_q8_0,
                     })
                 }
             }
@@ -460,6 +490,17 @@ impl<S: Substrate> Pager<S> {
         if !qualifies {
             return None;
         }
+        // Timed priority: an agent inside its hold (paused for a tool call,
+        // say) is never the time-share's victim. Its peers whose hold has
+        // run out still are. With timed priority off nobody is held, and
+        // this is the rule as it always was.
+        let candidates: Vec<&Resident> = candidates
+            .into_iter()
+            .filter(|r| !self.is_held(&r.id))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
         let now = (self.clock)();
         let started = *self.waiting_since.entry(id.to_string()).or_insert(now);
         let waited_ms = now.saturating_sub(started);
@@ -549,6 +590,10 @@ impl<S: Substrate> Pager<S> {
         };
         let len = bytes.len() as u64;
         self.images.put_ram(id, &digest, bytes);
+        // The token log rides with the image (`ImageStore::put_tokens`), and
+        // a substrate that keeps none clears any older one.
+        let tokens = self.substrate.context_tokens(ctx);
+        self.images.put_tokens(id, &digest, tokens);
         let mut tier = "ram";
         if spill {
             match self.images.spill(id) {
@@ -582,17 +627,30 @@ impl<S: Substrate> Pager<S> {
 
     /// Creates `id`'s context and restores its image if one is still valid.
     fn open_context(&mut self, id: &str) -> Result<CtxHandle, PagerError> {
-        let (model, n_ctx) = self.agent_model_and_window(id)?;
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
         let digest = self
             .models
             .get(&model)
             .map(|m| m.digest.clone())
             .ok_or(PagerError::UnknownModel(model))?;
-        let ctx = self.substrate.create_context(handle, n_ctx).map_err(sub)?;
+        let ctx = self
+            .substrate
+            .create_context_with(handle, n_ctx, kv)
+            .map_err(sub)?;
+        self.record_context_measurement(id, ctx)?;
 
+        // Taken before the image: a stale-digest image's log is dropped with
+        // it, and every other path below decides what the log is for.
+        let tokens = self.images.take_tokens(id, &digest);
         match self.images.take(id, &digest) {
-            ImageFetch::Missing => Ok(ctx),
+            // No image. A fresh agent has no log either, so this is the
+            // ordinary first placement; a log without its image (an NVMe
+            // read that failed outright) is rebuilt from the log.
+            ImageFetch::Missing => match tokens {
+                None => Ok(ctx),
+                Some(tokens) => self.reprefill_or_cold(id, ctx, tokens, "image missing"),
+            },
             ImageFetch::StaleDigest => {
                 jrnl::degraded(
                     &mut self.journal,
@@ -600,15 +658,88 @@ impl<S: Substrate> Pager<S> {
                 )?;
                 Ok(ctx)
             }
-            ImageFetch::Corrupt => {
+            ImageFetch::Corrupt => match tokens {
+                Some(tokens) => self.reprefill_or_cold(
+                    id,
+                    ctx,
+                    tokens,
+                    "corrupt image (spilled length mismatch)",
+                ),
+                None => {
+                    jrnl::degraded(
+                        &mut self.journal,
+                        format!("corrupt image for {id} (spilled length mismatch), cold start"),
+                    )?;
+                    Ok(ctx)
+                }
+            },
+            ImageFetch::Ram(bytes) => self.restore_image(id, ctx, bytes, "ram", &digest, tokens),
+            ImageFetch::Nvme(bytes) => self.restore_image(id, ctx, bytes, "nvme", &digest, tokens),
+        }
+    }
+
+    /// Rebuilds `id`'s lost or rejected image by re-prefilling its token log
+    /// into the empty context `ctx` — a recompute instead of a cold start.
+    ///
+    /// Every outcome is journaled as a degradation, because the image was
+    /// lost either way: what differs is whether the conversation survived.
+    /// A substrate that cannot re-prefill, or a log longer than the window,
+    /// is a cold start. A prefill that failed leaves `ctx` untrusted, so it
+    /// is destroyed and a fresh one is returned.
+    fn reprefill_or_cold(
+        &mut self,
+        id: &str,
+        ctx: CtxHandle,
+        tokens: Vec<i32>,
+        why: &str,
+    ) -> Result<CtxHandle, PagerError> {
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
+        let count = tokens.len();
+        if u64::try_from(count).unwrap_or(u64::MAX) > u64::from(n_ctx) {
+            jrnl::degraded(
+                &mut self.journal,
+                format!(
+                    "{why} for {id}; its {count}-token log exceeds the {n_ctx}-token window, \
+                     cold start"
+                ),
+            )?;
+            return Ok(ctx);
+        }
+        let started = Instant::now();
+        match self.substrate.prefill_tokens(ctx, &tokens) {
+            Ok(true) => {
                 jrnl::degraded(
                     &mut self.journal,
-                    format!("corrupt image for {id} (spilled length mismatch), cold start"),
+                    format!(
+                        "{why} for {id}; re-prefilled {count} tokens from its token log in \
+                         {} ms instead of a cold start",
+                        started.elapsed().as_millis()
+                    ),
                 )?;
                 Ok(ctx)
             }
-            ImageFetch::Ram(bytes) => self.restore_image(id, ctx, bytes, "ram", &digest),
-            ImageFetch::Nvme(bytes) => self.restore_image(id, ctx, bytes, "nvme", &digest),
+            Ok(false) => {
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("{why} for {id}, cold start (substrate cannot re-prefill)"),
+                )?;
+                Ok(ctx)
+            }
+            Err(e) => {
+                let detail = substrate_msg(&e);
+                self.substrate.destroy_context(ctx).map_err(sub)?;
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("{why} for {id}; re-prefill failed ({detail}), cold start"),
+                )?;
+                let handle = self.model_handle(&model)?;
+                let fresh = self
+                    .substrate
+                    .create_context_with(handle, n_ctx, kv)
+                    .map_err(sub)?;
+                self.record_context_measurement(id, fresh)?;
+                Ok(fresh)
+            }
         }
     }
 
@@ -680,6 +811,7 @@ impl<S: Substrate> Pager<S> {
         bytes: Vec<u8>,
         tier: &str,
         digest: &str,
+        tokens: Option<Vec<i32>>,
     ) -> Result<CtxHandle, PagerError> {
         let started = Instant::now();
         let len = bytes.len() as u64;
@@ -693,6 +825,19 @@ impl<S: Substrate> Pager<S> {
                     started.elapsed(),
                     tier,
                 )?;
+                // The restored cache's log, so the next save carries one.
+                // A log that does not fit is dropped, never the image.
+                if let Some(tokens) = tokens {
+                    if let Err(e) = self.substrate.adopt_tokens(ctx, &tokens) {
+                        jrnl::degraded(
+                            &mut self.journal,
+                            format!(
+                                "token log for {id} dropped: {}; the image itself restored",
+                                substrate_msg(&e)
+                            ),
+                        )?;
+                    }
+                }
                 return Ok(ctx);
             }
             Err(e) => substrate_msg(&e),
@@ -700,6 +845,7 @@ impl<S: Substrate> Pager<S> {
 
         if !failure.contains(STATE_SIZE_MISMATCH) {
             self.images.put_ram(id, digest, bytes);
+            self.images.put_tokens(id, digest, tokens.clone());
         }
 
         if let Err(destroy) = self.substrate.destroy_context(ctx) {
@@ -726,21 +872,33 @@ impl<S: Substrate> Pager<S> {
             )?;
             return Err(PagerError::Substrate(failure));
         }
-        jrnl::degraded(
-            &mut self.journal,
-            format!("image for {id} invalidated ({failure}), cold start"),
-        )?;
-        let (model, n_ctx) = self.agent_model_and_window(id)?;
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
-        self.substrate.create_context(handle, n_ctx).map_err(sub)
+        let ctx = self
+            .substrate
+            .create_context_with(handle, n_ctx, kv)
+            .map_err(sub)?;
+        self.record_context_measurement(id, ctx)?;
+        match tokens {
+            Some(tokens) => {
+                self.reprefill_or_cold(id, ctx, tokens, &format!("image invalidated ({failure})"))
+            }
+            None => {
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("image for {id} invalidated ({failure}), cold start"),
+                )?;
+                Ok(ctx)
+            }
+        }
     }
 
-    fn agent_model_and_window(&self, id: &str) -> Result<(String, u32), PagerError> {
+    fn agent_model_and_window(&self, id: &str) -> Result<(String, u32, KvCacheType), PagerError> {
         let a = self
             .table
             .get(id)
             .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?;
-        Ok((a.model.clone(), a.window.tokens))
+        Ok((a.model.clone(), a.window.tokens, a.kv_cache))
     }
 
     /// The model's substrate handle, loading its weights on demand and

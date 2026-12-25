@@ -36,7 +36,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
 
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType as LlamaKvType, LlamaContextParams};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -44,9 +44,13 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
-use llama_cpp_2::{LlamaStateSeqFlags, TokenToStringError};
+use llama_cpp_2::{
+    list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
+};
 
-use crate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH};
+use crate::{
+    CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH,
+};
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
 /// its own context, so per-context state is exactly sequence 0's state.
@@ -81,6 +85,15 @@ pub struct LlamaSubstrate {
     models: HashMap<ModelHandle, ModelCell>,
     /// Which model arena a context handle lives in.
     ctx_owner: HashMap<CtxHandle, ModelHandle>,
+    /// Device bytes each context took at creation — see
+    /// [`gpu_free_bytes`] and [`Substrate::context_device_bytes`].
+    ctx_device_bytes: HashMap<CtxHandle, u64>,
+    /// Every token each context's sequence 0 holds, in order: what was
+    /// decoded into it, never what was merely sampled. Absent for a context
+    /// whose contents this substrate cannot vouch for (restored from an
+    /// image nobody has adopted a log for yet). See
+    /// [`Substrate::context_tokens`].
+    ctx_tokens: HashMap<CtxHandle, Vec<LlamaToken>>,
     next_handle: u64,
 }
 
@@ -108,6 +121,8 @@ impl LlamaSubstrate {
             backend,
             models: HashMap::new(),
             ctx_owner: HashMap::new(),
+            ctx_device_bytes: HashMap::new(),
+            ctx_tokens: HashMap::new(),
             next_handle: 0,
         })
     }
@@ -154,7 +169,17 @@ impl Substrate for LlamaSubstrate {
             .remove(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
         drop(arena);
-        self.ctx_owner.retain(|_, owner| *owner != m);
+        let gone: Vec<CtxHandle> = self
+            .ctx_owner
+            .iter()
+            .filter(|(_, owner)| **owner == m)
+            .map(|(c, _)| *c)
+            .collect();
+        for c in gone {
+            self.ctx_owner.remove(&c);
+            self.ctx_device_bytes.remove(&c);
+            self.ctx_tokens.remove(&c);
+        }
         Ok(())
     }
 
@@ -168,6 +193,24 @@ impl Substrate for LlamaSubstrate {
     /// refusal check reads the real window back from llama.cpp rather than
     /// trusting this argument.
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+        self.create_context_with(m, n_ctx, KvCacheType::F16)
+    }
+
+    /// llama.cpp stores K and V at `type_k` / `type_v`; both are set to the
+    /// same type. A quantized V cache needs flash attention, which
+    /// llama.cpp's default (`auto`) turns on where the backend supports it;
+    /// where it cannot, context creation fails and the error says so — it is
+    /// never silently rebuilt as f16.
+    fn supports_kv_cache_type(&self, _kv: KvCacheType) -> bool {
+        true
+    }
+
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
         let n_ctx = NonZeroU32::new(n_ctx)
             .ok_or_else(|| SubstrateError::Context("n_ctx must be non-zero".to_string()))?;
         let handle = self.mint();
@@ -178,15 +221,41 @@ impl Substrate for LlamaSubstrate {
             .models
             .get_mut(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
-        let params = LlamaContextParams::default().with_n_ctx(Some(n_ctx));
+        let element = match kv {
+            KvCacheType::F16 => LlamaKvType::F16,
+            KvCacheType::Q8_0 => LlamaKvType::Q8_0,
+        };
+        let params = LlamaContextParams::default()
+            .with_n_ctx(Some(n_ctx))
+            .with_type_k(element)
+            .with_type_v(element);
+        // Measured, not configured: the device's own free-memory reading on
+        // either side of the allocation. llama.cpp allocates the KV cache and
+        // reserves the compute buffers inside `new_context`, so the drop is
+        // what this context holds. The bloomery pager holds one lock around
+        // every substrate call, so no other context of ours can allocate in
+        // between; another process can, which is why a reading that went the
+        // wrong way is discarded rather than trusted.
+        let before = gpu_free_bytes();
         arena.with_dependent_mut(|model, contexts| {
-            let ctx = model
-                .new_context(backend, params)
-                .map_err(|e| SubstrateError::Context(format!("model {m}, n_ctx {n_ctx}: {e}")))?;
+            let ctx = model.new_context(backend, params).map_err(|e| {
+                SubstrateError::Context(format!(
+                    "model {m}, n_ctx {n_ctx}, kv {}: {e}",
+                    kv.as_str()
+                ))
+            })?;
             contexts.insert(handle, ctx);
             Ok::<(), SubstrateError>(())
         })?;
+        let after = gpu_free_bytes();
+        if let (Some(before), Some(after)) = (before, after) {
+            if before > after {
+                self.ctx_device_bytes.insert(handle, before - after);
+            }
+        }
         self.ctx_owner.insert(handle, m);
+        // A new context is empty, which is a log we can vouch for.
+        self.ctx_tokens.insert(handle, Vec::new());
         Ok(handle)
     }
 
@@ -199,6 +268,8 @@ impl Substrate for LlamaSubstrate {
             SubstrateError::Context(format!("context {c} outlived its model {m}"))
         })?;
         let removed = arena.with_dependent_mut(|_, contexts| contexts.remove(&c));
+        self.ctx_device_bytes.remove(&c);
+        self.ctx_tokens.remove(&c);
         if removed.is_none() {
             return Err(SubstrateError::Context(format!(
                 "context {c} was indexed but absent from its model arena"
@@ -249,6 +320,11 @@ impl Substrate for LlamaSubstrate {
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
             generate(model, ctx, prompt, max_tokens, stop)
         })?;
+        // Only a successful turn reaches here, and a failed one was rolled
+        // back, so the log grows exactly when the cache does.
+        if let Some(log) = self.ctx_tokens.get_mut(&c) {
+            log.extend_from_slice(&generated.fed);
+        }
         Ok(Reply {
             text: generated.text,
             // Never `None`: both numbers were counted a few lines above, in
@@ -320,6 +396,10 @@ impl Substrate for LlamaSubstrate {
     /// load as a cold start (destroy the context, or overwrite it with a good
     /// image); retrying in place, inferring, or saving from it are all wrong.
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {
+        // Whatever happens below, the old log no longer describes the cache:
+        // a restored image holds tokens only `adopt_tokens` can tell us, and
+        // a failed one holds a partial sequence nobody can.
+        self.ctx_tokens.remove(&c);
         if bytes.is_empty() {
             return Err(SubstrateError::State(format!(
                 "state seq {STATE_SIZE_MISMATCH} on load: image is empty"
@@ -346,6 +426,116 @@ impl Substrate for LlamaSubstrate {
             Ok(())
         })
     }
+
+    /// What context `c` took from the GPU at creation, read from the
+    /// backend's free-memory report — see [`gpu_free_bytes`].
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.ctx_device_bytes.get(&c).copied()
+    }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        self.ctx_tokens
+            .get(&c)
+            .map(|log| log.iter().map(|t| t.0).collect())
+    }
+
+    /// Accepts `tokens` as `c`'s log only when its length is exactly the
+    /// number of positions the restored cache holds — the one check
+    /// available without decoding, and enough to catch a log saved from a
+    /// different turn than the image.
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        let arena = self.ctx_arena(c)?;
+        let held = arena.with_dependent_mut(|_, contexts| {
+            contexts
+                .get_mut(&c)
+                .map(|ctx| ctx.kv_cache_seq_pos_max(SEQ_ID) + 1)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
+        })?;
+        if usize::try_from(held).ok() != Some(tokens.len()) {
+            return Err(SubstrateError::State(format!(
+                "token log of {} tokens does not match the {held} positions restored",
+                tokens.len()
+            )));
+        }
+        self.ctx_tokens
+            .insert(c, tokens.iter().map(|&t| LlamaToken(t)).collect());
+        Ok(())
+    }
+
+    /// Decodes `tokens` into the empty context `c`, chunked to its batch
+    /// size, with no logits (the next `infer` decodes its own prompt and
+    /// samples from that). A failure part-way removes everything this call
+    /// wrote, as `infer` does.
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        if tokens.is_empty() {
+            return Ok(true);
+        }
+        let arena = self.ctx_arena(c)?;
+        arena.with_dependent_mut(|_, contexts| {
+            let ctx = contexts
+                .get_mut(&c)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+            if ctx.kv_cache_seq_pos_max(SEQ_ID) >= 0 {
+                return Err(SubstrateError::State(
+                    "re-prefill needs an empty context".to_string(),
+                ));
+            }
+            let window = ctx.n_ctx();
+            if u64::try_from(tokens.len()).unwrap_or(u64::MAX) > u64::from(window) {
+                return Err(SubstrateError::Infer(format!(
+                    "refusing to re-prefill {} tokens: they {} of {window} tokens",
+                    tokens.len(),
+                    crate::WINDOW_EXCEEDED
+                )));
+            }
+            let n_batch = usize::try_from(ctx.n_batch()).unwrap_or(1).max(1);
+            let mut batch = LlamaBatch::new(tokens.len().min(n_batch), 1);
+            let mut offset = 0usize;
+            while offset < tokens.len() {
+                let end = (offset + n_batch).min(tokens.len());
+                batch.clear();
+                for (i, &token) in tokens[offset..end].iter().enumerate() {
+                    let at = i32::try_from(offset + i).unwrap_or(i32::MAX);
+                    if let Err(e) = batch.add(LlamaToken(token), at, &[SEQ_ID], false) {
+                        let failure =
+                            SubstrateError::Infer(format!("re-prefill batch add at {at}: {e}"));
+                        return Err(roll_back(ctx, 0, failure));
+                    }
+                }
+                if let Err(e) = ctx.decode(&mut batch) {
+                    let failure = SubstrateError::Infer(format!("re-prefill decode: {e}"));
+                    return Err(roll_back(ctx, 0, failure));
+                }
+                offset = end;
+            }
+            Ok(())
+        })?;
+        self.ctx_tokens
+            .insert(c, tokens.iter().map(|&t| LlamaToken(t)).collect());
+        Ok(true)
+    }
+}
+
+/// Free memory summed over every GPU the ggml backends can see, or `None`
+/// when there is none (a CPU-only build) or none reports any memory.
+///
+/// This is llama.cpp's own reading (`ggml_backend_dev_memory`: CUDA's
+/// `cudaMemGetInfo`, Vulkan's memory-budget extension), not a formula.
+/// Host buffers are left out on purpose: they live in RAM, and the pager's
+/// budget is VRAM.
+fn gpu_free_bytes() -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for dev in list_llama_ggml_backend_devices() {
+        if matches!(
+            dev.device_type,
+            LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+        ) && dev.memory_total > 0
+        {
+            let free = u64::try_from(dev.memory_free).unwrap_or(u64::MAX);
+            total = Some(total.unwrap_or(0).saturating_add(free));
+        }
+    }
+    total
 }
 
 /// What one `infer` call produced, with the counts it actually observed.
@@ -353,6 +543,10 @@ struct Generated {
     text: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    /// Every token this call decoded into the cache, in order: the prompt,
+    /// then each sampled token that was fed back (an end-of-generation token
+    /// is never fed back, so it is not here either). The token log.
+    fed: Vec<LlamaToken>,
 }
 
 /// Run one prompt to completion, leaving the KV cache untouched on failure.
@@ -492,6 +686,7 @@ fn generate_from(
         offset = end;
     }
 
+    let mut fed: Vec<LlamaToken> = tokens.clone();
     let mut sampler = LlamaSampler::greedy();
     let mut bytes: Vec<u8> = Vec::new();
     let mut completion_tokens: u32 = 0;
@@ -515,6 +710,7 @@ fn generate_from(
         pos += 1;
         ctx.decode(&mut batch)
             .map_err(|e| SubstrateError::Infer(format!("decode generated: {e}")))?;
+        fed.push(token);
         logits_idx = 0;
 
         // Envelope-v3 stop sequence (protocol §11, Amendment 3; the law-3
@@ -558,6 +754,7 @@ fn generate_from(
         text: String::from_utf8_lossy(&bytes).into_owned(),
         prompt_tokens,
         completion_tokens,
+        fed,
     })
 }
 

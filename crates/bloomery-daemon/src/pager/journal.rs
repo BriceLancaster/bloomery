@@ -233,6 +233,31 @@ pub(crate) fn admission(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reservation_measured(
+    j: &mut Journal,
+    id: &str,
+    model: &str,
+    n_ctx: u32,
+    measured_bytes: u64,
+    kv_bytes: u64,
+    reserved_before: u64,
+    reserved_bytes: u64,
+) -> Result<(), PagerError> {
+    append(
+        j,
+        &Event::ReservationMeasured {
+            id: id.to_string(),
+            model: model.to_string(),
+            n_ctx,
+            measured_bytes,
+            kv_bytes,
+            reserved_before,
+            reserved_bytes,
+        },
+    )
+}
+
 pub(crate) fn agent_removed(j: &mut Journal, id: &str, reason: &str) -> Result<(), PagerError> {
     append(
         j,

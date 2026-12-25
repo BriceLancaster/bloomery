@@ -8,6 +8,7 @@ use crate::journal::{clear_journal, journal_path_for, write_journal, RestoreJour
 use crate::ollama;
 use crate::proc;
 use crate::recover::{process_starttime, record_watchdog, watchdog_running};
+use crate::slots::{self, SavedSlot};
 use bloomery_core::vram::{process_vram_bytes, used_vram_bytes};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -206,6 +207,35 @@ impl Host for LiveHost {
 
     fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
         clear_journal(&journal_path_for(&self.cfg))
+    }
+
+    fn save_engine_slots(&mut self) -> Result<Vec<SavedSlot>, SwapError> {
+        if self.cfg.engine != EngineKind::LlamaCpp || !self.cfg.llama_save_slots {
+            return Ok(Vec::new());
+        }
+        slots::save_slots(
+            &self.cfg.llama_host,
+            self.cfg.llama_port,
+            Duration::from_secs(self.cfg.stop_wait_secs.max(1)),
+        )
+    }
+
+    fn restore_engine_slots(&mut self, saved: &[SavedSlot]) -> Result<usize, SwapError> {
+        if self.cfg.engine != EngineKind::LlamaCpp || saved.is_empty() {
+            return Ok(0);
+        }
+        slots::wait_healthy(
+            &self.cfg.llama_host,
+            self.cfg.llama_port,
+            Duration::from_secs(self.cfg.ready_wait_secs),
+            Duration::from_millis(self.cfg.poll_ms.max(50)),
+        )?;
+        slots::restore_slots(
+            &self.cfg.llama_host,
+            self.cfg.llama_port,
+            saved,
+            Duration::from_secs(self.cfg.stop_wait_secs.max(1)),
+        )
     }
 }
 

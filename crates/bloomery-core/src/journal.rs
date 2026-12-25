@@ -79,6 +79,25 @@ pub enum Event {
         id: AgentId,
         reason: String,
     },
+    /// The substrate measured what a just-created context really holds on
+    /// the device, and the agent's reservation was set from that reading
+    /// instead of `kv + ctx_overhead_mib`.
+    ///
+    /// `measured_bytes` is the device's own reading; `reserved_bytes` is
+    /// what the pager now charges, which never drops below `kv_bytes` (the
+    /// KV formula is a floor: a reading under it is a partial offload or a
+    /// noisy sample, and neither is a reason to plan against less).
+    /// `reserved_before` is what placement had charged, so a reader can see
+    /// at once whether the configured value was too low.
+    ReservationMeasured {
+        id: AgentId,
+        model: String,
+        n_ctx: u32,
+        measured_bytes: u64,
+        kv_bytes: u64,
+        reserved_before: u64,
+        reserved_bytes: u64,
+    },
     /// One step of a running task. Emitted by the 2b task loop; defined now
     /// so the schema version is stable — 2a never appends this variant.
     TaskStep {

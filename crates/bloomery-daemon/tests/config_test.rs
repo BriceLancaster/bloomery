@@ -900,3 +900,71 @@ llama = "/models/llama.gguf"
     assert_eq!(config.basalt.max_running, None);
     assert!(config.basalt.extra_args.is_empty());
 }
+
+fn kv_cache_toml(model_lines: &str) -> String {
+    format!(
+        r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = {{ name = "enthusiast-16gb", emulated = false }}
+assay = {{ enabled = false, python = "python3" }}
+
+[models."qwen"]
+path = "/mnt/extra/models/qwen.gguf"
+{model_lines}
+"#
+    )
+}
+
+/// Quantized KV is opt-in per model: absent keys are f16 with q8_0 not
+/// allowed, today's behavior.
+#[test]
+fn kv_cache_defaults_to_f16_and_q8_0_off() {
+    let path = write_temp_toml("kv-cache-default.toml", &kv_cache_toml(""));
+    let config = load_config(&path).unwrap();
+    let model = config.models.get("qwen").unwrap();
+    assert_eq!(
+        model.kv_cache_type().unwrap(),
+        bloomery_substrate::KvCacheType::F16
+    );
+    assert!(!model.allow_q8_0_kv());
+}
+
+#[test]
+fn kv_cache_q8_0_and_the_allow_flag_parse() {
+    let path = write_temp_toml(
+        "kv-cache-q8.toml",
+        &kv_cache_toml("kv_cache = \"q8_0\"\nallow_q8_0_kv = true"),
+    );
+    let config = load_config(&path).unwrap();
+    let model = config.models.get("qwen").unwrap();
+    assert_eq!(
+        model.kv_cache_type().unwrap(),
+        bloomery_substrate::KvCacheType::Q8_0
+    );
+    assert!(model.allow_q8_0_kv());
+}
+
+/// An unknown spelling is a named config error at load, never a silent f16.
+#[test]
+fn an_unknown_kv_cache_is_a_named_config_error() {
+    let path = write_temp_toml("kv-cache-bad.toml", &kv_cache_toml("kv_cache = \"q4_0\""));
+    let err = load_config(&path).unwrap_err();
+    assert!(err.contains("model qwen") && err.contains("q4_0"), "{err}");
+}
+
+/// Timed priority is off unless configured.
+#[test]
+fn priority_hold_is_off_by_default_and_parses_when_set() {
+    let base = kv_cache_toml("");
+    let path = write_temp_toml("priority-hold-off.toml", &base);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.priority_hold_secs, None);
+    assert_eq!(config.priority_after_hold, 0);
+
+    let on = format!("priority_hold_secs = 300\npriority_after_hold = 20\n{base}");
+    let path = write_temp_toml("priority-hold-on.toml", &on);
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.priority_hold_secs, Some(300));
+    assert_eq!(config.priority_after_hold, 20);
+}

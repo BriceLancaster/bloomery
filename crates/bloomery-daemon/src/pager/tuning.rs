@@ -17,7 +17,8 @@
 //! the four sites cannot silently let placement and geometry drift apart
 //! again — the exact bug class carried-debt item 7 was.
 
-use bloomery_substrate::Substrate;
+use bloomery_core::geometry::q8_0_kv_per_token;
+use bloomery_substrate::{KvCacheType, Substrate};
 
 use crate::config::EnvelopeLens;
 
@@ -68,6 +69,16 @@ impl ModelEntry {
     /// second-guesses the declared number the way the weights charge does.
     pub(crate) fn effective_kv_per_token(&self) -> u64 {
         self.kv_per_token_bytes.unwrap_or(self.kv_per_token)
+    }
+
+    /// [`Self::effective_kv_per_token`] — an f16 figure — at element type
+    /// `kv`. q8_0 scales it by 34/64 (`geometry::q8_0_kv_per_token`), so a
+    /// declared override is scaled the same way the GGUF formula is.
+    pub(crate) fn kv_per_token_for(&self, kv: KvCacheType) -> u64 {
+        match kv {
+            KvCacheType::F16 => self.effective_kv_per_token(),
+            KvCacheType::Q8_0 => q8_0_kv_per_token(self.effective_kv_per_token()),
+        }
     }
 
     /// Per-context recurrent-state charge (turn-5 spec §2) — a GGUF-derived
@@ -206,12 +217,32 @@ impl<S: Substrate> crate::pager::Pager<S> {
     /// own model lookup already failed loudly earlier in the same call if
     /// that were the case, so this is unreachable in practice, not a second
     /// fail-open path.
-    pub(crate) fn kv_reservation_bytes(&self, model: &str, tokens: u32) -> u64 {
+    pub(crate) fn kv_reservation_bytes(&self, model: &str, kv: KvCacheType, tokens: u32) -> u64 {
         let kv_per_token = self
             .models
             .get(model)
-            .map(ModelEntry::effective_kv_per_token)
+            .map(|e| e.kv_per_token_for(kv))
             .unwrap_or(0);
         u64::from(tokens).saturating_mul(kv_per_token)
+    }
+
+    /// Sets which KV element types `model`'s agents may use: `default` for an
+    /// agent that names none, and whether `q8_0` may be asked for (and is
+    /// offered in a refusal's advice). `q8_0` as the default implies it is
+    /// allowed. `main.rs` wires this from the model's `kv_cache` /
+    /// `allow_q8_0_kv` config keys.
+    pub fn set_model_kv_cache(
+        &mut self,
+        model: &str,
+        default: KvCacheType,
+        allow_q8_0: bool,
+    ) -> Result<(), PagerError> {
+        let entry = self
+            .models
+            .get_mut(model)
+            .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?;
+        entry.kv_cache_default = default;
+        entry.q8_0_allowed = allow_q8_0 || default == KvCacheType::Q8_0;
+        Ok(())
     }
 }

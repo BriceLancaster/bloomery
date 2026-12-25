@@ -199,6 +199,7 @@ fn agent_table_insert_get_remove_and_residents() {
         // the two fields apart.
         reserved_bytes: 223_456,
         state: AgentState::Resident { ctx: 7 },
+        kv_cache: bloomery_substrate::KvCacheType::F16,
     };
     table.insert(agent);
 

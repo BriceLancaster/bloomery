@@ -117,7 +117,21 @@ port = 8080
 launcher = "/path/to/start-llama-server.sh"
 log = "/tmp/llama-server.log"
 match = "llama-server"
+save_slots = true   # optional: keep conversation slots across the swap
 ```
+
+With `save_slots = true` the swap keeps each passthrough conversation's KV
+cache instead of losing it with the process. After in-flight chats drain and
+just before the stop, it lists `GET /slots` and saves every slot with
+`POST /slots/{id}?action=save` to `bloomery-swap-slot-{id}.bin`. Once the
+restarted server answers `GET /health` with 200 (the model is loaded), it
+restores each slot that held tokens with `action=restore`. This needs the
+launcher to start `llama-server` with `--slot-save-path DIR`; without it the
+server refuses the save, and the swap goes on as before and reports why in
+its output's `slot_note`. The output's `restored_slots` counts what came
+back. A swap that dies part-way and is finished by the restore watchdog
+restarts the server but does not restore slots; their files stay in that
+directory and the next swap overwrites them.
 
 For Ollama, the swap leaves `ollama serve` running. It unloads the loaded
 model with `keep_alive` 0 so the GPU is free, then loads that model again

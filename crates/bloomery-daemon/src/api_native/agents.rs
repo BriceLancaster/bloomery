@@ -8,11 +8,11 @@ use std::sync::Mutex;
 
 use serde_json::json;
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{KvCacheType, Substrate};
 
 use crate::pager::Pager;
 
-use super::{bad_request, lock_pager, map_error, ApiResult};
+use super::{bad_request, bad_request_message, lock_pager, map_error, ApiResult};
 
 #[derive(serde::Deserialize)]
 struct CreateAgentReq {
@@ -23,6 +23,9 @@ struct CreateAgentReq {
     window_cap: Option<u32>,
     #[serde(default)]
     budget_tokens: Option<u64>,
+    /// `"f16"` or `"q8_0"`; absent is the model's configured default.
+    #[serde(default)]
+    kv_cache: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -35,6 +38,10 @@ pub(super) fn create_agent<S: Substrate>(pager: &Mutex<Pager<S>>, body: &str) ->
     let req: CreateAgentReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return bad_request(e),
+    };
+    let kv_cache = match req.kv_cache.as_deref().map(KvCacheType::parse).transpose() {
+        Ok(kv) => kv,
+        Err(e) => return bad_request_message(e),
     };
     let mut p = match lock_pager(pager) {
         Ok(p) => p,
@@ -49,7 +56,13 @@ pub(super) fn create_agent<S: Substrate>(pager: &Mutex<Pager<S>>, body: &str) ->
     let budget_tokens = req
         .budget_tokens
         .unwrap_or_else(|| p.default_budget_tokens());
-    match p.create_agent(&req.model, priority, req.window_cap, budget_tokens) {
+    match p.create_agent_with_kv(
+        &req.model,
+        priority,
+        req.window_cap,
+        budget_tokens,
+        kv_cache,
+    ) {
         Ok(info) => (
             201,
             Some(serde_json::to_value(info).expect("AgentInfo serializes")),

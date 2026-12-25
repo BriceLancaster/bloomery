@@ -238,6 +238,12 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
+    pager.set_priority_hold(
+        config
+            .priority_hold_secs
+            .map(|secs| secs.saturating_mul(1000)),
+        config.priority_after_hold,
+    );
     pager.set_tasks_enabled(config.tasks_enabled);
     pager.set_exec_bounds(bloomery_daemon::task::ExecBounds {
         read_cap_bytes: config.read_cap_bytes,
@@ -305,6 +311,15 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         // (spec §10: "Per-model config `kv_per_token_bytes = N` (bytes)").
         pager
             .set_kv_per_token_bytes(name, spec.kv_per_token_bytes())
+            .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+        // Quantized KV (`kv_cache` / `allow_q8_0_kv`): validated by
+        // `load_config`, so the `Err` arm is the same uniform handling as
+        // the envelope above, not a reachable path.
+        let kv_cache = spec
+            .kv_cache_type()
+            .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+        pager
+            .set_model_kv_cache(name, kv_cache, spec.allow_q8_0_kv())
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
     }
 
@@ -660,6 +675,12 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
+    pager.set_priority_hold(
+        config
+            .priority_hold_secs
+            .map(|secs| secs.saturating_mul(1000)),
+        config.priority_after_hold,
+    );
     pager.set_tasks_enabled(config.tasks_enabled);
     pager.set_exec_bounds(bloomery_daemon::task::ExecBounds {
         read_cap_bytes: config.read_cap_bytes,

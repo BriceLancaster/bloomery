@@ -692,6 +692,21 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 None,
             ),
         ),
+        // `/v1` never asks for a KV type, so this only appears when an
+        // operator set a model's default to one the substrate cannot build.
+        PagerError::KvCacheUnavailable {
+            model,
+            kv_cache,
+            reason,
+        } => (
+            500,
+            error_envelope(
+                "server_error",
+                "kv_cache_unavailable",
+                format!("model {model} cannot use a {kv_cache} KV cache: {reason}"),
+                Some("model"),
+            ),
+        ),
         PagerError::Contract(kind) => (
             500,
             error_envelope(
@@ -758,6 +773,7 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
             free,
             reclaimable,
             max_placeable_tokens,
+            ..
         } => (
             503,
             error_envelope(

@@ -49,6 +49,10 @@ pub struct Agent {
     /// decision — placement, eviction sufficiency, the time-sharing
     /// tiebreak — reads this field, never `kv_bytes`.
     pub reserved_bytes: u64,
+    /// What this agent's KV cache is stored as. Fixed at creation: the
+    /// window and `kv_bytes` were computed at this element size, and a saved
+    /// image only restores into a cache of the same type.
+    pub kv_cache: bloomery_substrate::KvCacheType,
     pub state: AgentState,
 }
 
@@ -140,10 +144,21 @@ struct SpillEntry {
     path: PathBuf,
 }
 
+/// The tokens a KV image holds, kept beside it (see [`ImageStore::put_tokens`]).
+struct TokenLog {
+    digest: String,
+    tokens: Vec<i32>,
+    /// Where the log was written when its image spilled, if it was.
+    path: Option<PathBuf>,
+}
+
 /// RAM tier + NVMe spill tier for agent KV images.
 pub struct ImageStore {
     ram: HashMap<String, RamEntry>,
     spilled: HashMap<String, SpillEntry>,
+    /// One token log per image, under the same digest rule: a log saved
+    /// under another model's weights is a different tokenizer's tokens.
+    token_logs: HashMap<String, TokenLog>,
     spill_dir: PathBuf,
 }
 
@@ -171,8 +186,61 @@ impl ImageStore {
         Ok(ImageStore {
             ram: HashMap::new(),
             spilled: HashMap::new(),
+            token_logs: HashMap::new(),
             spill_dir: spill_dir.to_path_buf(),
         })
+    }
+
+    /// Stores (or, with `None`, clears) `id`'s token log: the tokens its
+    /// image holds, so a lost or rejected image can be rebuilt by
+    /// re-prefilling them instead of starting cold.
+    ///
+    /// Called right after every image save with whatever the substrate
+    /// reported. `None` must clear: a log left over from an earlier save
+    /// would describe a different conversation than the newest image.
+    pub fn put_tokens(&mut self, id: &str, digest: &str, tokens: Option<Vec<i32>>) {
+        if let Some(old) = self.token_logs.remove(id) {
+            if let Some(path) = old.path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        if let Some(tokens) = tokens {
+            self.token_logs.insert(
+                id.to_string(),
+                TokenLog {
+                    digest: digest.to_string(),
+                    tokens,
+                    path: None,
+                },
+            );
+        }
+    }
+
+    /// Takes `id`'s token log if it was saved under `expect_digest`. A log
+    /// under another digest is dropped, like a stale image.
+    pub fn take_tokens(&mut self, id: &str, expect_digest: &str) -> Option<Vec<i32>> {
+        let log = self.token_logs.remove(id)?;
+        if log.digest != expect_digest {
+            if let Some(path) = log.path {
+                let _ = std::fs::remove_file(path);
+            }
+            return None;
+        }
+        Some(log.tokens)
+    }
+
+    /// Writes `id`'s token log beside its spilled image, as
+    /// `{id}.{digest}.toklog` (little-endian `i32`s). Best effort: the log
+    /// stays in RAM either way, so a failed write loses nothing this boot.
+    fn spill_tokens(&mut self, id: &str) {
+        let Some(log) = self.token_logs.get_mut(id) else {
+            return;
+        };
+        let path = self.spill_dir.join(format!("{id}.{}.toklog", log.digest));
+        let bytes: Vec<u8> = log.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        if std::fs::write(&path, bytes).is_ok() {
+            log.path = Some(path);
+        }
     }
 
     /// Stores (or overwrites) `id`'s image in the RAM tier.
@@ -237,6 +305,7 @@ impl ImageStore {
                 let _ = std::fs::remove_file(&old.path);
             }
         }
+        self.spill_tokens(id);
         Ok(())
     }
 
@@ -253,6 +322,7 @@ impl ImageStore {
         if let Some(spilled) = self.spilled.remove(id) {
             let _ = std::fs::remove_file(&spilled.path);
         }
+        self.put_tokens(id, "", None);
     }
 
     /// Fetches `id`'s image, verified against `expect_digest`.

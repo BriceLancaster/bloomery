@@ -142,7 +142,9 @@ fn main() {
                 "{}",
                 serde_json::json!({
                     "images": images,
-                    "restored_basalt": outcome.restored_basalt
+                    "restored_basalt": outcome.restored_basalt,
+                    "restored_slots": outcome.restored_slots,
+                    "slot_note": outcome.slot_note,
                 })
             );
         }

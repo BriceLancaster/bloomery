@@ -79,7 +79,12 @@ semantic store, appliance boot) is not built. See
   is a model's weights or a resident sibling, not the context size. `null`
   means no window is advisable at all (an unmeasured VRAM budget makes the
   refusal residency-count-shaped rather than byte-shaped), never a confident
-  zero for a number nobody computed.
+  zero for a number nobody computed. On a llama.cpp model whose config sets
+  `allow_q8_0_kv = true`, the `409` for an f16 agent also carries
+  `max_placeable_tokens_q8_0`, the same advice for a q8_0 KV cache (34 bytes
+  per 32 elements, about half of f16), and `POST /agents` takes
+  `"kv_cache": "q8_0"` so the caller can re-ask with it. A model that does not
+  allow q8_0 answers such a request with `422 kv_cache_unavailable`.
 * **Boot-time POST.** The daemon probes *itself* with [assay](https://github.com/bricelancasterwcp-sudo/assay)
   and attaches the resulting capability profile, so admission can be gated on a
   measured verdict rather than a promise.
@@ -196,16 +201,23 @@ Limits after Phase 2a, all known and none hidden:
   KV does, so residency planning is honest about them; nothing, however,
   unloads a model automatically to make room. `POST /models/{m}/unload` is the
   only thing that credits weights back.
-* **The per-context runtime reservation is configured, not measured.** A
-  llama.cpp context costs more than its KV cache, on this box, at
-  `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan compute buffer
-  and a 30 MiB host buffer. The **default** `ctx_overhead_mib = 384` is derived
-  from that measured floor ([excerpt committed](docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt));
-  the **active value is configured, not measured per run**, and bloomery never
-  reads it back from the substrate, so a different model, backend or window can
-  need a different number. Setting it too low is how the
+* **The per-context runtime reservation is measured after the first context,
+  configured before it.** A llama.cpp context costs more than its KV cache: on
+  this box, at `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan
+  compute buffer and a 30 MiB host buffer. With the `llama` feature the
+  substrate reads the GPU's free memory (llama.cpp's own
+  `ggml_backend_dev_memory`) on either side of each context's allocation, and
+  from then on the pager charges that model and window what the device
+  actually lost (journaled as `ReservationMeasured`, never below the KV
+  formula). The **first** context of a model and window is still placed
+  against the configured `ctx_overhead_mib` (default 384, derived from
+  [this excerpt](docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt)),
+  and so is every context on a substrate that measures nothing (Basalt, a
+  CPU-only build). Setting it too low is how the
   [2a natural-pressure run](docs/superpowers/evidence/2026-08-14-2a-natural-pressure.md#attempt-1--aborted-oom-and-the-accounting-gap-it-found)
-  OOM'd a GPU the planner believed had room.
+  OOM'd a GPU the planner believed had room; with measurement on, only that
+  first context can still be under-charged. The reading is a free-memory
+  delta, so another process allocating at the same instant can skew it.
 * **The per-model weights charge is derived once, then declared with headroom.**
   The `weights_vram_mib` field (spec §2–§5) declares an upper bound on a model's
   VRAM charge; the effective charge is `min(declared, measured_weights_bytes)`.
@@ -301,7 +313,12 @@ Limits after Phase 2a, all known and none hidden:
   [Codec gate](#codec-gate-phase-2b2c-p4) below).
 * **KV images are boot-scoped.** The image store's index lives in memory, so
   spilled images from a previous boot are unreachable litter. A restart is a
-  cold start for every agent.
+  cold start for every agent. Within a boot, each image now has a token log
+  beside it (the tokens its cache holds, spilled as `{id}.{digest}.toklog`):
+  on the llama backend an image that is missing, corrupt or rejected as no
+  longer fitting is rebuilt by re-prefilling those tokens instead of starting
+  the agent cold, journaled as a `Degraded` that says so. Across a restart the
+  log does not help yet, because agents themselves do not survive one.
 * **Localhost only, no auth, no read timeout.** It binds `127.0.0.1` and
   nothing else, and a client that opens a socket and stops talking stalls the
   worker that accepted it. Both are fine on loopback and unacceptable off it.
@@ -465,8 +482,14 @@ default_budget_tokens = 200000
 allow_unprofiled = false           # true = serve models nobody measured, journaled
 time_share_quantum_secs = 30       # how long an equal-priority refusal waits
                                    # before the LRU peer is evicted anyway
+# priority_hold_secs = 300         # optional timed priority: an agent's KV keeps
+                                   # its priority, and is safe from the time-share,
+                                   # this long after its last use (a tool call),
+                                   # then lapses to priority_after_hold
+# priority_after_hold = 0
 ctx_overhead_mib = 384             # VRAM each resident context reserves beyond
-                                   # its KV cache (llama.cpp compute buffers)
+                                   # its KV cache (llama.cpp compute buffers),
+                                   # until a context of that model is measured
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns
@@ -492,6 +515,10 @@ run_timeout_secs = 120             # task loop: wall-clock cap on a `run` step's
 path = "/mnt/extra/ollama-models/blobs/sha256-f5f1dd89…"
 n_gpu_layers = 28          # optional; omitted = full offload
 weights_vram_mib = 11264   # optional; omitted = charge full weights
+allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,
+                           # and 409s advise the q8_0 window. Measure the
+                           # quality with assay before turning it on.
+kv_cache = "f16"           # optional; "q8_0" makes q8_0 the default
 
 # Native Basalt pack. Build with `--features basalt`. The pager loads the
 # pack, pages KV through `/v1/native/sessions`, and charges VRAM from

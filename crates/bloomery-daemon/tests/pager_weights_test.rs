@@ -119,6 +119,7 @@ fn a_second_models_weights_that_cannot_fit_are_refused_with_the_arithmetic() {
             free,
             reclaimable,
             max_placeable_tokens,
+            ..
         }) => {
             assert_eq!(
                 needed,

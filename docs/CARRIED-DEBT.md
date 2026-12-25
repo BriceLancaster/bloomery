@@ -1367,6 +1367,16 @@ requested context window; still unaddressed, unchanged by this turn.
    but the *active* value is configured, never measured per run.
    Measuring it at model-load time, or reading it back from llama.cpp,
    is the honest fix.
+   **PARTLY DELIVERED 2026-12-25** (branch `kv-cache-batch`): the llama
+   substrate now reads the GPU's free memory either side of each context's
+   allocation, and the pager charges later contexts of that model what the
+   device really lost (`pager::measured`, journaled as
+   `ReservationMeasured`). Still open: the *first* context of a model and
+   window is placed against the configured value. A true pre-allocation
+   dry run needs llama.cpp's `llama_get_memory_breakdown`, which is C++
+   (`src/llama-ext.h`, a `std::map` return) and not wrapped by the pinned
+   bindings; `fit_params` is wrapped but returns only fitted parameters,
+   not bytes.
 
    ~~**Window/placement asymmetry (same item, second half).**
    `usable_window`'s VRAM term subtracts `weights` and `overhead_bytes`

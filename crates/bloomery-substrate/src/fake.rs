@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use crate::{ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError};
 
 /// A scripted, in-process [`Substrate`] implementation.
 ///
@@ -43,6 +43,24 @@ pub struct FakeSubstrate {
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
+    /// What every context created from now on reports as its measured
+    /// device footprint ([`Substrate::context_device_bytes`]). `None` by
+    /// default, so the fake measures nothing unless a test asks it to —
+    /// the configured-overhead path every existing test pins.
+    next_ctx_device_bytes: Option<u64>,
+    ctx_device_bytes: HashMap<CtxHandle, u64>,
+    /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
+    create_n_ctx: Vec<u32>,
+    /// The KV type of every context created, in call order.
+    create_kv: Vec<KvCacheType>,
+    /// Whether [`Substrate::create_context_with`] accepts `Q8_0`. Off by
+    /// default, like the trait's own default.
+    quantized_kv: bool,
+    /// Whether this fake keeps a token log (see [`Self::enable_token_log`]).
+    token_log: bool,
+    /// When set, the next [`Substrate::load_state`] fails with this message
+    /// (see [`Self::fail_next_load_state`]).
+    fail_next_load: Option<String>,
 }
 
 impl FakeSubstrate {
@@ -58,7 +76,50 @@ impl FakeSubstrate {
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
             chat_template: Ok(None),
+            next_ctx_device_bytes: None,
+            ctx_device_bytes: HashMap::new(),
+            create_n_ctx: Vec::new(),
+            create_kv: Vec::new(),
+            quantized_kv: false,
+            token_log: false,
+            fail_next_load: None,
         }
+    }
+
+    /// Makes the next `load_state` fail with `SubstrateError::State(msg)` and
+    /// leave the context partial, the way llama.cpp does — e.g. a message
+    /// carrying `STATE_SIZE_MISMATCH` to drive the invalidated-image path.
+    pub fn fail_next_load_state(&mut self, msg: &str) {
+        self.fail_next_load = Some(msg.to_string());
+    }
+
+    /// Makes this fake keep a token log, the way the llama backend does: a
+    /// context's "tokens" are the bytes of its accumulated history, one token
+    /// per byte. Off by default, so the cold-start paths every existing test
+    /// pins stay cold.
+    pub fn enable_token_log(&mut self, on: bool) {
+        self.token_log = on;
+    }
+
+    /// Lets this fake build `Q8_0` KV caches, the way the llama backend can.
+    pub fn allow_quantized_kv(&mut self, allow: bool) {
+        self.quantized_kv = allow;
+    }
+
+    /// The KV type of every context created, in call order.
+    pub fn create_kv(&self) -> &[KvCacheType] {
+        &self.create_kv
+    }
+
+    /// Makes every context created after this call report `bytes` as its
+    /// measured device footprint. `None` turns measurement back off.
+    pub fn script_context_device_bytes(&mut self, bytes: Option<u64>) {
+        self.next_ctx_device_bytes = bytes;
+    }
+
+    /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
+    pub fn create_n_ctx(&self) -> &[u32] {
+        &self.create_n_ctx
     }
 
     /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
@@ -134,13 +195,37 @@ impl Substrate for FakeSubstrate {
         Ok(())
     }
 
-    fn create_context(&mut self, m: ModelHandle, _n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+    fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+        self.create_context_with(m, n_ctx, KvCacheType::F16)
+    }
+
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        kv == KvCacheType::F16 || self.quantized_kv
+    }
+
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        if !self.supports_kv_cache_type(kv) {
+            return Err(SubstrateError::Context(format!(
+                "this substrate cannot store a {} KV cache",
+                kv.as_str()
+            )));
+        }
         if !self.models.contains(&m) {
             return Err(SubstrateError::Context(format!("unknown model handle {m}")));
         }
         self.next_ctx_handle += 1;
         let handle = self.next_ctx_handle;
         self.log(format!("create_context:c{handle}"));
+        self.create_n_ctx.push(n_ctx);
+        self.create_kv.push(kv);
+        if let Some(bytes) = self.next_ctx_device_bytes {
+            self.ctx_device_bytes.insert(handle, bytes);
+        }
         self.contexts.insert(handle, m);
         self.history.insert(handle, String::new());
         Ok(handle)
@@ -154,6 +239,7 @@ impl Substrate for FakeSubstrate {
             )));
         }
         self.history.remove(&c);
+        self.ctx_device_bytes.remove(&c);
         Ok(())
     }
 
@@ -215,9 +301,71 @@ impl Substrate for FakeSubstrate {
                 "unknown context handle {c}"
             )));
         }
+        if let Some(msg) = self.fail_next_load.take() {
+            self.history.insert(c, "<partial>".to_string());
+            return Err(SubstrateError::State(msg));
+        }
         let restored = String::from_utf8(bytes.to_vec())
             .map_err(|e| SubstrateError::State(format!("invalid state bytes: {e}")))?;
         self.history.insert(c, restored);
         Ok(())
+    }
+
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.ctx_device_bytes.get(&c).copied()
+    }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        if !self.token_log {
+            return None;
+        }
+        self.history
+            .get(&c)
+            .map(|h| h.bytes().map(i32::from).collect())
+    }
+
+    /// Checks the log against the history `load_state` restored, the way the
+    /// llama backend checks its length against the restored positions.
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        if !self.token_log {
+            return Ok(());
+        }
+        let restored: Vec<i32> = self
+            .history
+            .get(&c)
+            .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?
+            .bytes()
+            .map(i32::from)
+            .collect();
+        if restored != tokens {
+            return Err(SubstrateError::State(format!(
+                "token log of {} tokens does not match the {} restored",
+                tokens.len(),
+                restored.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        if !self.token_log {
+            return Ok(false);
+        }
+        self.log(format!("prefill:c{c}"));
+        let history = self
+            .history
+            .get_mut(&c)
+            .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+        if !history.is_empty() {
+            return Err(SubstrateError::State(
+                "re-prefill needs an empty context".to_string(),
+            ));
+        }
+        let bytes: Vec<u8> = tokens
+            .iter()
+            .map(|&t| u8::try_from(t).unwrap_or(b'?'))
+            .collect();
+        *history = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(true)
     }
 }

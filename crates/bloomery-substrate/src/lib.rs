@@ -65,6 +65,41 @@ pub const WINDOW_EXCEEDED: &str = "exceed the window";
 /// instead of treated as a hard substrate fault.
 pub const SESSION_GONE: &str = "session gone";
 
+/// The element type a context's KV cache is stored in.
+///
+/// `F16` is what every bloomery context used before this type existed and
+/// is still the default. `Q8_0` stores K and V in llama.cpp's 8-bit blocks
+/// (32 elements in 34 bytes), roughly halving the cache. Quality is a
+/// per-model question assay has to answer, so the daemon only offers it for
+/// a model whose config allows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum KvCacheType {
+    #[default]
+    F16,
+    Q8_0,
+}
+
+impl KvCacheType {
+    /// The stable spelling used in config, the API and the journal.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            KvCacheType::F16 => "f16",
+            KvCacheType::Q8_0 => "q8_0",
+        }
+    }
+
+    /// Parses `"f16"` or `"q8_0"`; anything else is named back.
+    pub fn parse(raw: &str) -> Result<KvCacheType, String> {
+        match raw {
+            "f16" => Ok(KvCacheType::F16),
+            "q8_0" => Ok(KvCacheType::Q8_0),
+            other => Err(format!(
+                "invalid kv cache type {other:?}: valid values are \"f16\", \"q8_0\""
+            )),
+        }
+    }
+}
+
 /// Opaque handle to a loaded model, minted by [`Substrate::load_model`].
 pub type ModelHandle = u64;
 
@@ -120,6 +155,31 @@ pub trait Substrate {
 
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError>;
 
+    /// [`Self::create_context`] with the KV cache stored as `kv`.
+    ///
+    /// The default only knows f16 — what `create_context` has always built —
+    /// and refuses anything else by name rather than quietly building an f16
+    /// cache the pager would then mis-charge.
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        match kv {
+            KvCacheType::F16 => self.create_context(m, n_ctx),
+            other => Err(SubstrateError::Context(format!(
+                "this substrate cannot store a {} KV cache",
+                other.as_str()
+            ))),
+        }
+    }
+
+    /// Whether [`Self::create_context_with`] can build a `kv` cache.
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        kv == KvCacheType::F16
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError>;
 
     /// `stop`, when `Some`, is a literal stop string (protocol §11's
@@ -155,4 +215,44 @@ pub trait Substrate {
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError>;
+
+    /// The device memory context `c` actually took when it was created —
+    /// KV cache, compute buffers and any recurrent state together — as the
+    /// backend itself reported it, or `None` when this substrate cannot say.
+    ///
+    /// `None` is "not measured", never "zero bytes" (law 5): the pager then
+    /// keeps charging the configured `ctx_overhead_mib`. A substrate that
+    /// returns `Some` is promising a reading taken from the device, not a
+    /// number derived from the same formula the pager already uses.
+    fn context_device_bytes(&self, _c: CtxHandle) -> Option<u64> {
+        None
+    }
+
+    /// The tokens context `c`'s KV cache holds, in order, or `None` when this
+    /// substrate does not keep a token log (or lost track of it, e.g. after
+    /// a restore it was never told the tokens of).
+    ///
+    /// A log the pager stores beside a KV image lets a lost or rejected image
+    /// become a re-prefill ([`Self::prefill_tokens`]) instead of a cold start.
+    fn context_tokens(&self, _c: CtxHandle) -> Option<Vec<i32>> {
+        None
+    }
+
+    /// Tells the substrate which tokens `c` holds after a successful
+    /// [`Self::load_state`], so its log follows the restored image. An `Err`
+    /// means the log does not fit what was restored; the image itself is
+    /// still good and the pager only drops the log.
+    fn adopt_tokens(&mut self, _c: CtxHandle, _tokens: &[i32]) -> Result<(), SubstrateError> {
+        Ok(())
+    }
+
+    /// Rebuilds `c`'s KV cache by decoding `tokens` into it — the recompute
+    /// fallback vLLM and mistral.rs use for preemption. `c` must be empty.
+    ///
+    /// `Ok(false)`: this substrate cannot re-prefill, nothing was done.
+    /// `Ok(true)`: `c` now holds exactly `tokens`. `Err`: the prefill
+    /// failed; the pager discards `c` rather than trusting what is in it.
+    fn prefill_tokens(&mut self, _c: CtxHandle, _tokens: &[i32]) -> Result<bool, SubstrateError> {
+        Ok(false)
+    }
 }

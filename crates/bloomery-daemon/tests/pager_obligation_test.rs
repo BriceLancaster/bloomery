@@ -76,6 +76,7 @@ fn residency_refusal_is_pre_checked_and_never_touches_the_substrate() {
             free,
             reclaimable,
             max_placeable_tokens,
+            ..
         }) => {
             assert_eq!(needed, 4096 * 57344);
             assert_eq!(free, 300 * 1024 * 1024 - 4096 * 57344);
