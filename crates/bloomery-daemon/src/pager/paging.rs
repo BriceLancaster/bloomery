@@ -145,6 +145,9 @@ impl<S: Substrate> Pager<S> {
     /// instead — see that function's doc comment for the full rule and the
     /// determinism argument.
     fn place(&mut self, id: &str) -> Result<(), PagerError> {
+        // A non-resident agent may have been created before any context of
+        // its model was measured; plan it against what the pager knows now.
+        self.refresh_reservation(id);
         let (priority, kv_bytes, reserved_bytes, window_tokens, model) = {
             let a = self
                 .table
@@ -590,6 +593,7 @@ impl<S: Substrate> Pager<S> {
             .map(|m| m.digest.clone())
             .ok_or(PagerError::UnknownModel(model))?;
         let ctx = self.substrate.create_context(handle, n_ctx).map_err(sub)?;
+        self.record_context_measurement(id, ctx)?;
 
         match self.images.take(id, &digest) {
             ImageFetch::Missing => Ok(ctx),
@@ -732,7 +736,9 @@ impl<S: Substrate> Pager<S> {
         )?;
         let (model, n_ctx) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
-        self.substrate.create_context(handle, n_ctx).map_err(sub)
+        let ctx = self.substrate.create_context(handle, n_ctx).map_err(sub)?;
+        self.record_context_measurement(id, ctx)?;
+        Ok(ctx)
     }
 
     fn agent_model_and_window(&self, id: &str) -> Result<(String, u32), PagerError> {

@@ -27,6 +27,7 @@ mod drift_watch;
 mod error;
 mod external;
 mod journal;
+mod measured;
 mod paging;
 mod probing;
 mod status;
@@ -187,6 +188,11 @@ struct ModelEntry {
     /// Task-loop envelope + declared KV-per-token override (`pager::tuning`, protocol §10/§11).
     envelope: EnvelopeLens,
     kv_per_token_bytes: Option<u64>,
+    /// What this model's contexts were measured to hold beyond their KV
+    /// cache, by window (`pager::measured`). Empty until a substrate that
+    /// measures creates a context; a fresh registration starts empty, since
+    /// new weights can mean new buffers.
+    measured_extra: measured::MeasuredExtra,
 }
 
 pub struct Pager<S: Substrate> {
@@ -596,6 +602,7 @@ impl<S: Substrate> Pager<S> {
                 weights_vram_bytes: None,
                 envelope: EnvelopeLens::V1,
                 kv_per_token_bytes: None,
+                measured_extra: measured::MeasuredExtra::new(),
             },
         );
         Ok(())
@@ -624,7 +631,7 @@ impl<S: Substrate> Pager<S> {
         window_cap: Option<u32>,
         budget_tokens: u64,
     ) -> Result<AgentInfo, PagerError> {
-        let (kv_per_token, training_ctx, weights_bytes, measured_ceiling, recurrent_state_bytes) = {
+        let (kv_per_token, training_ctx, weights_bytes, measured_ceiling) = {
             let entry = self
                 .models
                 .get(model)
@@ -641,20 +648,28 @@ impl<S: Substrate> Pager<S> {
                     .as_ref()
                     .filter(|_| !entry.profile_self_measured)
                     .and_then(|p| p.measured_ceiling()),
-                entry.recurrent_state_bytes(), // turn-5 spec §2: see `pager::tuning`
             )
         };
         self.admit(model)?;
         let free_vram_bytes = self.probe_free_vram()?;
+        // The per-context charge beyond KV (`ctx_overhead_mib` plus the
+        // model's recurrent state, turn-5 spec §2) — or, once a context of
+        // this model has been measured, the measurement (`pager::measured`).
+        // Read at the largest window the other terms allow: the charge never
+        // shrinks as the window grows, so this bounds whatever window the
+        // law settles on, and that window stays placeable.
+        let largest_window = [Some(training_ctx), window_cap, measured_ceiling]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(training_ctx);
         let window = usable_window(&GeometryInput {
             training_ctx,
             kv_per_token,
             weights_bytes,
             free_vram_bytes,
             overhead_bytes: self.overhead_bytes,
-            ctx_overhead_bytes: self
-                .ctx_overhead_bytes
-                .saturating_add(recurrent_state_bytes),
+            ctx_overhead_bytes: self.ctx_extra_bytes(model, largest_window),
             user_cap: window_cap,
             measured_ceiling,
         });
@@ -683,9 +698,7 @@ impl<S: Substrate> Pager<S> {
             model: model.to_string(),
             priority,
             kv_bytes,
-            reserved_bytes: kv_bytes
-                .saturating_add(self.ctx_overhead_bytes)
-                .saturating_add(recurrent_state_bytes),
+            reserved_bytes: kv_bytes.saturating_add(self.ctx_extra_bytes(model, window.tokens)),
             window,
             budget: Budget::new(budget_tokens),
             state: AgentState::Fresh,

@@ -118,4 +118,8 @@ impl Substrate for SendLlama {
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {
         self.0.load_state(c, bytes)
     }
+
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.0.context_device_bytes(c)
+    }
 }

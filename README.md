@@ -196,16 +196,23 @@ Limits after Phase 2a, all known and none hidden:
   KV does, so residency planning is honest about them; nothing, however,
   unloads a model automatically to make room. `POST /models/{m}/unload` is the
   only thing that credits weights back.
-* **The per-context runtime reservation is configured, not measured.** A
-  llama.cpp context costs more than its KV cache, on this box, at
-  `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan compute buffer
-  and a 30 MiB host buffer. The **default** `ctx_overhead_mib = 384` is derived
-  from that measured floor ([excerpt committed](docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt));
-  the **active value is configured, not measured per run**, and bloomery never
-  reads it back from the substrate, so a different model, backend or window can
-  need a different number. Setting it too low is how the
+* **The per-context runtime reservation is measured after the first context,
+  configured before it.** A llama.cpp context costs more than its KV cache: on
+  this box, at `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan
+  compute buffer and a 30 MiB host buffer. With the `llama` feature the
+  substrate reads the GPU's free memory (llama.cpp's own
+  `ggml_backend_dev_memory`) on either side of each context's allocation, and
+  from then on the pager charges that model and window what the device
+  actually lost (journaled as `ReservationMeasured`, never below the KV
+  formula). The **first** context of a model and window is still placed
+  against the configured `ctx_overhead_mib` (default 384, derived from
+  [this excerpt](docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt)),
+  and so is every context on a substrate that measures nothing (Basalt, a
+  CPU-only build). Setting it too low is how the
   [2a natural-pressure run](docs/superpowers/evidence/2026-08-14-2a-natural-pressure.md#attempt-1--aborted-oom-and-the-accounting-gap-it-found)
-  OOM'd a GPU the planner believed had room.
+  OOM'd a GPU the planner believed had room; with measurement on, only that
+  first context can still be under-charged. The reading is a free-memory
+  delta, so another process allocating at the same instant can skew it.
 * **The per-model weights charge is derived once, then declared with headroom.**
   The `weights_vram_mib` field (spec §2–§5) declares an upper bound on a model's
   VRAM charge; the effective charge is `min(declared, measured_weights_bytes)`.
@@ -466,7 +473,8 @@ allow_unprofiled = false           # true = serve models nobody measured, journa
 time_share_quantum_secs = 30       # how long an equal-priority refusal waits
                                    # before the LRU peer is evicted anyway
 ctx_overhead_mib = 384             # VRAM each resident context reserves beyond
-                                   # its KV cache (llama.cpp compute buffers)
+                                   # its KV cache (llama.cpp compute buffers),
+                                   # until a context of that model is measured
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns

@@ -479,12 +479,16 @@ fn default_time_share_quantum_secs() -> u64 {
     30
 }
 
-/// What each resident context reserves beyond its KV cache, in MiB.
+/// What each resident context reserves beyond its KV cache, in MiB, until
+/// the substrate has measured a context of that model.
 ///
-/// **This default is derived from a measured floor; the active value is
-/// configured, not measured per-run.** bloomery never reads this number back
-/// from the substrate — see the honest limit in the README and carried-debt
-/// item 7. The derivation is committed as
+/// **This default is derived from a measured floor, and it is now the
+/// fallback.** A substrate that reads the device's free memory around each
+/// allocation (the llama backend) replaces it with the measured footprint
+/// for every later context of that model (`pager::measured`); the first
+/// context of a model and window, and every context on a substrate that
+/// measures nothing, is still charged this value — see the README's honest
+/// limit and carried-debt item 7. The derivation is committed as
 /// `docs/superpowers/evidence/2026-08-14-2a-daemon-log-excerpt.txt`: the
 /// 2026-08-14 natural-pressure run's `daemon.log` recorded, for every
 /// `n_ctx = 16384` context of qwen2.5-coder-7b-q8_0 on a Vulkan RTX 5080:

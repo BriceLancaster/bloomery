@@ -43,6 +43,14 @@ pub struct FakeSubstrate {
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
+    /// What every context created from now on reports as its measured
+    /// device footprint ([`Substrate::context_device_bytes`]). `None` by
+    /// default, so the fake measures nothing unless a test asks it to —
+    /// the configured-overhead path every existing test pins.
+    next_ctx_device_bytes: Option<u64>,
+    ctx_device_bytes: HashMap<CtxHandle, u64>,
+    /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
+    create_n_ctx: Vec<u32>,
 }
 
 impl FakeSubstrate {
@@ -58,7 +66,21 @@ impl FakeSubstrate {
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
             chat_template: Ok(None),
+            next_ctx_device_bytes: None,
+            ctx_device_bytes: HashMap::new(),
+            create_n_ctx: Vec::new(),
         }
+    }
+
+    /// Makes every context created after this call report `bytes` as its
+    /// measured device footprint. `None` turns measurement back off.
+    pub fn script_context_device_bytes(&mut self, bytes: Option<u64>) {
+        self.next_ctx_device_bytes = bytes;
+    }
+
+    /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
+    pub fn create_n_ctx(&self) -> &[u32] {
+        &self.create_n_ctx
     }
 
     /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
@@ -134,13 +156,17 @@ impl Substrate for FakeSubstrate {
         Ok(())
     }
 
-    fn create_context(&mut self, m: ModelHandle, _n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+    fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
         if !self.models.contains(&m) {
             return Err(SubstrateError::Context(format!("unknown model handle {m}")));
         }
         self.next_ctx_handle += 1;
         let handle = self.next_ctx_handle;
         self.log(format!("create_context:c{handle}"));
+        self.create_n_ctx.push(n_ctx);
+        if let Some(bytes) = self.next_ctx_device_bytes {
+            self.ctx_device_bytes.insert(handle, bytes);
+        }
         self.contexts.insert(handle, m);
         self.history.insert(handle, String::new());
         Ok(handle)
@@ -154,6 +180,7 @@ impl Substrate for FakeSubstrate {
             )));
         }
         self.history.remove(&c);
+        self.ctx_device_bytes.remove(&c);
         Ok(())
     }
 
@@ -219,5 +246,9 @@ impl Substrate for FakeSubstrate {
             .map_err(|e| SubstrateError::State(format!("invalid state bytes: {e}")))?;
         self.history.insert(c, restored);
         Ok(())
+    }
+
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.ctx_device_bytes.get(&c).copied()
     }
 }

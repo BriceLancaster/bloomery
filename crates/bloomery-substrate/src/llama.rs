@@ -44,7 +44,9 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
-use llama_cpp_2::{LlamaStateSeqFlags, TokenToStringError};
+use llama_cpp_2::{
+    list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
+};
 
 use crate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH};
 
@@ -81,6 +83,9 @@ pub struct LlamaSubstrate {
     models: HashMap<ModelHandle, ModelCell>,
     /// Which model arena a context handle lives in.
     ctx_owner: HashMap<CtxHandle, ModelHandle>,
+    /// Device bytes each context took at creation — see
+    /// [`gpu_free_bytes`] and [`Substrate::context_device_bytes`].
+    ctx_device_bytes: HashMap<CtxHandle, u64>,
     next_handle: u64,
 }
 
@@ -108,6 +113,7 @@ impl LlamaSubstrate {
             backend,
             models: HashMap::new(),
             ctx_owner: HashMap::new(),
+            ctx_device_bytes: HashMap::new(),
             next_handle: 0,
         })
     }
@@ -154,7 +160,16 @@ impl Substrate for LlamaSubstrate {
             .remove(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
         drop(arena);
-        self.ctx_owner.retain(|_, owner| *owner != m);
+        let gone: Vec<CtxHandle> = self
+            .ctx_owner
+            .iter()
+            .filter(|(_, owner)| **owner == m)
+            .map(|(c, _)| *c)
+            .collect();
+        for c in gone {
+            self.ctx_owner.remove(&c);
+            self.ctx_device_bytes.remove(&c);
+        }
         Ok(())
     }
 
@@ -179,6 +194,14 @@ impl Substrate for LlamaSubstrate {
             .get_mut(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
         let params = LlamaContextParams::default().with_n_ctx(Some(n_ctx));
+        // Measured, not configured: the device's own free-memory reading on
+        // either side of the allocation. llama.cpp allocates the KV cache and
+        // reserves the compute buffers inside `new_context`, so the drop is
+        // what this context holds. The bloomery pager holds one lock around
+        // every substrate call, so no other context of ours can allocate in
+        // between; another process can, which is why a reading that went the
+        // wrong way is discarded rather than trusted.
+        let before = gpu_free_bytes();
         arena.with_dependent_mut(|model, contexts| {
             let ctx = model
                 .new_context(backend, params)
@@ -186,6 +209,12 @@ impl Substrate for LlamaSubstrate {
             contexts.insert(handle, ctx);
             Ok::<(), SubstrateError>(())
         })?;
+        let after = gpu_free_bytes();
+        if let (Some(before), Some(after)) = (before, after) {
+            if before > after {
+                self.ctx_device_bytes.insert(handle, before - after);
+            }
+        }
         self.ctx_owner.insert(handle, m);
         Ok(handle)
     }
@@ -199,6 +228,7 @@ impl Substrate for LlamaSubstrate {
             SubstrateError::Context(format!("context {c} outlived its model {m}"))
         })?;
         let removed = arena.with_dependent_mut(|_, contexts| contexts.remove(&c));
+        self.ctx_device_bytes.remove(&c);
         if removed.is_none() {
             return Err(SubstrateError::Context(format!(
                 "context {c} was indexed but absent from its model arena"
@@ -346,6 +376,34 @@ impl Substrate for LlamaSubstrate {
             Ok(())
         })
     }
+
+    /// What context `c` took from the GPU at creation, read from the
+    /// backend's free-memory report — see [`gpu_free_bytes`].
+    fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
+        self.ctx_device_bytes.get(&c).copied()
+    }
+}
+
+/// Free memory summed over every GPU the ggml backends can see, or `None`
+/// when there is none (a CPU-only build) or none reports any memory.
+///
+/// This is llama.cpp's own reading (`ggml_backend_dev_memory`: CUDA's
+/// `cudaMemGetInfo`, Vulkan's memory-budget extension), not a formula.
+/// Host buffers are left out on purpose: they live in RAM, and the pager's
+/// budget is VRAM.
+fn gpu_free_bytes() -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for dev in list_llama_ggml_backend_devices() {
+        if matches!(
+            dev.device_type,
+            LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+        ) && dev.memory_total > 0
+        {
+            let free = u64::try_from(dev.memory_free).unwrap_or(u64::MAX);
+            total = Some(total.unwrap_or(0).saturating_add(free));
+        }
+    }
+    total
 }
 
 /// What one `infer` call produced, with the counts it actually observed.

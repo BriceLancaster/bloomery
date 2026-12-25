@@ -155,4 +155,16 @@ pub trait Substrate {
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError>;
+
+    /// The device memory context `c` actually took when it was created —
+    /// KV cache, compute buffers and any recurrent state together — as the
+    /// backend itself reported it, or `None` when this substrate cannot say.
+    ///
+    /// `None` is "not measured", never "zero bytes" (law 5): the pager then
+    /// keeps charging the configured `ctx_overhead_mib`. A substrate that
+    /// returns `Some` is promising a reading taken from the device, not a
+    /// number derived from the same formula the pager already uses.
+    fn context_device_bytes(&self, _c: CtxHandle) -> Option<u64> {
+        None
+    }
 }
