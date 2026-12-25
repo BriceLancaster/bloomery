@@ -23,12 +23,20 @@ const CHAT_EOS_TOKENS: &[&str] = &["<|endoftext|>", "<|im_end|>"];
 /// Cuts `text` at the first leaked EOS token or turn. `turns` holds the
 /// request's `(role, content)` messages. A reply without a leak is unchanged.
 pub fn strip_chat_stops(text: &str, turns: &[(&str, &str)]) -> String {
-    let eos = CHAT_EOS_TOKENS.iter().filter_map(|t| text.find(t)).min();
-    let body = &text[..eos.unwrap_or(text.len())];
+    let body = strip_eos(text);
     match first_leaked_turn(body, turns) {
         Some(idx) => body[..idx].trim_end().to_string(),
-        None if eos.is_some() => body.trim_end().to_string(),
-        None => text.to_string(),
+        None => body.to_string(),
+    }
+}
+
+/// Cuts `text` at the first leaked EOS token. This is all a reply to the
+/// model's own template needs: its turns are control tokens, so `user:` in
+/// such a reply is always ordinary text.
+pub fn strip_eos(text: &str) -> &str {
+    match CHAT_EOS_TOKENS.iter().filter_map(|t| text.find(t)).min() {
+        Some(idx) => text[..idx].trim_end(),
+        None => text,
     }
 }
 
@@ -125,6 +133,15 @@ mod tests {
         assert_eq!(strip_chat_stops("hello\nbot:", PETS), "hello");
         assert_eq!(strip_chat_stops("user: leaked", PETS), "");
         assert_eq!(strip_chat_stops(" bot: leaked", PETS), "");
+    }
+
+    #[test]
+    fn strip_eos_leaves_role_words_alone() {
+        assert_eq!(
+            strip_eos("web:\nuser: root\n<|im_end|>"),
+            "web:\nuser: root"
+        );
+        assert_eq!(strip_eos("hello "), "hello ");
     }
 
     #[test]

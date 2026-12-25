@@ -787,7 +787,19 @@ fn v1_scripted_content(text: &str) -> String {
     v1_scripted_reply("hi", text)
 }
 
-fn v1_scripted_reply(prompt: &str, text: &str) -> String {
+struct ScriptedChat {
+    status: u16,
+    body: serde_json::Value,
+    /// The stop string and prompt of the infer call, if one was made.
+    stop: Option<Option<String>>,
+    prompt: Option<String>,
+}
+
+fn v1_scripted_chat(
+    prompt: &str,
+    text: &str,
+    template: Result<Option<&str>, &str>,
+) -> ScriptedChat {
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::pager::Pager;
     use bloomery_substrate::fake::FakeSubstrate;
@@ -811,6 +823,11 @@ fn v1_scripted_reply(prompt: &str, text: &str) -> String {
         completion_tokens: Some(12),
         duration_ms: 1,
     });
+    match template {
+        Ok(None) => {}
+        Ok(Some(rendered)) => fake.script_chat_template(Ok(rendered)),
+        Err(reason) => fake.script_chat_template(Err(reason)),
+    }
     let mut pager = Pager::new(fake, journal, images, Box::new(|| Some(1 << 30)));
     let gguf = dir.join("qwen.gguf");
     std::fs::write(&gguf, b"weights").unwrap();
@@ -848,14 +865,32 @@ fn v1_scripted_reply(prompt: &str, text: &str) -> String {
         &request,
         None,
     );
-    assert_eq!(st, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let content = v["choices"][0]["message"]["content"]
+    let sent = bloomery_core::journal::replay(&dir.join("j.jsonl"))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e {
+            bloomery_core::journal::Event::InferStarted { prompt, .. } => Some(prompt),
+            _ => None,
+        });
+    let p = pager.lock().unwrap();
+    let chat = ScriptedChat {
+        status: st,
+        body: serde_json::from_str(&body).unwrap(),
+        stop: p.substrate().infer_stops().first().cloned(),
+        prompt: sent,
+    };
+    drop(p);
+    let _ = std::fs::remove_dir_all(dir);
+    chat
+}
+
+fn v1_scripted_reply(prompt: &str, text: &str) -> String {
+    let chat = v1_scripted_chat(prompt, text, Ok(None));
+    assert_eq!(chat.status, 200, "{}", chat.body);
+    chat.body["choices"][0]["message"]["content"]
         .as_str()
         .unwrap()
-        .to_string();
-    let _ = std::fs::remove_dir_all(dir);
-    content
+        .to_string()
 }
 
 /// The 2026-08-30 hermes spike found `/v1` accepting a 37-entry `tools`
@@ -875,4 +910,43 @@ fn non_empty_tools_is_refused_not_silently_dropped() {
     assert_eq!(v["error"]["type"], "invalid_request_error");
     assert_eq!(v["error"]["code"], "unsupported_parameter");
     assert_eq!(v["error"]["param"], "tools");
+}
+
+/// A model with its own template gets that prompt and no `\nuser:` stop: its
+/// turns end on a control token, so a line starting `user:` is an answer.
+#[test]
+fn v1_chat_completions_uses_the_models_own_template() {
+    let text = "web:\nuser: root\nsystem: linux<|im_end|>";
+    let chat = v1_scripted_chat("hi", text, Ok(Some("<templated>")));
+    assert_eq!(chat.status, 200, "{}", chat.body);
+    assert_eq!(chat.prompt.as_deref(), Some("<templated>"));
+    assert_eq!(chat.stop, Some(None));
+    assert_eq!(
+        chat.body["choices"][0]["message"]["content"],
+        "web:\nuser: root\nsystem: linux"
+    );
+}
+
+/// A trailing space after `assistant:` steered Qwen4 away from English words,
+/// whose tokens carry their own leading space, and into Chinese replies.
+#[test]
+fn v1_fallback_prompt_ends_without_a_space_and_the_reply_drops_its_own() {
+    let chat = v1_scripted_chat("hi", " Hello there.", Ok(None));
+    assert_eq!(chat.prompt.as_deref(), Some("user: hi\nassistant:"));
+    assert_eq!(chat.stop, Some(Some("\nuser:".to_string())));
+    assert_eq!(
+        chat.body["choices"][0]["message"]["content"],
+        "Hello there."
+    );
+}
+
+#[test]
+fn v1_chat_completions_reports_messages_the_template_refuses() {
+    let chat = v1_scripted_chat("hi", "unused", Err("unsupported message role"));
+    assert_eq!(chat.status, 400, "{}", chat.body);
+    assert_eq!(chat.body["error"]["code"], "chat_template_rejected");
+    assert!(
+        chat.stop.is_none(),
+        "a refused request must not reach infer"
+    );
 }
