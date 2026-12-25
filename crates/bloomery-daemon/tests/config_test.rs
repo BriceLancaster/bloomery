@@ -825,6 +825,61 @@ weights_vram_mib = 12288
 }
 
 #[test]
+fn gpu_swap_inherits_passthrough_lock_and_can_override() {
+    let inherited = r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = { name = "enthusiast-16gb", emulated = false }
+assay = { enabled = false, python = "python3" }
+
+[models]
+llama = "/models/llama.gguf"
+
+[passthrough]
+lock_path = "/tmp/custom-swap.lock"
+hold_secs = 12
+"#;
+    let path = write_temp_toml("gpu-swap-inherit.toml", inherited);
+    let config = load_config(&path).unwrap();
+    let gate = config.swap_gate(None);
+    assert_eq!(
+        gate.lock_path,
+        std::path::PathBuf::from("/tmp/custom-swap.lock")
+    );
+    assert_eq!(gate.hold_secs, 12);
+
+    let overridden = r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = { name = "enthusiast-16gb", emulated = false }
+assay = { enabled = false, python = "python3" }
+
+[models]
+llama = "/models/llama.gguf"
+
+[passthrough]
+lock_path = "/tmp/custom-swap.lock"
+hold_secs = 12
+
+[gpu_swap]
+lock_path = "/tmp/shared-swap.lock"
+hold_secs = 30
+"#;
+    let path = write_temp_toml("gpu-swap-override.toml", overridden);
+    let config = load_config(&path).unwrap();
+    let gate = config.swap_gate(None);
+    assert_eq!(
+        gate.lock_path,
+        std::path::PathBuf::from("/tmp/shared-swap.lock")
+    );
+    assert_eq!(gate.hold_secs, 30);
+    assert_eq!(
+        config.passthrough.lock_path,
+        std::path::PathBuf::from("/tmp/custom-swap.lock")
+    );
+}
+
+#[test]
 fn omitted_basalt_section_defaults_cache_off() {
     let toml = r#"
 port = 9000

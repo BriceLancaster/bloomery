@@ -29,6 +29,7 @@ use crate::memory::MemoryContext;
 use crate::pager::Pager;
 use crate::passthrough::PassthroughConfig;
 use crate::swap::SwapContext;
+use crate::swap_gate::{self, SwapGateConfig};
 use crate::task::TaskRegistry;
 
 /// One GPU, one pager, serialized inference: Phase 1's coarse lock (see the
@@ -138,7 +139,7 @@ pub fn serve_shared_with_memory<S: Substrate + Send + 'static>(
     port: u16,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, Some(memory), None)
+    serve_inner(pager, port, None, Some(memory), None, None)
 }
 
 /// [`serve`] for a caller that needs to keep its own handle on the pager.
@@ -153,7 +154,7 @@ pub fn serve_shared<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None, None)
+    serve_inner(pager, port, None, None, None, None)
 }
 
 /// [`serve_shared`] for a daemon that also serves the swap-candidate routes
@@ -169,7 +170,7 @@ pub fn serve_shared_with_swap<S: Substrate + Send + 'static>(
     port: u16,
     swap: Arc<SwapContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), None, None)
+    serve_inner(pager, port, Some(swap), None, None, None)
 }
 
 /// [`serve_shared_with_swap`] for a daemon that also serves the memory
@@ -182,7 +183,7 @@ pub fn serve_shared_with_swap_and_memory<S: Substrate + Send + 'static>(
     swap: Arc<SwapContext>,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), Some(memory), None)
+    serve_inner(pager, port, Some(swap), Some(memory), None, None)
 }
 
 /// [`serve_shared_with_swap_and_memory`] plus an optional Basalt passthrough.
@@ -193,12 +194,40 @@ pub fn serve_daemon<S: Substrate + Send + 'static>(
     memory: Arc<MemoryContext>,
     passthrough: PassthroughConfig,
 ) -> (u16, ServerHandle) {
+    serve_daemon_with_gate(pager, port, swap, memory, passthrough, None)
+}
+
+/// [`serve_daemon`] plus a native `[models]` GPU-swap wait gate.
+pub fn serve_daemon_with_gate<S: Substrate + Send + 'static>(
+    pager: Arc<Mutex<Pager<S>>>,
+    port: u16,
+    swap: Arc<SwapContext>,
+    memory: Arc<MemoryContext>,
+    passthrough: PassthroughConfig,
+    native_gate: Option<SwapGateConfig>,
+) -> (u16, ServerHandle) {
     let passthrough = if passthrough.enabled {
         Some(passthrough)
     } else {
         None
     };
-    serve_inner(pager, port, Some(swap), Some(memory), passthrough)
+    serve_inner(
+        pager,
+        port,
+        Some(swap),
+        Some(memory),
+        passthrough,
+        native_gate,
+    )
+}
+
+/// Serve a native pager that waits on the GPU-swap lock before inference.
+pub fn serve_shared_with_swap_gate<S: Substrate + Send + 'static>(
+    pager: Arc<Mutex<Pager<S>>>,
+    port: u16,
+    gate: SwapGateConfig,
+) -> (u16, ServerHandle) {
+    serve_inner(pager, port, None, None, None, Some(gate))
 }
 
 /// Serve with an optional Basalt passthrough. Existing serve helpers leave
@@ -208,7 +237,7 @@ pub fn serve_shared_with_passthrough<S: Substrate + Send + 'static>(
     port: u16,
     passthrough: PassthroughConfig,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None, Some(passthrough))
+    serve_inner(pager, port, None, None, Some(passthrough), None)
 }
 
 fn serve_inner<S: Substrate + Send + 'static>(
@@ -217,6 +246,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
     swap: Option<Arc<SwapContext>>,
     memory: Option<Arc<MemoryContext>>,
     passthrough: Option<PassthroughConfig>,
+    native_gate: Option<SwapGateConfig>,
 ) -> (u16, ServerHandle) {
     let passthrough = passthrough.map(|cfg| PassthroughRuntime {
         cfg,
@@ -241,10 +271,13 @@ fn serve_inner<S: Substrate + Send + 'static>(
         swap.set_port(bound_port);
     }
 
-    let (restore_stop, restore_watch) = if let Some(cfg) = &passthrough {
+    let restore_lock = passthrough
+        .as_ref()
+        .map(|cfg| cfg.cfg.lock_path.clone())
+        .or_else(|| native_gate.as_ref().map(|gate| gate.lock_path.clone()));
+    let (restore_stop, restore_watch) = if let Some(lock_path) = restore_lock {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let lock_path = cfg.cfg.lock_path.clone();
         let watch = std::thread::spawn(move || {
             let swap_cfg = bloomery_swap::SwapConfig::load(None).unwrap_or_default();
             while !stop_flag.load(Ordering::SeqCst) {
@@ -275,6 +308,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
             let swap = swap.clone();
             let memory = memory.clone();
             let passthrough = passthrough.clone();
+            let native_gate = native_gate.clone();
             std::thread::spawn(move || {
                 worker_loop(
                     &server,
@@ -283,6 +317,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
                     swap.as_ref(),
                     memory.as_ref(),
                     passthrough.as_ref(),
+                    native_gate.as_ref(),
                 )
             })
         })
@@ -317,6 +352,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
     swap: Option<&Arc<SwapContext>>,
     memory: Option<&Arc<MemoryContext>>,
     passthrough: Option<&PassthroughRuntime>,
+    native_gate: Option<&SwapGateConfig>,
 ) {
     loop {
         let mut request = match server.recv() {
@@ -361,45 +397,63 @@ fn worker_loop<S: Substrate + Send + 'static>(
                         continue;
                     }
                 }
-                if segments.first().map(String::as_str) == Some("v1") {
-                    let result =
-                        api_v1::dispatch(pager, &method, &segments, &body, agent_header.as_deref());
-                    respond_v1(request, result);
-                } else if let Some((status, value)) =
-                    // `memory` is `None` for a daemon served through
-                    // `serve`/`serve_shared`/`serve_shared_with_swap`, which
-                    // wire no memory context — every task on such a daemon
-                    // runs memory-off (memory-organ design §7). `main.rs`'s
-                    // real boot path builds a context via
-                    // `memory::build_memory` and threads it in through
-                    // `serve_shared_with_swap_and_memory`, beside `swap`.
-                    api_task::dispatch(
-                        pager, registry, memory, &method, &segments, &body,
-                    )
-                {
-                    match value {
-                        Some(value) => respond_json(request, status, &value),
-                        None => respond_empty(request, status),
-                    }
-                } else if let Some((status, value)) = {
-                    // `api_memory::dispatch` takes its segments as `&[&str]`
-                    // (unlike `api_task`/`api_native`'s `&[String]`) — it
-                    // spawns no worker that needs to own them past this call,
-                    // so there is nothing here to convert-and-keep, only to
-                    // borrow for the duration of the match below.
-                    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-                    api_memory::dispatch(memory, &method, &parts)
-                } {
-                    match value {
-                        Some(value) => respond_json(request, status, &value),
-                        None => respond_empty(request, status),
-                    }
-                } else {
-                    match api_native::dispatch(pager, swap, memory, &method, &segments, &body) {
-                        (status, Some(value)) => respond_json(request, status, &value),
-                        (status, None) => respond_empty(request, status),
+                if method == "GET" && segments.as_slice() == ["health"] {
+                    respond_json(request, 200, &native_health(native_gate));
+                    continue;
+                }
+                if let Some(gate) = native_gate {
+                    if swap_gate::native_inference_request(&method, &segments) {
+                        let pager = Arc::clone(pager);
+                        let registry = Arc::clone(registry);
+                        let swap = swap.cloned();
+                        let memory = memory.cloned();
+                        let gate = gate.clone();
+                        std::thread::spawn(move || {
+                            if let Err(err) = gate.wait_until_ready() {
+                                eprintln!("bloomery-daemon: native inference waited out: {err}");
+                                respond_json(
+                                    request,
+                                    502,
+                                    &serde_json::json!({
+                                        "error": {
+                                            "message": err,
+                                            "type": "server_error",
+                                            "code": "basalt_unavailable"
+                                        }
+                                    }),
+                                );
+                                return;
+                            }
+                            dispatch_local(
+                                request,
+                                DispatchCtx {
+                                    pager: &pager,
+                                    registry: &registry,
+                                    swap: swap.as_ref(),
+                                    memory: memory.as_ref(),
+                                },
+                                &method,
+                                &segments,
+                                &body,
+                                agent_header.as_deref(),
+                            );
+                        });
+                        continue;
                     }
                 }
+                dispatch_local(
+                    request,
+                    DispatchCtx {
+                        pager,
+                        registry,
+                        swap,
+                        memory,
+                    },
+                    &method,
+                    &segments,
+                    &body,
+                    agent_header.as_deref(),
+                );
             }
             Err(BodyTooLarge) => respond_json(
                 request,
@@ -409,6 +463,58 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     "max_bytes": MAX_BODY_BYTES,
                 }),
             ),
+        }
+    }
+}
+
+fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
+    let loaded = native_gate
+        .and_then(|gate| gate.health_origin.as_deref())
+        .map(swap_gate::probe_health)
+        .unwrap_or(true);
+    serde_json::json!({
+        "status": "ok",
+        "loaded": loaded,
+    })
+}
+
+struct DispatchCtx<'a, S: Substrate> {
+    pager: &'a Arc<Mutex<Pager<S>>>,
+    registry: &'a Arc<TaskRegistry>,
+    swap: Option<&'a Arc<SwapContext>>,
+    memory: Option<&'a Arc<MemoryContext>>,
+}
+
+fn dispatch_local<S: Substrate + Send + 'static>(
+    request: Request,
+    ctx: DispatchCtx<'_, S>,
+    method: &str,
+    segments: &[String],
+    body: &str,
+    agent_header: Option<&str>,
+) {
+    if segments.first().map(String::as_str) == Some("v1") {
+        let result = api_v1::dispatch(ctx.pager, method, segments, body, agent_header);
+        respond_v1(request, result);
+    } else if let Some((status, value)) =
+        api_task::dispatch(ctx.pager, ctx.registry, ctx.memory, method, segments, body)
+    {
+        match value {
+            Some(value) => respond_json(request, status, &value),
+            None => respond_empty(request, status),
+        }
+    } else if let Some((status, value)) = {
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+        api_memory::dispatch(ctx.memory, method, &parts)
+    } {
+        match value {
+            Some(value) => respond_json(request, status, &value),
+            None => respond_empty(request, status),
+        }
+    } else {
+        match api_native::dispatch(ctx.pager, ctx.swap, ctx.memory, method, segments, body) {
+            (status, Some(value)) => respond_json(request, status, &value),
+            (status, None) => respond_empty(request, status),
         }
     }
 }

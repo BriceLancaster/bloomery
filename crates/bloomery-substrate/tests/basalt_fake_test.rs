@@ -156,6 +156,9 @@ fn route(
                 };
             }
             if method == "PUT" {
+                if !st.sessions.contains_key(id) {
+                    return (404, "text/plain", b"unknown session".to_vec());
+                }
                 if st.reject_restore || body == b"bad-image" {
                     return (
                         409,
@@ -274,6 +277,38 @@ fn serve_args_pass_host_and_optional_spawn_flags() {
             "4096",
         ]
     );
+}
+
+#[test]
+fn infer_recreates_a_session_dropped_by_a_restarted_server() {
+    let server = FakeBasalt::start();
+    let mut s = substrate(&server);
+    let model = s
+        .load_model(std::path::Path::new("/tmp/qwen4.basalt"), 99)
+        .unwrap();
+    let ctx = s.create_context(model, 64).unwrap();
+    s.infer(ctx, "hello", 8, None).unwrap();
+    server.state.lock().unwrap().sessions.clear();
+    let reply = s
+        .infer(ctx, "again", 8, None)
+        .expect("infer must recover after Basalt dropped the prior session");
+    assert_eq!(reply.text, "ok:again");
+}
+
+#[test]
+fn restore_recreates_a_session_dropped_by_a_restarted_server() {
+    let server = FakeBasalt::start();
+    let mut s = substrate(&server);
+    let model = s
+        .load_model(std::path::Path::new("/tmp/qwen4.basalt"), 99)
+        .unwrap();
+    let ctx = s.create_context(model, 64).unwrap();
+    let image = s.save_state(ctx).unwrap();
+    server.state.lock().unwrap().sessions.clear();
+    s.load_state(ctx, &image)
+        .expect("restore must recover after Basalt dropped the prior session");
+    let again = s.save_state(ctx).expect("save after recovered restore");
+    assert_eq!(again, image);
 }
 
 #[test]

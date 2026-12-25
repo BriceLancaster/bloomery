@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+    CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
+    WINDOW_EXCEEDED,
 };
 
 /// How the substrate reaches Basalt.
@@ -107,6 +108,7 @@ struct ModelSlot {
 struct CtxSlot {
     model: ModelHandle,
     session_id: String,
+    n_ctx: u32,
 }
 
 /// HTTP-backed [`Substrate`] for a Basalt server that speaks `/v1/native/*`.
@@ -272,6 +274,34 @@ impl BasaltSubstrate {
             .get(&c)
             .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
     }
+
+    /// Recreates a Basalt session after the server restarted and dropped it.
+    fn recreate_session(&mut self, c: CtxHandle) -> Result<String, SubstrateError> {
+        let (model, n_ctx) = {
+            let slot = self.ctx(c)?;
+            (slot.model, slot.n_ctx)
+        };
+        let name = self
+            .models
+            .get(&model)
+            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {model}")))?
+            .name
+            .clone();
+        let body = json!({ "model": name, "n_ctx": n_ctx }).to_string();
+        let (status, text) = http_json("POST", &self.origin(), "/v1/native/sessions", Some(&body))
+            .map_err(SubstrateError::Context)?;
+        if status != 200 {
+            return Err(SubstrateError::Context(format!(
+                "recreate session HTTP {status}: {text}"
+            )));
+        }
+        let created: SessionCreated = serde_json::from_str(&text)
+            .map_err(|e| SubstrateError::Context(format!("recreate session JSON: {e}")))?;
+        if let Some(slot) = self.ctxs.get_mut(&c) {
+            slot.session_id = created.session_id.clone();
+        }
+        Ok(created.session_id)
+    }
 }
 
 impl Drop for BasaltSubstrate {
@@ -350,6 +380,7 @@ impl Substrate for BasaltSubstrate {
             CtxSlot {
                 model: m,
                 session_id: created.session_id,
+                n_ctx,
             },
         );
         Ok(handle)
@@ -363,7 +394,7 @@ impl Substrate for BasaltSubstrate {
         let path = format!("/v1/native/sessions/{}", slot.session_id);
         let (status, text) = http_bytes("DELETE", &self.origin(), &path, None, None)
             .map_err(SubstrateError::Context)?;
-        if status != 200 && status != 204 {
+        if status != 200 && status != 204 && status != 404 {
             return Err(SubstrateError::Context(format!(
                 "destroy session HTTP {status}: {}",
                 String::from_utf8_lossy(&text)
@@ -389,9 +420,18 @@ impl Substrate for BasaltSubstrate {
         if let Some(stop) = stop {
             payload["stop"] = json!(stop);
         }
-        let path = format!("/v1/native/sessions/{session_id}/infer");
-        let (status, text) = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
+        let mut path = format!("/v1/native/sessions/{session_id}/infer");
+        let mut result = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
             .map_err(SubstrateError::Infer)?;
+        if session_missing(result.0, &result.1) {
+            let session_id = self
+                .recreate_session(c)
+                .map_err(|e| SubstrateError::Infer(format!("{SESSION_GONE}: {e:?}")))?;
+            path = format!("/v1/native/sessions/{session_id}/infer");
+            result = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
+                .map_err(SubstrateError::Infer)?;
+        }
+        let (status, text) = result;
         if status != 200 {
             return Err(infer_error(status, &text));
         }
@@ -410,6 +450,11 @@ impl Substrate for BasaltSubstrate {
         let path = format!("/v1/native/sessions/{session_id}/state");
         let (status, bytes) =
             http_bytes("GET", &self.origin(), &path, None, None).map_err(SubstrateError::State)?;
+        if session_missing(status, &String::from_utf8_lossy(&bytes)) {
+            return Err(SubstrateError::State(format!(
+                "{SESSION_GONE}: HTTP {status}"
+            )));
+        }
         if status != 200 {
             return Err(state_error(status, &bytes));
         }
@@ -428,8 +473,8 @@ impl Substrate for BasaltSubstrate {
             )));
         }
         let session_id = self.ctx(c)?.session_id.clone();
-        let path = format!("/v1/native/sessions/{session_id}/state");
-        let (status, body) = http_bytes(
+        let mut path = format!("/v1/native/sessions/{session_id}/state");
+        let mut result = http_bytes(
             "PUT",
             &self.origin(),
             &path,
@@ -437,11 +482,33 @@ impl Substrate for BasaltSubstrate {
             Some("application/octet-stream"),
         )
         .map_err(SubstrateError::State)?;
+        if session_missing(result.0, &String::from_utf8_lossy(&result.1)) {
+            let session_id = self
+                .recreate_session(c)
+                .map_err(|e| SubstrateError::State(format!("{SESSION_GONE}: {e:?}")))?;
+            path = format!("/v1/native/sessions/{session_id}/state");
+            result = http_bytes(
+                "PUT",
+                &self.origin(),
+                &path,
+                Some(bytes),
+                Some("application/octet-stream"),
+            )
+            .map_err(SubstrateError::State)?;
+        }
+        let (status, body) = result;
         if status != 200 && status != 204 {
             return Err(state_error(status, &body));
         }
         Ok(())
     }
+}
+
+fn session_missing(status: u16, text: &str) -> bool {
+    status == 404
+        || text.contains("unknown session")
+        || text.contains("session not found")
+        || text.contains(SESSION_GONE)
 }
 
 fn infer_error(status: u16, text: &str) -> SubstrateError {

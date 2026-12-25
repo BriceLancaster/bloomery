@@ -206,6 +206,14 @@ Keep `conversation_cache_mib = 0` so Basalt does not park conversations
 behind the pager. `[passthrough]` and `bloomery-swap` stay available and
 unchanged.
 
+Native `/v1/chat/completions` and other inference routes wait on the same
+GPU-swap lock as passthrough. The default lock is `/tmp/bloomery-swap.lock`.
+Set `[gpu_swap] lock_path` and `hold_secs` to override that shared wait.
+When `[gpu_swap]` is omitted, native mode inherits `[passthrough] lock_path`
+and `hold_secs`. `GET /status`, `GET /v1/models`, and `GET /health` stay
+responsive during a swap. After Basalt restarts, a vanished native session
+is recreated so the next infer or restore can continue.
+
 ## Daemon passthrough
 
 Sample daemon config for a passthrough-only boot:

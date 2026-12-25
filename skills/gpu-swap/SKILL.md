@@ -117,6 +117,8 @@ With `[passthrough] enabled = true`, Hermes talks to `http://127.0.0.1:8181/v1`.
 
 `GET /v1/models` and `POST /v1/chat/completions` for the configured model are forwarded unchanged. Basalt and llama.cpp read endpoints `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are forwarded to the engine host root. If a swap holds the GPU lock, chat requests wait until the engine is back. Read endpoints do not wait behind that lock. Default `hold_secs` is 900. The daemon `[passthrough] lock_path` must match the swap lock, default `/tmp/bloomery-swap.lock`.
 
+Native `[models]` Basalt mode uses the same wait. `[gpu_swap] lock_path` and `hold_secs` override the shared lock settings. When that table is omitted, native mode inherits the `[passthrough]` values, including the default lock path when passthrough is off. Native `GET /health` answers locally. After a swap restarts Basalt, bloomery recreates a vanished native session instead of staying wedged on the old session id.
+
 Register the swap as a stdio MCP server:
 
 ```yaml

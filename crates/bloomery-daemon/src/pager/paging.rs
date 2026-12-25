@@ -14,7 +14,8 @@ use bloomery_core::geometry::max_placeable_window;
 use bloomery_core::journal::{AgentId, PagerOpKind};
 use bloomery_core::scheduler::{plan_residency, Placement, ResidencyRequest, Resident};
 use bloomery_substrate::{
-    CtxHandle, ModelHandle, Substrate, SubstrateError, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+    CtxHandle, ModelHandle, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
+    WINDOW_EXCEEDED,
 };
 
 use crate::agents::{AgentState, ImageFetch};
@@ -507,11 +508,20 @@ impl<S: Substrate> Pager<S> {
         let bytes = match self.substrate.save_state(ctx) {
             Ok(bytes) => bytes,
             Err(e) => {
+                let detail = substrate_msg(&e);
+                if detail.contains(SESSION_GONE) {
+                    jrnl::degraded(
+                        &mut self.journal,
+                        format!(
+                            "save_state for {id} skipped: Basalt session was gone after a restart"
+                        ),
+                    )?;
+                    return Ok(());
+                }
                 // The `SchedulerDecision` that named this victim is already
                 // in the journal. Without this record, a replay shows an
                 // eviction that was decided and then simply never happened —
                 // an orphaned decision the reader has to guess about.
-                let detail = substrate_msg(&e);
                 let what = match op {
                     PagerOpKind::EvictSave => "eviction",
                     PagerOpKind::SuspendSave => "suspend",
