@@ -602,3 +602,55 @@ fn basalt_restarted_under_a_new_pid_is_not_external_growth() {
     p.infer(&after.id, "hello", 16, None)
         .expect("the restarted Basalt is not outside growth");
 }
+
+/// The unmeasured sentence is said per stretch, not once per boot: a used
+/// sample that comes back ends the stretch, and the next miss (a swap that
+/// made `nvidia-smi` fail for a while, say) is said again. A stretch that
+/// goes on is said again, rate-limited, with what went unsaid.
+#[test]
+fn each_unmeasured_stretch_is_journaled_and_a_long_one_is_said_again() {
+    let dir = fresh_dir("bloomery-external-vram-stretches");
+    let sample: Arc<std::sync::Mutex<Option<u64>>> = Arc::new(std::sync::Mutex::new(None));
+    let sample_clone = Arc::clone(&sample);
+    let used = Arc::new(move || *sample_clone.lock().unwrap());
+    let (mut p, jpath, _) = pager_with_probes(&dir, 8, used);
+    let clock = Arc::new(AtomicU64::new(0));
+    let t = Arc::clone(&clock);
+    p.set_clock(Box::new(move || t.load(Ordering::SeqCst)));
+    register_qwen(&mut p, &dir);
+    let a = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 100_000)
+        .unwrap();
+    let suspend_and_infer = |p: &mut Pager<FakeSubstrate>| {
+        p.infer(&a.id, "hello", 16, None).unwrap();
+        p.suspend(&a.id).unwrap();
+    };
+
+    suspend_and_infer(&mut p); // stretch 1 starts: said
+    suspend_and_infer(&mut p); // same stretch, moments later: not said
+    *sample.lock().unwrap() = Some(0);
+    suspend_and_infer(&mut p); // measured: stretch 1 is over
+    *sample.lock().unwrap() = None;
+    suspend_and_infer(&mut p); // stretch 2 starts: said again
+    clock.store(11 * 60 * 1000, Ordering::SeqCst);
+    suspend_and_infer(&mut p); // stretch 2 goes on past the interval: said again
+
+    let reasons: Vec<String> = replay(&jpath)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Degraded { reason } if reason.starts_with("external vram") => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "external vram unmeasured; residency capped at 1 agent".to_string(),
+            "external vram unmeasured; residency capped at 1 agent".to_string(),
+            "external vram still unmeasured; residency capped at 1 agent (0 more unmeasured \
+             readings since this was last said)"
+                .to_string(),
+        ],
+    );
+}

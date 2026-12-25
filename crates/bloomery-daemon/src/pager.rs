@@ -35,6 +35,7 @@ mod status;
 mod status_board;
 mod task_config;
 mod tuning;
+mod unmeasured_log;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -250,8 +251,10 @@ pub struct Pager<S: Substrate> {
     /// Monotonic: agent ids are the pager's to keep unique, because
     /// `plan_residency`'s behavior is unspecified for duplicate ids.
     next_agent_seq: u64,
-    vram_unmeasured_logged: bool,
-    external_vram_unmeasured_logged: bool,
+    /// When "vram unmeasured" was last said — see `pager::unmeasured_log`.
+    vram_unmeasured_log: unmeasured_log::UnmeasuredLog,
+    /// The same for the external-growth probe.
+    external_vram_unmeasured_log: unmeasured_log::UnmeasuredLog,
     /// True only while the boot-time POST is probing this daemon — see
     /// [`Pager::set_posting`].
     posting: bool,
@@ -348,8 +351,8 @@ impl<S: Substrate> Pager<S> {
             ctx_overhead_bytes: DEFAULT_CTX_OVERHEAD_BYTES,
             n_gpu_layers: DEFAULT_N_GPU_LAYERS,
             next_agent_seq: 0,
-            vram_unmeasured_logged: false,
-            external_vram_unmeasured_logged: false,
+            vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
+            external_vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
             posting: false,
             // Permissive by default, exactly like `DEFAULT_OVERHEAD_BYTES`
             // is zero by default: the *pager* has no opinion on admission

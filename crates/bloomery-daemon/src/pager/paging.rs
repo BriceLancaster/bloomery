@@ -59,16 +59,19 @@ impl<S: Substrate> Pager<S> {
     }
 
     /// Reads bloomery's static VRAM budget (see [`Pager::new`]). `None` is
-    /// unmeasured, never zero — and it is said once, so a machine with no
-    /// working probe doesn't drown its own journal in the same sentence.
+    /// unmeasured, never zero — and it is said when a stretch of unmeasured
+    /// readings starts and, rate-limited, while it goes on
+    /// (`pager::unmeasured_log`), so every time at the one-agent cap shows
+    /// in the journal without drowning it in the same sentence.
     pub(super) fn probe_free_vram(&mut self) -> Result<Option<u64>, PagerError> {
         let free = (self.free_vram)();
-        if free.is_none() && !self.vram_unmeasured_logged {
-            self.vram_unmeasured_logged = true;
-            jrnl::degraded(
-                &mut self.journal,
-                "vram unmeasured; residency capped at 1 agent".to_string(),
-            )?;
+        if free.is_some() {
+            self.vram_unmeasured_log.measured();
+        } else {
+            let say = self.vram_unmeasured_log.unmeasured((self.clock)());
+            if let Some(reason) = super::unmeasured_log::UnmeasuredLog::sentence("vram", &say) {
+                jrnl::degraded(&mut self.journal, reason)?;
+            }
         }
         Ok(free)
     }
