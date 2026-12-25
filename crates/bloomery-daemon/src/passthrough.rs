@@ -5,10 +5,8 @@
 //! the swap lock, chat requests wait until Basalt is reachable again.
 
 use serde::Deserialize;
-use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tiny_http::Request;
@@ -47,10 +45,10 @@ fn default_model() -> String {
     "Qwen4-35B-A3B".into()
 }
 fn default_lock_path() -> PathBuf {
-    PathBuf::from("/tmp/bloomery-swap.lock")
+    crate::swap_gate::default_lock_path()
 }
 fn default_hold_secs() -> u64 {
-    900
+    crate::swap_gate::default_hold_secs()
 }
 
 impl PassthroughConfig {
@@ -144,7 +142,7 @@ impl PassthroughConfig {
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
         loop {
-            let swapping = swap_lock_held(&self.lock_path);
+            let swapping = crate::swap_gate::swap_lock_held(&self.lock_path);
             let restoring = restore_pending(&self.lock_path);
             // Hold new chats for the whole swap, including the drain window
             // while Basalt is still up and finishing an earlier reply.
@@ -211,21 +209,6 @@ fn join_path(prefix: &str, path: &str) -> String {
 
 fn restore_pending(lock_path: &std::path::Path) -> bool {
     bloomery_swap::restore_pending(lock_path)
-}
-
-fn swap_lock_held(path: &PathBuf) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
-        return false;
-    };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-        false
-    } else {
-        true
-    }
 }
 
 fn write_error(request: Request, status: u16, detail: &str) {

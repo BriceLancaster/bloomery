@@ -125,7 +125,8 @@ semantic store, appliance boot) is not built. See
   not pass `stop`, and strips that boundary from the assistant reply. A
   `.basalt` pack can also sit in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
-  by the pager.
+  by the pager. Native inference waits on the GPU-swap lock, and
+  `GET /health` answers in native mode.
   When `[passthrough]` is
   enabled, those two routes for the configured model are forwarded
   to Basalt, llama.cpp, or Ollama unchanged, including streaming SSE.
@@ -504,6 +505,10 @@ conversation_cache_mib = 0
 ple_io = "direct"                  # `--ple-io direct`: keep the n-gram table off RAM
 max_running = 1                    # `--max-running 1`
 extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
+
+[gpu_swap]
+lock_path = "/tmp/bloomery-swap.lock"
+hold_secs = 900
 
 [tier]
 name = "enthusiast-16gb"

@@ -58,6 +58,13 @@ pub const STATE_SIZE_MISMATCH: &str = "size mismatch";
 /// "too large for the window", never "the model broke".
 pub const WINDOW_EXCEEDED: &str = "exceed the window";
 
+/// The substring a native Basalt substrate uses when a prior session ID is
+/// gone after the server restarted.
+///
+/// The pager matches on this marker so a vanished session is recovered
+/// instead of treated as a hard substrate fault.
+pub const SESSION_GONE: &str = "session gone";
+
 /// Opaque handle to a loaded model, minted by [`Substrate::load_model`].
 pub type ModelHandle = u64;
 

@@ -62,3 +62,7 @@ serde_json = { workspace = true }
 [[test]]
 name = "basalt_native_test"
 required-features = ["basalt"]
+
+[[test]]
+name = "basalt_native_swap_test"
+required-features = ["basalt"]

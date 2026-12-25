@@ -62,6 +62,25 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+fn resolved_passthrough(config: &Config) -> bloomery_daemon::passthrough::PassthroughConfig {
+    let mut passthrough = config.passthrough.clone();
+    let gate = config.swap_gate(None);
+    passthrough.lock_path = gate.lock_path;
+    passthrough.hold_secs = gate.hold_secs;
+    passthrough
+}
+
+#[cfg(feature = "basalt")]
+fn native_basalt_origin(config: &Config) -> String {
+    if let Some(url) = &config.basalt.base_url {
+        url.trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string()
+    } else {
+        format!("http://{}:{}", config.basalt.host, config.basalt.port)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = parse_config_path(&args).unwrap_or_else(|e| fail(e));
@@ -156,7 +175,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         G5_POST_DISABLED_SKIP_REASON, POST_DISABLED_CODEC_SKIP_REASON,
     };
     use bloomery_daemon::drift::ProfileStore;
-    use bloomery_daemon::http::serve_daemon;
+    use bloomery_daemon::http::serve_daemon_with_gate;
     use bloomery_daemon::llama_send::SendLlama;
     use bloomery_daemon::memory::build_memory;
     use bloomery_daemon::pager::Pager;
@@ -313,12 +332,13 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     // operator's `[memory]` config — a load failure degrades to
     // `disabled_reason` rather than blocking boot, so this call never fails.
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) = serve_daemon(
+    let (bound_port, _handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
         memory,
-        config.passthrough.clone(),
+        resolved_passthrough(&config),
+        None,
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (data_dir={}; models: {}; tier: {} \
@@ -472,7 +492,7 @@ fn run_passthrough(config: Config, journal: Journal) -> ! {
 
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::drift::ProfileStore;
-    use bloomery_daemon::http::serve_daemon;
+    use bloomery_daemon::http::serve_daemon_with_gate;
     use bloomery_daemon::memory::build_memory;
     use bloomery_daemon::pager::Pager;
     use bloomery_daemon::swap::SwapContext;
@@ -495,12 +515,13 @@ fn run_passthrough(config: Config, journal: Journal) -> ! {
         config.tier.clone(),
     ));
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) = serve_daemon(
+    let (bound_port, _handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
         memory,
-        config.passthrough.clone(),
+        resolved_passthrough(&config),
+        None,
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (passthrough to {}; model: {})",
@@ -527,7 +548,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         G5_POST_DISABLED_SKIP_REASON, POST_DISABLED_CODEC_SKIP_REASON,
     };
     use bloomery_daemon::drift::ProfileStore;
-    use bloomery_daemon::http::serve_daemon;
+    use bloomery_daemon::http::serve_daemon_with_gate;
     use bloomery_daemon::memory::build_memory;
     use bloomery_daemon::pager::Pager;
     use bloomery_daemon::post::{run_post, PostRunner};
@@ -682,12 +703,14 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         config.tier.clone(),
     ));
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) = serve_daemon(
+    let health_origin = native_basalt_origin(&config);
+    let (bound_port, _handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
         memory,
-        config.passthrough.clone(),
+        resolved_passthrough(&config),
+        Some(config.swap_gate(Some(health_origin))),
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (native Basalt model {name}; data_dir={})",

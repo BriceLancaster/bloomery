@@ -655,6 +655,22 @@ pub struct Config {
     /// Native Basalt substrate settings for `.basalt` packs in `[models]`.
     #[serde(default)]
     pub basalt: BasaltDaemonConfig,
+    /// Shared GPU-swap lock path and hold timeout. Omitted fields inherit
+    /// `[passthrough] lock_path` and `hold_secs`.
+    #[serde(default)]
+    pub gpu_swap: crate::swap_gate::GpuSwapConfig,
+}
+
+impl Config {
+    /// Resolve the GPU-swap wait settings used by passthrough and native mode.
+    pub fn swap_gate(&self, health_origin: Option<String>) -> crate::swap_gate::SwapGateConfig {
+        crate::swap_gate::SwapGateConfig::resolve(
+            &self.gpu_swap,
+            &self.passthrough.lock_path,
+            self.passthrough.hold_secs,
+            health_origin,
+        )
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
