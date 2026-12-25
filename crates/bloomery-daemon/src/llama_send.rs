@@ -137,4 +137,16 @@ impl Substrate for SendLlama {
     fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
         self.0.context_device_bytes(c)
     }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        self.0.context_tokens(c)
+    }
+
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        self.0.adopt_tokens(c, tokens)
+    }
+
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        self.0.prefill_tokens(c, tokens)
+    }
 }

@@ -313,7 +313,12 @@ Limits after Phase 2a, all known and none hidden:
   [Codec gate](#codec-gate-phase-2b2c-p4) below).
 * **KV images are boot-scoped.** The image store's index lives in memory, so
   spilled images from a previous boot are unreachable litter. A restart is a
-  cold start for every agent.
+  cold start for every agent. Within a boot, each image now has a token log
+  beside it (the tokens its cache holds, spilled as `{id}.{digest}.toklog`):
+  on the llama backend an image that is missing, corrupt or rejected as no
+  longer fitting is rebuilt by re-prefilling those tokens instead of starting
+  the agent cold, journaled as a `Degraded` that says so. Across a restart the
+  log does not help yet, because agents themselves do not survive one.
 * **Localhost only, no auth, no read timeout.** It binds `127.0.0.1` and
   nothing else, and a client that opens a socket and stops talking stalls the
   worker that accepted it. Both are fine on loopback and unacceptable off it.

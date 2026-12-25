@@ -530,6 +530,13 @@ impl<S: Substrate> Pager<S> {
         &self.substrate
     }
 
+    /// Mutable view of the substrate, for tests that script it mid-scenario
+    /// (a `FakeSubstrate` load that should fail, say). Test builds only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn substrate_mut(&mut self) -> &mut S {
+        &mut self.substrate
+    }
+
     /// The model `agent_id` runs on, or `None` when `agent_id` names no
     /// agent — the same `self.table.get(agent_id)` lookup
     /// [`Pager::agent_task_policy`] and [`Pager::agent_budget_granted`] key

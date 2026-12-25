@@ -590,6 +590,10 @@ impl<S: Substrate> Pager<S> {
         };
         let len = bytes.len() as u64;
         self.images.put_ram(id, &digest, bytes);
+        // The token log rides with the image (`ImageStore::put_tokens`), and
+        // a substrate that keeps none clears any older one.
+        let tokens = self.substrate.context_tokens(ctx);
+        self.images.put_tokens(id, &digest, tokens);
         let mut tier = "ram";
         if spill {
             match self.images.spill(id) {
@@ -636,8 +640,17 @@ impl<S: Substrate> Pager<S> {
             .map_err(sub)?;
         self.record_context_measurement(id, ctx)?;
 
+        // Taken before the image: a stale-digest image's log is dropped with
+        // it, and every other path below decides what the log is for.
+        let tokens = self.images.take_tokens(id, &digest);
         match self.images.take(id, &digest) {
-            ImageFetch::Missing => Ok(ctx),
+            // No image. A fresh agent has no log either, so this is the
+            // ordinary first placement; a log without its image (an NVMe
+            // read that failed outright) is rebuilt from the log.
+            ImageFetch::Missing => match tokens {
+                None => Ok(ctx),
+                Some(tokens) => self.reprefill_or_cold(id, ctx, tokens, "image missing"),
+            },
             ImageFetch::StaleDigest => {
                 jrnl::degraded(
                     &mut self.journal,
@@ -645,15 +658,88 @@ impl<S: Substrate> Pager<S> {
                 )?;
                 Ok(ctx)
             }
-            ImageFetch::Corrupt => {
+            ImageFetch::Corrupt => match tokens {
+                Some(tokens) => self.reprefill_or_cold(
+                    id,
+                    ctx,
+                    tokens,
+                    "corrupt image (spilled length mismatch)",
+                ),
+                None => {
+                    jrnl::degraded(
+                        &mut self.journal,
+                        format!("corrupt image for {id} (spilled length mismatch), cold start"),
+                    )?;
+                    Ok(ctx)
+                }
+            },
+            ImageFetch::Ram(bytes) => self.restore_image(id, ctx, bytes, "ram", &digest, tokens),
+            ImageFetch::Nvme(bytes) => self.restore_image(id, ctx, bytes, "nvme", &digest, tokens),
+        }
+    }
+
+    /// Rebuilds `id`'s lost or rejected image by re-prefilling its token log
+    /// into the empty context `ctx` — a recompute instead of a cold start.
+    ///
+    /// Every outcome is journaled as a degradation, because the image was
+    /// lost either way: what differs is whether the conversation survived.
+    /// A substrate that cannot re-prefill, or a log longer than the window,
+    /// is a cold start. A prefill that failed leaves `ctx` untrusted, so it
+    /// is destroyed and a fresh one is returned.
+    fn reprefill_or_cold(
+        &mut self,
+        id: &str,
+        ctx: CtxHandle,
+        tokens: Vec<i32>,
+        why: &str,
+    ) -> Result<CtxHandle, PagerError> {
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
+        let count = tokens.len();
+        if u64::try_from(count).unwrap_or(u64::MAX) > u64::from(n_ctx) {
+            jrnl::degraded(
+                &mut self.journal,
+                format!(
+                    "{why} for {id}; its {count}-token log exceeds the {n_ctx}-token window, \
+                     cold start"
+                ),
+            )?;
+            return Ok(ctx);
+        }
+        let started = Instant::now();
+        match self.substrate.prefill_tokens(ctx, &tokens) {
+            Ok(true) => {
                 jrnl::degraded(
                     &mut self.journal,
-                    format!("corrupt image for {id} (spilled length mismatch), cold start"),
+                    format!(
+                        "{why} for {id}; re-prefilled {count} tokens from its token log in \
+                         {} ms instead of a cold start",
+                        started.elapsed().as_millis()
+                    ),
                 )?;
                 Ok(ctx)
             }
-            ImageFetch::Ram(bytes) => self.restore_image(id, ctx, bytes, "ram", &digest),
-            ImageFetch::Nvme(bytes) => self.restore_image(id, ctx, bytes, "nvme", &digest),
+            Ok(false) => {
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("{why} for {id}, cold start (substrate cannot re-prefill)"),
+                )?;
+                Ok(ctx)
+            }
+            Err(e) => {
+                let detail = substrate_msg(&e);
+                self.substrate.destroy_context(ctx).map_err(sub)?;
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("{why} for {id}; re-prefill failed ({detail}), cold start"),
+                )?;
+                let handle = self.model_handle(&model)?;
+                let fresh = self
+                    .substrate
+                    .create_context_with(handle, n_ctx, kv)
+                    .map_err(sub)?;
+                self.record_context_measurement(id, fresh)?;
+                Ok(fresh)
+            }
         }
     }
 
@@ -725,6 +811,7 @@ impl<S: Substrate> Pager<S> {
         bytes: Vec<u8>,
         tier: &str,
         digest: &str,
+        tokens: Option<Vec<i32>>,
     ) -> Result<CtxHandle, PagerError> {
         let started = Instant::now();
         let len = bytes.len() as u64;
@@ -738,6 +825,19 @@ impl<S: Substrate> Pager<S> {
                     started.elapsed(),
                     tier,
                 )?;
+                // The restored cache's log, so the next save carries one.
+                // A log that does not fit is dropped, never the image.
+                if let Some(tokens) = tokens {
+                    if let Err(e) = self.substrate.adopt_tokens(ctx, &tokens) {
+                        jrnl::degraded(
+                            &mut self.journal,
+                            format!(
+                                "token log for {id} dropped: {}; the image itself restored",
+                                substrate_msg(&e)
+                            ),
+                        )?;
+                    }
+                }
                 return Ok(ctx);
             }
             Err(e) => substrate_msg(&e),
@@ -745,6 +845,7 @@ impl<S: Substrate> Pager<S> {
 
         if !failure.contains(STATE_SIZE_MISMATCH) {
             self.images.put_ram(id, digest, bytes);
+            self.images.put_tokens(id, digest, tokens.clone());
         }
 
         if let Err(destroy) = self.substrate.destroy_context(ctx) {
@@ -771,10 +872,6 @@ impl<S: Substrate> Pager<S> {
             )?;
             return Err(PagerError::Substrate(failure));
         }
-        jrnl::degraded(
-            &mut self.journal,
-            format!("image for {id} invalidated ({failure}), cold start"),
-        )?;
         let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
         let ctx = self
@@ -782,7 +879,18 @@ impl<S: Substrate> Pager<S> {
             .create_context_with(handle, n_ctx, kv)
             .map_err(sub)?;
         self.record_context_measurement(id, ctx)?;
-        Ok(ctx)
+        match tokens {
+            Some(tokens) => {
+                self.reprefill_or_cold(id, ctx, tokens, &format!("image invalidated ({failure})"))
+            }
+            None => {
+                jrnl::degraded(
+                    &mut self.journal,
+                    format!("image for {id} invalidated ({failure}), cold start"),
+                )?;
+                Ok(ctx)
+            }
+        }
     }
 
     fn agent_model_and_window(&self, id: &str) -> Result<(String, u32, KvCacheType), PagerError> {

@@ -88,6 +88,12 @@ pub struct LlamaSubstrate {
     /// Device bytes each context took at creation — see
     /// [`gpu_free_bytes`] and [`Substrate::context_device_bytes`].
     ctx_device_bytes: HashMap<CtxHandle, u64>,
+    /// Every token each context's sequence 0 holds, in order: what was
+    /// decoded into it, never what was merely sampled. Absent for a context
+    /// whose contents this substrate cannot vouch for (restored from an
+    /// image nobody has adopted a log for yet). See
+    /// [`Substrate::context_tokens`].
+    ctx_tokens: HashMap<CtxHandle, Vec<LlamaToken>>,
     next_handle: u64,
 }
 
@@ -116,6 +122,7 @@ impl LlamaSubstrate {
             models: HashMap::new(),
             ctx_owner: HashMap::new(),
             ctx_device_bytes: HashMap::new(),
+            ctx_tokens: HashMap::new(),
             next_handle: 0,
         })
     }
@@ -171,6 +178,7 @@ impl Substrate for LlamaSubstrate {
         for c in gone {
             self.ctx_owner.remove(&c);
             self.ctx_device_bytes.remove(&c);
+            self.ctx_tokens.remove(&c);
         }
         Ok(())
     }
@@ -246,6 +254,8 @@ impl Substrate for LlamaSubstrate {
             }
         }
         self.ctx_owner.insert(handle, m);
+        // A new context is empty, which is a log we can vouch for.
+        self.ctx_tokens.insert(handle, Vec::new());
         Ok(handle)
     }
 
@@ -259,6 +269,7 @@ impl Substrate for LlamaSubstrate {
         })?;
         let removed = arena.with_dependent_mut(|_, contexts| contexts.remove(&c));
         self.ctx_device_bytes.remove(&c);
+        self.ctx_tokens.remove(&c);
         if removed.is_none() {
             return Err(SubstrateError::Context(format!(
                 "context {c} was indexed but absent from its model arena"
@@ -309,6 +320,11 @@ impl Substrate for LlamaSubstrate {
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
             generate(model, ctx, prompt, max_tokens, stop)
         })?;
+        // Only a successful turn reaches here, and a failed one was rolled
+        // back, so the log grows exactly when the cache does.
+        if let Some(log) = self.ctx_tokens.get_mut(&c) {
+            log.extend_from_slice(&generated.fed);
+        }
         Ok(Reply {
             text: generated.text,
             // Never `None`: both numbers were counted a few lines above, in
@@ -380,6 +396,10 @@ impl Substrate for LlamaSubstrate {
     /// load as a cold start (destroy the context, or overwrite it with a good
     /// image); retrying in place, inferring, or saving from it are all wrong.
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {
+        // Whatever happens below, the old log no longer describes the cache:
+        // a restored image holds tokens only `adopt_tokens` can tell us, and
+        // a failed one holds a partial sequence nobody can.
+        self.ctx_tokens.remove(&c);
         if bytes.is_empty() {
             return Err(SubstrateError::State(format!(
                 "state seq {STATE_SIZE_MISMATCH} on load: image is empty"
@@ -412,6 +432,88 @@ impl Substrate for LlamaSubstrate {
     fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
         self.ctx_device_bytes.get(&c).copied()
     }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        self.ctx_tokens
+            .get(&c)
+            .map(|log| log.iter().map(|t| t.0).collect())
+    }
+
+    /// Accepts `tokens` as `c`'s log only when its length is exactly the
+    /// number of positions the restored cache holds — the one check
+    /// available without decoding, and enough to catch a log saved from a
+    /// different turn than the image.
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        let arena = self.ctx_arena(c)?;
+        let held = arena.with_dependent_mut(|_, contexts| {
+            contexts
+                .get_mut(&c)
+                .map(|ctx| ctx.kv_cache_seq_pos_max(SEQ_ID) + 1)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
+        })?;
+        if usize::try_from(held).ok() != Some(tokens.len()) {
+            return Err(SubstrateError::State(format!(
+                "token log of {} tokens does not match the {held} positions restored",
+                tokens.len()
+            )));
+        }
+        self.ctx_tokens
+            .insert(c, tokens.iter().map(|&t| LlamaToken(t)).collect());
+        Ok(())
+    }
+
+    /// Decodes `tokens` into the empty context `c`, chunked to its batch
+    /// size, with no logits (the next `infer` decodes its own prompt and
+    /// samples from that). A failure part-way removes everything this call
+    /// wrote, as `infer` does.
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        if tokens.is_empty() {
+            return Ok(true);
+        }
+        let arena = self.ctx_arena(c)?;
+        arena.with_dependent_mut(|_, contexts| {
+            let ctx = contexts
+                .get_mut(&c)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+            if ctx.kv_cache_seq_pos_max(SEQ_ID) >= 0 {
+                return Err(SubstrateError::State(
+                    "re-prefill needs an empty context".to_string(),
+                ));
+            }
+            let window = ctx.n_ctx();
+            if u64::try_from(tokens.len()).unwrap_or(u64::MAX) > u64::from(window) {
+                return Err(SubstrateError::Infer(format!(
+                    "refusing to re-prefill {} tokens: they {} of {window} tokens",
+                    tokens.len(),
+                    crate::WINDOW_EXCEEDED
+                )));
+            }
+            let n_batch = usize::try_from(ctx.n_batch()).unwrap_or(1).max(1);
+            let mut batch = LlamaBatch::new(tokens.len().min(n_batch), 1);
+            let mut offset = 0usize;
+            while offset < tokens.len() {
+                let end = (offset + n_batch).min(tokens.len());
+                batch.clear();
+                for (i, &token) in tokens[offset..end].iter().enumerate() {
+                    let at = i32::try_from(offset + i).unwrap_or(i32::MAX);
+                    if let Err(e) = batch.add(LlamaToken(token), at, &[SEQ_ID], false) {
+                        let failure =
+                            SubstrateError::Infer(format!("re-prefill batch add at {at}: {e}"));
+                        return Err(roll_back(ctx, 0, failure));
+                    }
+                }
+                if let Err(e) = ctx.decode(&mut batch) {
+                    let failure = SubstrateError::Infer(format!("re-prefill decode: {e}"));
+                    return Err(roll_back(ctx, 0, failure));
+                }
+                offset = end;
+            }
+            Ok(())
+        })?;
+        self.ctx_tokens
+            .insert(c, tokens.iter().map(|&t| LlamaToken(t)).collect());
+        Ok(true)
+    }
 }
 
 /// Free memory summed over every GPU the ggml backends can see, or `None`
@@ -441,6 +543,10 @@ struct Generated {
     text: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    /// Every token this call decoded into the cache, in order: the prompt,
+    /// then each sampled token that was fed back (an end-of-generation token
+    /// is never fed back, so it is not here either). The token log.
+    fed: Vec<LlamaToken>,
 }
 
 /// Run one prompt to completion, leaving the KV cache untouched on failure.
@@ -580,6 +686,7 @@ fn generate_from(
         offset = end;
     }
 
+    let mut fed: Vec<LlamaToken> = tokens.clone();
     let mut sampler = LlamaSampler::greedy();
     let mut bytes: Vec<u8> = Vec::new();
     let mut completion_tokens: u32 = 0;
@@ -603,6 +710,7 @@ fn generate_from(
         pos += 1;
         ctx.decode(&mut batch)
             .map_err(|e| SubstrateError::Infer(format!("decode generated: {e}")))?;
+        fed.push(token);
         logits_idx = 0;
 
         // Envelope-v3 stop sequence (protocol §11, Amendment 3; the law-3
@@ -646,6 +754,7 @@ fn generate_from(
         text: String::from_utf8_lossy(&bytes).into_owned(),
         prompt_tokens,
         completion_tokens,
+        fed,
     })
 }
 

@@ -227,4 +227,32 @@ pub trait Substrate {
     fn context_device_bytes(&self, _c: CtxHandle) -> Option<u64> {
         None
     }
+
+    /// The tokens context `c`'s KV cache holds, in order, or `None` when this
+    /// substrate does not keep a token log (or lost track of it, e.g. after
+    /// a restore it was never told the tokens of).
+    ///
+    /// A log the pager stores beside a KV image lets a lost or rejected image
+    /// become a re-prefill ([`Self::prefill_tokens`]) instead of a cold start.
+    fn context_tokens(&self, _c: CtxHandle) -> Option<Vec<i32>> {
+        None
+    }
+
+    /// Tells the substrate which tokens `c` holds after a successful
+    /// [`Self::load_state`], so its log follows the restored image. An `Err`
+    /// means the log does not fit what was restored; the image itself is
+    /// still good and the pager only drops the log.
+    fn adopt_tokens(&mut self, _c: CtxHandle, _tokens: &[i32]) -> Result<(), SubstrateError> {
+        Ok(())
+    }
+
+    /// Rebuilds `c`'s KV cache by decoding `tokens` into it — the recompute
+    /// fallback vLLM and mistral.rs use for preemption. `c` must be empty.
+    ///
+    /// `Ok(false)`: this substrate cannot re-prefill, nothing was done.
+    /// `Ok(true)`: `c` now holds exactly `tokens`. `Err`: the prefill
+    /// failed; the pager discards `c` rather than trusting what is in it.
+    fn prefill_tokens(&mut self, _c: CtxHandle, _tokens: &[i32]) -> Result<bool, SubstrateError> {
+        Ok(false)
+    }
 }
