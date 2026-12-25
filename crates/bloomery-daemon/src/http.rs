@@ -664,10 +664,22 @@ fn respond_json(req: Request, status: u16, value: &serde_json::Value) {
     let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     let content_type = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
         .expect("static header is valid ASCII");
-    let response = Response::from_string(body)
+    let mut response = Response::from_string(body)
         .with_status_code(StatusCode(status))
         .with_header(content_type);
+    if status == 409 {
+        if let Some(header) = value["retry_after_ms"].as_u64().map(retry_after_header) {
+            response = response.with_header(header);
+        }
+    }
     let _ = req.respond(response);
+}
+
+/// `Retry-After` for a refusal that says when a retry can place it: whole
+/// seconds, rounded up so a client that honours it is never early.
+pub(crate) fn retry_after_header(ms: u64) -> Header {
+    let secs = ms.div_ceil(1000).max(1).to_string();
+    Header::from_bytes(&b"Retry-After"[..], secs.as_bytes()).expect("digits are valid ASCII")
 }
 
 /// Responds with `status` and an empty body (the `204`s).

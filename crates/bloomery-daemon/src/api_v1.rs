@@ -539,7 +539,19 @@ fn chat_completions<S: Substrate>(
         }
         Err(e) => {
             let (status, value) = map_error(&e, bound_by.as_deref());
-            V1Result::json(status, value)
+            let mut result = V1Result::json(status, value);
+            // The residency refusal's retry hint, as the header OpenAI
+            // clients already honour on a 503.
+            if let PagerError::Refused {
+                retry_after_ms: Some(ms),
+                ..
+            } = e
+            {
+                result
+                    .headers
+                    .push(("Retry-After", ms.div_ceil(1000).max(1).to_string()));
+            }
+            result
         }
     }
 }
@@ -802,6 +814,7 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
             free,
             reclaimable,
             max_placeable_tokens,
+            retry_after_ms,
             ..
         } => (
             503,
@@ -810,7 +823,7 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 "residency_refused",
                 format!(
                     "residency refused: needed {needed} B, free {free} B, \
-                     reclaimable {reclaimable} B{advice}",
+                     reclaimable {reclaimable} B{advice}{retry}",
                     // An OpenAI client has no `window_cap` to re-ask with —
                     // this shim mints its agents itself — so the advice rides
                     // in the message for an operator reading the error, not
@@ -818,6 +831,10 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                     // there is none, rather than rendered as "null" prose.
                     advice = match max_placeable_tokens {
                         Some(tokens) => format!(", largest placeable window {tokens} tokens"),
+                        None => String::new(),
+                    },
+                    retry = match retry_after_ms {
+                        Some(ms) => format!("; a retry can place it in {ms} ms"),
                         None => String::new(),
                     }
                 ),

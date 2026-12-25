@@ -359,6 +359,12 @@ impl<S: Substrate> Pager<S> {
                         }
                         _ => String::new(),
                     };
+                    let retry_after_ms =
+                        self.retry_after_ms(id, priority, &residents, to_free, avail, reclaimable);
+                    let retry_note = match retry_after_ms {
+                        Some(ms) => format!("; a retry can place it in {ms} ms"),
+                        None => String::new(),
+                    };
                     let detail = match budget {
                         Some(budget) if growth > overhead => format!(
                             "external vram: needed {needed} B, growth {growth} B, charged \
@@ -384,7 +390,7 @@ impl<S: Substrate> Pager<S> {
                         id,
                         u64::from(window_tokens),
                         window_tokens,
-                        detail,
+                        format!("{detail}{retry_note}"),
                     )?;
                     Err(PagerError::Refused {
                         needed,
@@ -392,6 +398,7 @@ impl<S: Substrate> Pager<S> {
                         reclaimable,
                         max_placeable_tokens,
                         max_placeable_tokens_q8_0,
+                        retry_after_ms,
                     })
                 }
             }
@@ -521,6 +528,94 @@ impl<S: Substrate> Pager<S> {
             return None;
         }
         Some((victim.id.clone(), waited_ms))
+    }
+
+    /// How long until the pager's own rules could place a request that was
+    /// just refused — see [`PagerError::Refused`]'s `retry_after_ms`.
+    ///
+    /// Two rules free room by themselves, given time:
+    ///
+    /// 1. **The equal-priority time-share** ([`Self::try_time_share`]), when
+    ///    it qualifies: the quantum still to run on `id`'s wait, if the LRU
+    ///    unheld resident it would evict covers the request. When every
+    ///    candidate is inside its hold, the time until the first hold ends
+    ///    (the wait only starts then, so that retry gets a further hint).
+    /// 2. **A hold lapsing** (timed priority): a held resident at or above
+    ///    the request's priority falls to `priority_after_hold` when its
+    ///    hold ends, and the planner can then evict it — if what that frees,
+    ///    with everything already reclaimable, covers the request.
+    ///
+    /// The soonest of those, or `None` when neither applies: then nothing
+    /// changes until someone leaves or the caller asks for less. Reads only
+    /// the pager's clock, so it is as deterministic as the rules it predicts.
+    fn retry_after_ms(
+        &self,
+        id: &str,
+        req_priority: u8,
+        residents: &[Resident],
+        demand: u64,
+        avail: u64,
+        reclaimable: u64,
+    ) -> Option<u64> {
+        let others: Vec<&Resident> = residents.iter().filter(|r| r.id != id).collect();
+        let mut soonest: Option<u64> = None;
+        let mut offer = |eta: u64| {
+            if eta > 0 {
+                soonest = Some(soonest.map_or(eta, |s| s.min(eta)));
+            }
+        };
+
+        let time_share =
+            !others.is_empty() && others.iter().all(|r| !r.busy && r.priority == req_priority);
+        if time_share {
+            let now = (self.clock)();
+            let waited = self
+                .waiting_since
+                .get(id)
+                .map_or(0, |since| now.saturating_sub(*since));
+            let lru = others
+                .iter()
+                .filter(|r| !self.is_held(&r.id))
+                .min_by(|a, b| {
+                    let a_use = self.last_use.get(&a.id).copied().unwrap_or(0);
+                    let b_use = self.last_use.get(&b.id).copied().unwrap_or(0);
+                    a_use.cmp(&b_use).then_with(|| a.id.cmp(&b.id))
+                });
+            match lru {
+                Some(victim) => {
+                    if avail.saturating_add(victim.kv_bytes) >= demand {
+                        offer(self.time_share_quantum_ms.saturating_sub(waited));
+                    }
+                }
+                None => {
+                    let first_free = others
+                        .iter()
+                        .filter_map(|r| self.hold_left_ms(&r.id).map(|left| (r, left)))
+                        .min_by_key(|(r, left)| (*left, r.id.clone()));
+                    if let Some((r, left)) = first_free {
+                        if avail.saturating_add(r.kv_bytes) >= demand {
+                            offer(left);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(hold) = self.priority_hold {
+            if hold.after_hold < req_priority {
+                for r in &others {
+                    let Some(left) = self.hold_left_ms(&r.id) else {
+                        continue;
+                    };
+                    // While held, the planned priority is the agent's own.
+                    let frees = avail.saturating_add(reclaimable).saturating_add(r.kv_bytes);
+                    if r.priority >= req_priority && !r.busy && frees >= demand {
+                        offer(left);
+                    }
+                }
+            }
+        }
+        soonest
     }
 
     /// Evicts a victim: its image goes to RAM (cheapest to page back in),

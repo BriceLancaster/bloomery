@@ -241,7 +241,7 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | `UnknownModel` / `UnknownAgent` | 404 | `{error, model\|agent}` |
 /// | `Unprofiled` | 422 | `{error, model}` |
 /// | `DriftBlocked` | 422 | `{error, model, reference}` |
-/// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens, max_placeable_tokens_q8_0}` |
+/// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens, max_placeable_tokens_q8_0, retry_after_ms}`, plus `Retry-After` when `retry_after_ms` is set |
 /// | `KvCacheUnavailable` | 422 | `{error, model, kv_cache, reason}` |
 /// | `PromptTooLarge` | 413 | `{error, needed_tokens, window_tokens}` |
 /// | `Budget` | 402 | `{error, remaining, requested}` |
@@ -262,6 +262,7 @@ fn map_error(e: &PagerError) -> ApiResult {
             reclaimable,
             max_placeable_tokens,
             max_placeable_tokens_q8_0,
+            retry_after_ms,
         } => (
             409,
             json!({
@@ -278,6 +279,11 @@ fn map_error(e: &PagerError) -> ApiResult {
                 // agent is f16 and its model allows q8_0. Re-asking with
                 // `kv_cache: "q8_0"` and this `window_cap` places.
                 "max_placeable_tokens_q8_0": max_placeable_tokens_q8_0,
+                // When the same window places, if the pager's own rules will
+                // free room by themselves (time-share, a hold lapsing):
+                // `null` means waiting alone will not help. The HTTP layer
+                // also sends it as `Retry-After`, in whole seconds.
+                "retry_after_ms": retry_after_ms,
             }),
         ),
         PagerError::KvCacheUnavailable {

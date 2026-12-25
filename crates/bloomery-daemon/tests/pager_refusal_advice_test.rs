@@ -243,6 +243,7 @@ fn the_journal_records_the_advice_alongside_the_refusal_arithmetic() {
             reclaimable: 3,
             max_placeable_tokens: Some(2048),
             max_placeable_tokens_q8_0: None,
+            retry_after_ms: None,
         }
     );
     assert!(
@@ -257,6 +258,7 @@ fn the_journal_records_the_advice_alongside_the_refusal_arithmetic() {
             reclaimable: 3,
             max_placeable_tokens: None,
             max_placeable_tokens_q8_0: None,
+            retry_after_ms: None,
         }
     );
     assert!(
