@@ -28,6 +28,7 @@
 #[cfg(feature = "basalt")]
 pub mod basalt;
 pub mod contract;
+pub mod defuse;
 pub mod fake;
 #[cfg(feature = "llama")]
 pub mod llama;
@@ -223,6 +224,14 @@ pub trait Substrate {
     /// tokens, BOS and all) is the substrate's own at infer time.
     fn count_tokens(&self, _m: ModelHandle, _text: &str) -> Result<Option<u32>, SubstrateError> {
         Ok(None)
+    }
+
+    /// The text of every control token in model `m`'s vocabulary, so a
+    /// caller building a prompt from message text can defuse them
+    /// ([`defuse::defuse_control_tokens`]). Empty when this substrate cannot
+    /// read the vocabulary; the known shapes are defused regardless.
+    fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {
+        Vec::new()
     }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;

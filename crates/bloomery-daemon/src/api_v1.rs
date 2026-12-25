@@ -451,12 +451,17 @@ fn chat_completions<S: Substrate>(
             template = Template::Model;
             p.infer(&agent_id, &prompt, max_tokens, None)
         }
-        None => p.infer(
-            &agent_id,
-            &fallback_prompt(&turns),
-            max_tokens,
-            Some(chat_stops::DEFAULT_CHAT_STOP),
-        ),
+        // The fallback prompt is built here, so its message text is
+        // defused here: the substrate tokenizes control tokens in it, and a
+        // message must not be able to open a turn of its own.
+        None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
+            p.infer(
+                &agent_id,
+                &fallback_prompt(&turns, &vocab),
+                max_tokens,
+                Some(chat_stops::DEFAULT_CHAT_STOP),
+            )
+        }),
     });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -616,10 +621,15 @@ impl Template {
 /// No space follows that colon. English words carry their own leading space
 /// as part of the token, so a prompt that already ends in one steers the
 /// model away from them: Qwen4 answered English prompts in Chinese.
-fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
+///
+/// Each message's text is defused against `vocab`, the model's control
+/// tokens, and the known shapes
+/// ([`bloomery_substrate::defuse::defuse_control_tokens`]).
+fn fallback_prompt(turns: &[ChatTurn<'_>], vocab: &[String]) -> String {
     let mut out = String::new();
     for t in turns {
-        out.push_str(&format!("{}: {}\n", t.role, t.content));
+        let content = bloomery_substrate::defuse::defuse_control_tokens(t.content, vocab);
+        out.push_str(&format!("{}: {}\n", t.role, content));
     }
     out.push_str("assistant:");
     out

@@ -1044,6 +1044,30 @@ impl<S: Substrate> Pager<S> {
         }
     }
 
+    /// The control tokens of `id`'s model, for defusing message text in a
+    /// prompt built here rather than by the model's template
+    /// ([`bloomery_substrate::defuse::defuse_control_tokens`]). Loads the
+    /// model first if it is not loaded, by making `id` resident, since the
+    /// vocabulary is read from the loaded model; a placement refusal is
+    /// returned as it would be from [`Pager::infer`].
+    pub fn chat_control_tokens(&mut self, id: &str) -> Result<Vec<String>, PagerError> {
+        let model = self
+            .table
+            .get(id)
+            .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?
+            .model
+            .clone();
+        if self.models.get(&model).and_then(|m| m.handle).is_none() {
+            self.ensure_resident(id)?;
+        }
+        Ok(self
+            .models
+            .get(&model)
+            .and_then(|m| m.handle)
+            .map(|handle| self.substrate.control_tokens(handle))
+            .unwrap_or_default())
+    }
+
     /// Renders chat messages with the model's own template, or `None` when
     /// the substrate has none. See [`Substrate::render_chat`].
     pub fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, PagerError> {

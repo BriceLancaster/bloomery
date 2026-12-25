@@ -24,6 +24,8 @@ pub struct FakeSubstrate {
     scripted_replies: VecDeque<Reply>,
     /// See [`FakeSubstrate::set_token_count`].
     bytes_per_token: Option<u32>,
+    /// See [`FakeSubstrate::set_control_tokens`].
+    control_tokens: Vec<String>,
     calls: Vec<String>,
     history: HashMap<CtxHandle, String>,
     models: HashSet<ModelHandle>,
@@ -70,6 +72,7 @@ impl FakeSubstrate {
         Self {
             scripted_replies: VecDeque::new(),
             bytes_per_token: None,
+            control_tokens: Vec::new(),
             calls: Vec::new(),
             history: HashMap::new(),
             models: HashSet::new(),
@@ -144,6 +147,12 @@ impl FakeSubstrate {
     /// default) answers `None`, as a substrate with no tokenizer does.
     pub fn set_token_count(&mut self, bytes_per_token: Option<u32>) {
         self.bytes_per_token = bytes_per_token;
+    }
+
+    /// Makes [`Substrate::control_tokens`] answer `tokens` for every model,
+    /// standing in for a vocabulary.
+    pub fn set_control_tokens(&mut self, tokens: Vec<String>) {
+        self.control_tokens = tokens;
     }
 
     /// Drops every reply still scripted, so a test can replace a fixture's
@@ -299,6 +308,10 @@ impl Substrate for FakeSubstrate {
 
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
+    }
+
+    fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {
+        self.control_tokens.clone()
     }
 
     fn count_tokens(&self, _m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {
