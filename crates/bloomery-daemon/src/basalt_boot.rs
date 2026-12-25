@@ -57,6 +57,27 @@ pub fn own_vram_with_basalt(daemon_own: Option<u64>, basalt_own: Option<u64>) ->
     Some(daemon_own?.saturating_add(basalt_own?))
 }
 
+/// Bytes Basalt holds right now, for the live own-memory sample.
+///
+/// `find_pids` is called on every sample. A GPU swap stops Basalt and starts
+/// it again under a new PID, so a list captured at boot would report zero and
+/// the restored server would look like another program's memory.
+///
+/// `identified_at_boot` keeps the live sample on the same footing as the boot
+/// baseline. When boot could name Basalt, failing to name it now is unmeasured
+/// (`None`). When boot could not, its bytes are already inside the external
+/// baseline, so they stay there and count as zero here.
+pub fn live_basalt_bytes(
+    identified_at_boot: bool,
+    find_pids: impl Fn() -> Vec<u32>,
+    sum_bytes: impl Fn(&[u32]) -> Option<u64>,
+) -> Option<u64> {
+    if !identified_at_boot {
+        return Some(0);
+    }
+    sum_bytes(&find_pids())
+}
+
 /// Parse `host:port` out of a Basalt `base_url`, falling back to `default_port`.
 pub fn basalt_listen_port(base_url: Option<&str>, default_port: u16) -> u16 {
     let Some(url) = base_url else {
@@ -192,6 +213,17 @@ mod tests {
         );
         assert_eq!(own_vram_with_basalt(Some(0), None), None);
         assert_eq!(own_vram_with_basalt(None, Some(LIVE_RESIDENT)), None);
+    }
+
+    #[test]
+    fn live_basalt_bytes_follow_the_boot_baseline() {
+        let sum = |pids: &[u32]| (!pids.is_empty()).then_some(LIVE_RESIDENT);
+        assert_eq!(
+            live_basalt_bytes(true, || vec![7], sum),
+            Some(LIVE_RESIDENT)
+        );
+        assert_eq!(live_basalt_bytes(true, Vec::new, sum), None);
+        assert_eq!(live_basalt_bytes(false, || vec![7], sum), Some(0));
     }
 
     #[test]

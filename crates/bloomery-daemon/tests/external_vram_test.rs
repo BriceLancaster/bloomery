@@ -507,3 +507,98 @@ fn outside_growth_is_still_counted_beside_bloomery_own_memory() {
         "detail must name outside growth, not bloomery's own memory: {detail}"
     );
 }
+
+/// The external check must not get in front of eviction. With no outside
+/// growth and a budget for one context, a higher-priority agent still takes
+/// the room from a lower-priority one.
+#[test]
+fn a_wired_used_sample_still_lets_a_higher_priority_agent_evict() {
+    let dir = fresh_dir("bloomery-external-vram-evict");
+    let used = Arc::new(|| Some(0));
+    let (mut p, _, _) = pager_with_budget(&dir, 2, WEIGHTS + KV_BYTES, 0, used);
+    register_qwen(&mut p, &dir);
+    let low = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let high = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    p.infer(&low.id, "hello", 16, None).unwrap();
+    p.infer(&high.id, "hello", 16, None)
+        .expect("evicting the lower-priority agent makes room");
+
+    assert_eq!(agent_state(&p, &low.id), "suspended");
+    assert_eq!(agent_state(&p, &high.id), "resident");
+}
+
+/// Outside growth still counts when eviction is possible: if the room freed
+/// is not enough beside the growth, refuse and leave the resident alone.
+#[test]
+fn growth_that_eviction_cannot_cover_refuses_without_evicting() {
+    let dir = fresh_dir("bloomery-external-vram-evict-short");
+    let used_sample = Arc::new(AtomicU64::new(0));
+    let used_clone = Arc::clone(&used_sample);
+    let used = Arc::new(move || Some(used_clone.load(Ordering::SeqCst)));
+    let (mut p, jpath, _) = pager_with_budget(&dir, 2, WEIGHTS + KV_BYTES, 0, used);
+    register_qwen(&mut p, &dir);
+    let low = p
+        .create_agent("qwen", 50, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let high = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    p.infer(&low.id, "hello", 16, None).unwrap();
+    used_sample.store(MIB, Ordering::SeqCst);
+    assert!(matches!(
+        p.infer(&high.id, "hello", 16, None),
+        Err(PagerError::Refused { .. })
+    ));
+    assert_eq!(agent_state(&p, &low.id), "resident");
+    let named = replay(&jpath).unwrap().iter().any(|e| {
+        matches!(e, Event::Refusal { detail, .. } if detail.contains(&format!("growth {MIB} B")))
+    });
+    assert!(named, "the refusal names the outside growth");
+}
+
+/// A GPU swap restarts Basalt under a new PID. Its memory is still
+/// bloomery's own, so admission after the swap must match before it.
+#[test]
+fn basalt_restarted_under_a_new_pid_is_not_external_growth() {
+    use bloomery_daemon::basalt_boot::live_basalt_bytes;
+    use std::sync::atomic::AtomicU32;
+
+    let dir = fresh_dir("bloomery-external-vram-new-pid");
+    let basalt_bytes = 14_848 * MIB;
+    let budget = basalt_bytes + 642 * MIB;
+    let running_pid = Arc::new(AtomicU32::new(100));
+    let pid = Arc::clone(&running_pid);
+    let own = Arc::new(move || {
+        let live = pid.load(Ordering::SeqCst);
+        let sum = |pids: &[u32]| {
+            Some(if pids.contains(&live) {
+                basalt_bytes
+            } else {
+                0
+            })
+        };
+        live_basalt_bytes(true, || vec![live], sum)
+    });
+    let used = Arc::new(move || Some(basalt_bytes));
+    let (mut p, _, _) = pager_with_own(&dir, 2, budget, 0, used, own);
+    let gguf = write_gguf(&dir, "qwen.gguf", b"weights");
+    p.register_model("qwen", &gguf, meta(8_540 * MIB), None)
+        .unwrap();
+    let before = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+    let after = p
+        .create_agent("qwen", 100, Some(WINDOW_CAP), 10_000)
+        .unwrap();
+
+    p.infer(&before.id, "hello", 16, None).unwrap();
+    running_pid.store(200, Ordering::SeqCst);
+    p.infer(&after.id, "hello", 16, None)
+        .expect("the restarted Basalt is not outside growth");
+}

@@ -197,27 +197,33 @@ impl<S: Substrate> Pager<S> {
         let residents = self.table.residents();
         let resident_reserved = self.resident_reserved_bytes();
         let loaded_weights = self.loaded_weights_bytes();
-        let req = ResidencyRequest {
-            id: id.to_string(),
-            priority,
-            kv_bytes: demand,
-        };
-
-        let budget = match self.check_external_admission(id, demand, window_tokens)? {
-            super::external::ExternalAdmission::UnmeasuredCap => None,
-            super::external::ExternalAdmission::Proceed => self.probe_free_vram()?,
+        let (budget, growth) = match self.sample_external_growth()? {
+            super::external::ExternalAdmission::UnmeasuredCap => (None, 0),
+            super::external::ExternalAdmission::Growth(growth) => (self.probe_free_vram()?, growth),
         };
         // Shared with `try_time_share` below: the `None` (unmeasured)
         // fallback plans against a flat `0` free bytes (the residency-
         // count-cap-of-one), so `avail` is `0` there too — same number,
         // computed once, rather than a second `0` literal that could drift.
+        //
+        // The overhead margin exists to absorb use the pager did not charge,
+        // so small outside growth spends that margin first. Only growth
+        // beyond it takes room away from agents.
         let overhead = self.overhead_bytes;
-        let avail = match budget {
-            Some(budget) => budget
-                .saturating_sub(overhead)
-                .saturating_sub(loaded_weights)
-                .saturating_sub(resident_reserved),
-            None => 0,
+        let held_back = overhead.max(growth);
+        let committed = held_back
+            .saturating_add(loaded_weights)
+            .saturating_add(resident_reserved);
+        let avail = budget.map_or(0, |b| b.saturating_sub(committed));
+        // Outside growth can push the card past its budget. An eviction has
+        // to win that shortfall back before it frees any room for `id`, so
+        // the plan asks for both.
+        let shortfall = budget.map_or(0, |b| committed.saturating_sub(b));
+        let to_free = demand.saturating_add(shortfall);
+        let req = ResidencyRequest {
+            id: id.to_string(),
+            priority,
+            kv_bytes: to_free,
         };
         let placement = match budget {
             Some(_) => plan_residency(&residents, &req, avail),
@@ -238,12 +244,11 @@ impl<S: Substrate> Pager<S> {
                 Ok(())
             }
             Placement::Refuse {
-                needed,
-                free,
-                reclaimable,
+                free, reclaimable, ..
             } => {
+                let needed = demand;
                 if let Some((victim, waited_ms)) =
-                    self.try_time_share(id, priority, &residents, demand, avail)
+                    self.try_time_share(id, priority, &residents, to_free, avail)
                 {
                     jrnl::scheduler_decision(
                         &mut self.journal,
@@ -312,7 +317,7 @@ impl<S: Substrate> Pager<S> {
                     // because it changes no state.
                     let max_placeable_tokens = budget.and_then(|_| {
                         max_placeable_window(
-                            avail.saturating_add(reclaimable),
+                            avail.saturating_add(reclaimable).saturating_sub(shortfall),
                             weights_term,
                             reserved_bytes.saturating_sub(kv_bytes),
                             kv_per_token,
@@ -326,6 +331,12 @@ impl<S: Substrate> Pager<S> {
                         None => String::new(),
                     };
                     let detail = match budget {
+                        Some(budget) if growth > overhead => format!(
+                            "external vram: needed {needed} B, growth {growth} B, charged \
+                             {charged} B vs budget {budget} B (free {free} B, reclaimable \
+                             {reclaimable} B{advice})",
+                            charged = loaded_weights.saturating_add(resident_reserved)
+                        ),
                         Some(budget) => format!(
                             "residency: {weights_clause} + reserved {reserved_bytes} B \
                              (kv {kv_bytes} B + ctx overhead {ctx_overhead} B) vs budget \
