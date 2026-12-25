@@ -50,6 +50,19 @@ pub enum PagerError {
         /// so this is often the larger window: re-asking with
         /// `kv_cache = "q8_0"` and this `window_cap` places.
         max_placeable_tokens_q8_0: Option<u32>,
+        /// How long until the pager's own rules could place this same
+        /// request, when they can: the equal-priority time-share's quantum
+        /// still to run, or a held resident's hold still to lapse (timed
+        /// priority). A retry after this long can succeed, though another
+        /// request may still take the room first. `None` when nothing the
+        /// pager will do by itself frees room: only a smaller window
+        /// (`max_placeable_tokens`), or someone else leaving, can then.
+        ///
+        /// The other half of the advice: `max_placeable_tokens` is what fits
+        /// now, this is when the same window fits. kvpress (Dec 25, 2026)
+        /// saw every 409 clear on retry within 6 to 35 s while the body
+        /// said nothing was reclaimable.
+        retry_after_ms: Option<u64>,
     },
     /// The agent asked for a KV element type its model or substrate cannot
     /// give it. The request is at fault, not the daemon.
@@ -88,6 +101,7 @@ impl std::fmt::Display for PagerError {
                 reclaimable,
                 max_placeable_tokens,
                 max_placeable_tokens_q8_0,
+                retry_after_ms,
             } => {
                 write!(
                     f,
@@ -99,8 +113,11 @@ impl std::fmt::Display for PagerError {
                 if let Some(tokens) = max_placeable_tokens {
                     write!(f, "; largest placeable window {tokens} tokens")?;
                 }
-                match max_placeable_tokens_q8_0 {
-                    Some(tokens) => write!(f, " ({tokens} with a q8_0 KV cache)"),
+                if let Some(tokens) = max_placeable_tokens_q8_0 {
+                    write!(f, " ({tokens} with a q8_0 KV cache)")?;
+                }
+                match retry_after_ms {
+                    Some(ms) => write!(f, "; a retry can place it in {ms} ms"),
                     None => Ok(()),
                 }
             }

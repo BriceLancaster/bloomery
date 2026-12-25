@@ -2,8 +2,9 @@
 //! opt-in client-side scope degradation on PromptTooLarge. Mirrors
 //! `task_loop_test.rs`'s FakeSubstrate fixture pattern; windows are sized
 //! at runtime from the test's own expected strings via the pager's
-//! `needed_tokens = prompt.len()/3 + max_tokens` arithmetic (CHARS_PER_TOKEN
-//! = 3, STEP_MAX_TOKENS = 1024), never hardcoded.
+//! `needed_tokens = prompt tokens + max_tokens` arithmetic, with the fake
+//! tokenizer counting 3 bytes per token (STEP_MAX_TOKENS = 1024), never
+//! hardcoded.
 
 use bloomery_core::action::PatchCodec;
 use bloomery_core::gguf::GgufMeta;
@@ -19,8 +20,8 @@ use bloomery_substrate::Reply;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Mirrors `task_loop.rs`'s STEP_MAX_TOKENS and pager.rs's CHARS_PER_TOKEN —
-/// restated as literals (not imported) so a golden can't agree with a
+/// Mirrors `task_loop.rs`'s STEP_MAX_TOKENS and the fixture's fake tokenizer
+/// rate (`FakeSubstrate::set_token_count`) — restated as literals (not imported) so a golden can't agree with a
 /// mutation of them (task_render_test.rs's rule).
 const MAX_TOKENS: u64 = 1024;
 const CHARS_PER_TOKEN: u64 = 3;
@@ -99,6 +100,9 @@ fn fixture(
     for r in replies {
         fake.script_reply(r);
     }
+    // The pager counts prompts with the substrate's tokenizer once the model
+    // is loaded; this one counts 3 bytes per token.
+    fake.set_token_count(Some(CHARS_PER_TOKEN as u32));
     let mut pager = Pager::new(fake, journal, images, Box::new(|| Some(1024 * 1024 * 1024)));
     let gguf = dir.join("m.gguf");
     std::fs::write(&gguf, b"fake weights").unwrap();

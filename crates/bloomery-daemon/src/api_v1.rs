@@ -451,12 +451,17 @@ fn chat_completions<S: Substrate>(
             template = Template::Model;
             p.infer(&agent_id, &prompt, max_tokens, None)
         }
-        None => p.infer(
-            &agent_id,
-            &fallback_prompt(&turns),
-            max_tokens,
-            Some(chat_stops::DEFAULT_CHAT_STOP),
-        ),
+        // The fallback prompt is built here, so its message text is
+        // defused here: the substrate tokenizes control tokens in it, and a
+        // message must not be able to open a turn of its own.
+        None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
+            p.infer(
+                &agent_id,
+                &fallback_prompt(&turns, &vocab),
+                max_tokens,
+                Some(chat_stops::DEFAULT_CHAT_STOP),
+            )
+        }),
     });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -496,12 +501,14 @@ fn chat_completions<S: Substrate>(
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
             let headers = vec![("X-Bloomery-Template", template.name().to_string())];
             let content = template.clean_reply(&reply.text, &turns);
+            let finish = finish_reason(&reply.text, reply.completion_tokens, max_tokens, template);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
                     created,
                     &req.model,
                     &content,
+                    finish,
                     reply.prompt_tokens,
                     reply.completion_tokens,
                     total_tokens,
@@ -520,7 +527,7 @@ fn chat_completions<S: Substrate>(
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": content},
-                        "finish_reason": "stop",
+                        "finish_reason": finish,
                     }],
                     "usage": {
                         "prompt_tokens": reply.prompt_tokens,
@@ -537,8 +544,45 @@ fn chat_completions<S: Substrate>(
         }
         Err(e) => {
             let (status, value) = map_error(&e, bound_by.as_deref());
-            V1Result::json(status, value)
+            let mut result = V1Result::json(status, value);
+            // The residency refusal's retry hint, as the header OpenAI
+            // clients already honour on a 503.
+            if let PagerError::Refused {
+                retry_after_ms: Some(ms),
+                ..
+            } = e
+            {
+                result
+                    .headers
+                    .push(("Retry-After", ms.div_ceil(1000).max(1).to_string()));
+            }
+            result
         }
+    }
+}
+
+/// OpenAI's `finish_reason` for a reply: `"length"` when generation ran
+/// all the way to `max_tokens`, `"stop"` when it ended on its own.
+///
+/// Every substrate stops its loop at `max_tokens`, and counts only the tokens
+/// it actually generated (an end-of-generation token is never counted), so a
+/// count that reached the cap is a reply the cap cut off. The one exception
+/// is a stop string that landed on the very last token: the fallback
+/// template's turn boundary is still in the raw text then, and that reply
+/// ended on its own. `kvpress` found every cut reply labelled `"stop"`
+/// (Dec 25, 2026), so a client could not tell a cut reply from a whole one.
+fn finish_reason(
+    raw_text: &str,
+    completion_tokens: u32,
+    max_tokens: u32,
+    template: Template,
+) -> &'static str {
+    let hit_stop =
+        matches!(template, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP);
+    if !hit_stop && completion_tokens >= max_tokens {
+        "length"
+    } else {
+        "stop"
     }
 }
 
@@ -577,10 +621,15 @@ impl Template {
 /// No space follows that colon. English words carry their own leading space
 /// as part of the token, so a prompt that already ends in one steers the
 /// model away from them: Qwen4 answered English prompts in Chinese.
-fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
+///
+/// Each message's text is defused against `vocab`, the model's control
+/// tokens, and the known shapes
+/// ([`bloomery_substrate::defuse::defuse_control_tokens`]).
+fn fallback_prompt(turns: &[ChatTurn<'_>], vocab: &[String]) -> String {
     let mut out = String::new();
     for t in turns {
-        out.push_str(&format!("{}: {}\n", t.role, t.content));
+        let content = bloomery_substrate::defuse::defuse_control_tokens(t.content, vocab);
+        out.push_str(&format!("{}: {}\n", t.role, content));
     }
     out.push_str("assistant:");
     out
@@ -590,11 +639,13 @@ fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
 /// carrying the whole reply, one final chunk carrying real `usage`, then
 /// the terminal `data: [DONE]`. See the module doc's "Streaming" note for
 /// why this is buffered rather than token-incremental in Phase 1.
+#[allow(clippy::too_many_arguments)]
 fn render_sse(
     id: &str,
     created: u64,
     model: &str,
     text: &str,
+    finish: &str,
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u64,
@@ -618,7 +669,7 @@ fn render_sse(
         "choices": [{
             "index": 0,
             "delta": {},
-            "finish_reason": "stop",
+            "finish_reason": finish,
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -773,6 +824,7 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
             free,
             reclaimable,
             max_placeable_tokens,
+            retry_after_ms,
             ..
         } => (
             503,
@@ -781,7 +833,7 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 "residency_refused",
                 format!(
                     "residency refused: needed {needed} B, free {free} B, \
-                     reclaimable {reclaimable} B{advice}",
+                     reclaimable {reclaimable} B{advice}{retry}",
                     // An OpenAI client has no `window_cap` to re-ask with —
                     // this shim mints its agents itself — so the advice rides
                     // in the message for an operator reading the error, not
@@ -789,6 +841,10 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                     // there is none, rather than rendered as "null" prose.
                     advice = match max_placeable_tokens {
                         Some(tokens) => format!(", largest placeable window {tokens} tokens"),
+                        None => String::new(),
+                    },
+                    retry = match retry_after_ms {
+                        Some(ms) => format!("; a retry can place it in {ms} ms"),
                         None => String::new(),
                     }
                 ),

@@ -547,14 +547,14 @@ fn the_substrate_window_backstop_stays_a_refusal_across_the_boundary() {
     let (mut p, jpath) = scripted_pager(&dir, substrate, 10u64.pow(9));
     let a = p.create_agent("qwen", 50, None, 10_000).unwrap();
 
-    // The pager's own estimate lets this through: 12/3 + 16 = 20 <= 4096.
+    // The pager's own floor lets this through: 12/8 + 16 = 17 <= 4096.
     match p.infer(&a.id, "hello from a", 16, None) {
         Err(PagerError::PromptTooLarge {
             needed_tokens,
             window_tokens,
         }) => {
             // provenance: the pager's own estimate and its own window
-            assert_eq!(needed_tokens, 20);
+            assert_eq!(needed_tokens, 17);
             assert_eq!(window_tokens, 4096);
         }
         other => panic!("expected PromptTooLarge, got {other:?}"),

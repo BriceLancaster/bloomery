@@ -126,6 +126,14 @@ impl Substrate for SendLlama {
         self.0.render_chat(turns)
     }
 
+    fn count_tokens(&self, m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {
+        self.0.count_tokens(m, text)
+    }
+
+    fn control_tokens(&self, m: ModelHandle) -> Vec<String> {
+        self.0.control_tokens(m)
+    }
+
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         self.0.save_state(c)
     }

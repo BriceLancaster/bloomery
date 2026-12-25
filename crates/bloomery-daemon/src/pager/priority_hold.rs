@@ -62,6 +62,17 @@ impl<S: Substrate> Pager<S> {
         now.saturating_sub(last) < hold.hold_ms
     }
 
+    /// How long `id` stays held, or `None` when it is not held (or timed
+    /// priority is off).
+    pub(super) fn hold_left_ms(&self, id: &str) -> Option<u64> {
+        let hold = self.priority_hold?;
+        let now = (self.clock)();
+        let last = self.last_use.get(id).copied().unwrap_or(0);
+        hold.hold_ms
+            .checked_sub(now.saturating_sub(last))
+            .filter(|left| *left > 0)
+    }
+
     /// The priority `id`'s KV is planned at: its own while held (or when
     /// timed priority is off), `after_hold` — never higher than its own —
     /// once the hold has run out.

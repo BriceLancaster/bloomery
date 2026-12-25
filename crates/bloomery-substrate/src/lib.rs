@@ -28,6 +28,7 @@
 #[cfg(feature = "basalt")]
 pub mod basalt;
 pub mod contract;
+pub mod defuse;
 pub mod fake;
 #[cfg(feature = "llama")]
 pub mod llama;
@@ -210,6 +211,27 @@ pub trait Substrate {
     /// text: a message must not be able to open a turn of its own.
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         Ok(None)
+    }
+
+    /// How many tokens `text` is for model `m`, counted by the model's own
+    /// tokenizer with no BOS added, or `None` when this substrate has no
+    /// tokenizer to ask.
+    ///
+    /// The pager's prompt pre-check uses this to refuse a prompt that cannot
+    /// fit with the real number instead of a characters-per-token guess. A
+    /// count without the BOS is a floor, which is what a pre-check wants: it
+    /// must never refuse a prompt that fits, and the exact check (cached
+    /// tokens, BOS and all) is the substrate's own at infer time.
+    fn count_tokens(&self, _m: ModelHandle, _text: &str) -> Result<Option<u32>, SubstrateError> {
+        Ok(None)
+    }
+
+    /// The text of every control token in model `m`'s vocabulary, so a
+    /// caller building a prompt from message text can defuse them
+    /// ([`defuse::defuse_control_tokens`]). Empty when this substrate cannot
+    /// read the vocabulary; the known shapes are defused regardless.
+    fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {
+        Vec::new()
     }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;

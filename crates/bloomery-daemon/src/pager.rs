@@ -32,8 +32,10 @@ mod paging;
 mod priority_hold;
 mod probing;
 mod status;
+mod status_board;
 mod task_config;
 mod tuning;
+mod unmeasured_log;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +62,7 @@ pub use status::{
     AgentInfo, AgentStatus, CodecGateStatus, ModelStatus, RefusalGateStatus, StatusReport,
     TierStatus,
 };
+pub use status_board::{StatusBoard, StatusSnapshot};
 
 /// VRAM held back from the window law for allocator and compute buffers.
 /// Zero by default: the pager has not measured this machine's overhead, and
@@ -80,8 +83,19 @@ const DEFAULT_CTX_OVERHEAD_BYTES: u64 = 0;
 /// cache lives on the GPU, so anything less would make its arithmetic a lie.
 const DEFAULT_N_GPU_LAYERS: u32 = u32::MAX;
 
-/// Conservative chars-per-token floor for the pre-tokenization prompt gate.
-const CHARS_PER_TOKEN: u64 = 3;
+/// Bytes per token the prompt pre-check assumes when the substrate has no
+/// tokenizer to count with ([`Substrate::count_tokens`] answered `None`, or
+/// the model is not loaded yet).
+///
+/// The pre-check must never refuse a prompt that fits, so this has to be a
+/// floor on the token count, which means a *high* bytes-per-token figure:
+/// English prose runs 4 to 5 bytes per token and code 3 to 4, so 8 only
+/// catches a prompt that is hopeless on any tokenizer. The exact check is the
+/// substrate's own, at infer time, and it refuses with the real numbers.
+/// This used to be 3, a ceiling rather than a floor: kvpress (Dec 25, 2026)
+/// saw prompts of about 9,700 real tokens refused as 16,836 against a 16,384
+/// window.
+const FALLBACK_BYTES_PER_TOKEN: u64 = 8;
 
 /// Priority and budget an API request that names neither is created with.
 ///
@@ -237,8 +251,10 @@ pub struct Pager<S: Substrate> {
     /// Monotonic: agent ids are the pager's to keep unique, because
     /// `plan_residency`'s behavior is unspecified for duplicate ids.
     next_agent_seq: u64,
-    vram_unmeasured_logged: bool,
-    external_vram_unmeasured_logged: bool,
+    /// When "vram unmeasured" was last said — see `pager::unmeasured_log`.
+    vram_unmeasured_log: unmeasured_log::UnmeasuredLog,
+    /// The same for the external-growth probe.
+    external_vram_unmeasured_log: unmeasured_log::UnmeasuredLog,
     /// True only while the boot-time POST is probing this daemon — see
     /// [`Pager::set_posting`].
     posting: bool,
@@ -267,6 +283,9 @@ pub struct Pager<S: Substrate> {
     /// can never make a later, unrelated refusal look like it has already
     /// waited a full quantum.
     waiting_since: HashMap<String, u64>,
+    /// Where this pager publishes its status for readers that cannot wait
+    /// for its lock — see [`StatusBoard`] and [`Pager::status_board`].
+    status_board: std::sync::Arc<StatusBoard>,
     /// `agent id -> clock reading at that agent's most recent "use"`
     /// (Task 4), the LRU tiebreak's ordering key. **Set at two points, by
     /// ruling:** (1) the transition to `Resident` — a successful placement,
@@ -332,8 +351,8 @@ impl<S: Substrate> Pager<S> {
             ctx_overhead_bytes: DEFAULT_CTX_OVERHEAD_BYTES,
             n_gpu_layers: DEFAULT_N_GPU_LAYERS,
             next_agent_seq: 0,
-            vram_unmeasured_logged: false,
-            external_vram_unmeasured_logged: false,
+            vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
+            external_vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
             posting: false,
             // Permissive by default, exactly like `DEFAULT_OVERHEAD_BYTES`
             // is zero by default: the *pager* has no opinion on admission
@@ -355,6 +374,7 @@ impl<S: Substrate> Pager<S> {
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
             priority_hold: None,
             waiting_since: HashMap::new(),
+            status_board: std::sync::Arc::new(StatusBoard::default()),
             last_use: HashMap::new(),
             // Dark by default (the P3 plan's binding constraint): a pager
             // nobody has told to enable tasks serves no task surface at
@@ -887,12 +907,12 @@ impl<S: Substrate> Pager<S> {
         stop: Option<&str>,
     ) -> Result<VerifiedReply, PagerError> {
         let requested = u64::from(max_tokens);
-        let (window_tokens, budget_check) = {
+        let (window_tokens, budget_check, model) = {
             let a = self
                 .table
                 .get(id)
                 .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?;
-            (a.window.tokens, a.budget.check(requested))
+            (a.window.tokens, a.budget.check(requested), a.model.clone())
         };
         if let Err(BudgetExhausted {
             remaining,
@@ -906,10 +926,14 @@ impl<S: Substrate> Pager<S> {
             });
         }
 
-        // Conservative chars->tokens floor. The substrate's real tokenizer is
-        // the backstop; this gate exists so an obviously-too-large prompt is
-        // refused with arithmetic instead of silently truncated (law 2).
-        let needed_tokens = (prompt.len() as u64 / CHARS_PER_TOKEN).saturating_add(requested);
+        // A floor on the prompt's tokens: the model's own count when the
+        // substrate can give one, a loose bytes bound otherwise. The
+        // substrate's exact check is the backstop; this gate exists so a
+        // prompt that cannot fit is refused with arithmetic before any
+        // paging happens, and never one that could (law 2).
+        let needed_tokens = self
+            .prompt_token_floor(&model, prompt)
+            .saturating_add(requested);
         if needed_tokens > u64::from(window_tokens) {
             jrnl::refusal(
                 &mut self.journal,
@@ -924,9 +948,22 @@ impl<S: Substrate> Pager<S> {
             });
         }
 
-        let ctx = self.ensure_resident(id)?;
+        // Paging in (a model load, an image restore) and generation are the
+        // long stretches this lock is held for: publish before each, so
+        // `/status` can say what the pager holds without waiting.
+        self.republish_status(Some(format!("page in {id}")));
+        let ctx = match self.ensure_resident(id) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                self.republish_status(None);
+                return Err(e);
+            }
+        };
         jrnl::infer_started(&mut self.journal, id, prompt)?;
-        let reply = match self.substrate.infer(ctx, prompt, max_tokens, stop) {
+        self.republish_status(Some(format!("infer {id}")));
+        let result = self.substrate.infer(ctx, prompt, max_tokens, stop);
+        self.republish_status(None);
+        let reply = match result {
             Ok(reply) => reply,
             Err(e) => {
                 return Err(self.classify_infer_error(id, e, needed_tokens, window_tokens)?)
@@ -961,6 +998,74 @@ impl<S: Substrate> Pager<S> {
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
         Ok(verified)
+    }
+
+    /// The board this pager publishes its status on. The HTTP layer takes
+    /// it once, at startup, so `/status` can read it without this lock.
+    pub fn status_board(&self) -> std::sync::Arc<StatusBoard> {
+        std::sync::Arc::clone(&self.status_board)
+    }
+
+    /// Publishes the current [`Pager::status`] on the board, with what the
+    /// pager is about to do (`None` between operations).
+    pub fn publish_status(&self, activity: Option<String>) {
+        let report = serde_json::to_value(self.status()).expect("StatusReport serializes");
+        self.status_board.publish(report, activity);
+    }
+
+    /// [`Self::publish_status`] from inside the pager's own operations: only
+    /// once someone reads the board (the HTTP layer publishes first, at
+    /// startup), and reusing the static VRAM budget it already holds rather
+    /// than asking the probe again once per generation. The probe's call
+    /// count is something tests pin, and a pager nobody serves over HTTP
+    /// has no reader to publish for.
+    fn republish_status(&self, activity: Option<String>) {
+        let Some(previous) = self.status_board.latest() else {
+            return;
+        };
+        let free_vram = previous.report["free_vram_bytes"].as_u64();
+        let report = serde_json::to_value(self.status_with_free_vram(free_vram))
+            .expect("StatusReport serializes");
+        self.status_board.publish(report, activity);
+    }
+
+    /// A floor on how many tokens `prompt` is for `model` — see
+    /// [`FALLBACK_BYTES_PER_TOKEN`]. A tokenizer error is not this gate's to
+    /// report: infer tokenizes the same text and names it there.
+    fn prompt_token_floor(&self, model: &str, prompt: &str) -> u64 {
+        let counted = self
+            .models
+            .get(model)
+            .and_then(|entry| entry.handle)
+            .and_then(|handle| self.substrate.count_tokens(handle, prompt).ok().flatten());
+        match counted {
+            Some(tokens) => u64::from(tokens),
+            None => prompt.len() as u64 / FALLBACK_BYTES_PER_TOKEN,
+        }
+    }
+
+    /// The control tokens of `id`'s model, for defusing message text in a
+    /// prompt built here rather than by the model's template
+    /// ([`bloomery_substrate::defuse::defuse_control_tokens`]). Loads the
+    /// model first if it is not loaded, by making `id` resident, since the
+    /// vocabulary is read from the loaded model; a placement refusal is
+    /// returned as it would be from [`Pager::infer`].
+    pub fn chat_control_tokens(&mut self, id: &str) -> Result<Vec<String>, PagerError> {
+        let model = self
+            .table
+            .get(id)
+            .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?
+            .model
+            .clone();
+        if self.models.get(&model).and_then(|m| m.handle).is_none() {
+            self.ensure_resident(id)?;
+        }
+        Ok(self
+            .models
+            .get(&model)
+            .and_then(|m| m.handle)
+            .map(|handle| self.substrate.control_tokens(handle))
+            .unwrap_or_default())
     }
 
     /// Renders chat messages with the model's own template, or `None` when
