@@ -14,8 +14,8 @@ use bloomery_core::geometry::max_placeable_window;
 use bloomery_core::journal::{AgentId, PagerOpKind};
 use bloomery_core::scheduler::{plan_residency, Placement, ResidencyRequest, Resident};
 use bloomery_substrate::{
-    CtxHandle, ModelHandle, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError, SESSION_GONE,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
 use crate::agents::{AgentState, ImageFetch};
@@ -148,7 +148,7 @@ impl<S: Substrate> Pager<S> {
         // A non-resident agent may have been created before any context of
         // its model was measured; plan it against what the pager knows now.
         self.refresh_reservation(id);
-        let (priority, kv_bytes, reserved_bytes, window_tokens, model) = {
+        let (priority, kv_bytes, reserved_bytes, window_tokens, model, agent_kv) = {
             let a = self
                 .table
                 .get(id)
@@ -159,9 +159,10 @@ impl<S: Substrate> Pager<S> {
                 a.reserved_bytes,
                 a.window.tokens,
                 a.model.clone(),
+                a.kv_cache,
             )
         };
-        let (model_loaded, weights_bytes, declared_label, kv_per_token) = {
+        let (model_loaded, weights_bytes, declared_label, kv_per_token, q8_0_kv_per_token) = {
             let entry = self
                 .models
                 .get(&model)
@@ -181,10 +182,17 @@ impl<S: Substrate> Pager<S> {
                 entry.declared_weights_label(),
                 // Read here, from the same entry as the weights charge, for
                 // the refusal's `max_placeable_tokens` advice below — the
-                // same `effective_kv_per_token()` `create_agent` windowed
-                // against, so the advice and the original window are drawn
-                // from one number rather than two that could drift.
-                entry.effective_kv_per_token(),
+                // same per-token figure `create_agent` windowed against (at
+                // this agent's own KV type), so the advice and the original
+                // window are drawn from one number rather than two that
+                // could drift.
+                entry.kv_per_token_for(agent_kv),
+                // The q8_0 advice is offered for an f16 agent only, on a
+                // model that allows q8_0, on a substrate that can build it.
+                (agent_kv == KvCacheType::F16
+                    && entry.q8_0_allowed
+                    && self.substrate.supports_kv_cache_type(KvCacheType::Q8_0))
+                .then(|| entry.kv_per_token_for(KvCacheType::Q8_0)),
             )
         };
         // Loading is part of satisfying this request when the model is
@@ -327,11 +335,27 @@ impl<S: Substrate> Pager<S> {
                             window_tokens,
                         )
                     });
-                    let advice = match max_placeable_tokens {
-                        Some(tokens) => {
+                    // The same advice at q8_0 (see the field's doc). Its
+                    // per-context extra is whatever the pager would charge a
+                    // q8_0 context of this window — measured, or configured.
+                    let max_placeable_tokens_q8_0 =
+                        budget.and(q8_0_kv_per_token).and_then(|q8_kv_per_token| {
+                            max_placeable_window(
+                                avail.saturating_add(reclaimable).saturating_sub(shortfall),
+                                weights_term,
+                                self.ctx_extra_bytes(&model, KvCacheType::Q8_0, window_tokens),
+                                q8_kv_per_token,
+                                window_tokens,
+                            )
+                        });
+                    let advice = match (max_placeable_tokens, max_placeable_tokens_q8_0) {
+                        (Some(tokens), Some(q8)) => format!(
+                            ", largest placeable window {tokens} tokens ({q8} with a q8_0 KV cache)"
+                        ),
+                        (Some(tokens), None) => {
                             format!(", largest placeable window {tokens} tokens")
                         }
-                        None => String::new(),
+                        _ => String::new(),
                     };
                     let detail = match budget {
                         Some(budget) if growth > overhead => format!(
@@ -365,6 +389,7 @@ impl<S: Substrate> Pager<S> {
                         free,
                         reclaimable,
                         max_placeable_tokens,
+                        max_placeable_tokens_q8_0,
                     })
                 }
             }
@@ -585,14 +610,17 @@ impl<S: Substrate> Pager<S> {
 
     /// Creates `id`'s context and restores its image if one is still valid.
     fn open_context(&mut self, id: &str) -> Result<CtxHandle, PagerError> {
-        let (model, n_ctx) = self.agent_model_and_window(id)?;
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
         let digest = self
             .models
             .get(&model)
             .map(|m| m.digest.clone())
             .ok_or(PagerError::UnknownModel(model))?;
-        let ctx = self.substrate.create_context(handle, n_ctx).map_err(sub)?;
+        let ctx = self
+            .substrate
+            .create_context_with(handle, n_ctx, kv)
+            .map_err(sub)?;
         self.record_context_measurement(id, ctx)?;
 
         match self.images.take(id, &digest) {
@@ -734,19 +762,22 @@ impl<S: Substrate> Pager<S> {
             &mut self.journal,
             format!("image for {id} invalidated ({failure}), cold start"),
         )?;
-        let (model, n_ctx) = self.agent_model_and_window(id)?;
+        let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
         let handle = self.model_handle(&model)?;
-        let ctx = self.substrate.create_context(handle, n_ctx).map_err(sub)?;
+        let ctx = self
+            .substrate
+            .create_context_with(handle, n_ctx, kv)
+            .map_err(sub)?;
         self.record_context_measurement(id, ctx)?;
         Ok(ctx)
     }
 
-    fn agent_model_and_window(&self, id: &str) -> Result<(String, u32), PagerError> {
+    fn agent_model_and_window(&self, id: &str) -> Result<(String, u32, KvCacheType), PagerError> {
         let a = self
             .table
             .get(id)
             .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?;
-        Ok((a.model.clone(), a.window.tokens))
+        Ok((a.model.clone(), a.window.tokens, a.kv_cache))
     }
 
     /// The model's substrate handle, loading its weights on demand and

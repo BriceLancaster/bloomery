@@ -49,6 +49,10 @@ pub struct Agent {
     /// decision — placement, eviction sufficiency, the time-sharing
     /// tiebreak — reads this field, never `kv_bytes`.
     pub reserved_bytes: u64,
+    /// What this agent's KV cache is stored as. Fixed at creation: the
+    /// window and `kv_bytes` were computed at this element size, and a saved
+    /// image only restores into a cache of the same type.
+    pub kv_cache: bloomery_substrate::KvCacheType,
     pub state: AgentState,
 }
 

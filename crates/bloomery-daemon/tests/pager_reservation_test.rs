@@ -138,6 +138,7 @@ fn a_second_agents_reservation_not_just_its_kv_is_what_refuses_it() {
             free,
             reclaimable,
             max_placeable_tokens,
+            ..
         }) => {
             assert_eq!(
                 needed, a2_reserved,
@@ -494,6 +495,7 @@ fn a_sibling_blind_automatic_window_still_refuses_item_7_third_half() {
             free,
             reclaimable,
             max_placeable_tokens,
+            ..
         }) => {
             assert_eq!(
                 needed, a2_reserved,

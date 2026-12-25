@@ -384,3 +384,22 @@ fn a_remainder_truncates_down_never_up() {
         "1000 B of remainder must not buy a 101st token"
     );
 }
+
+/// q8_0 is 34 bytes per 32 elements: the qwen shape's 57_344 B/token f16
+/// cache (28 layers × 4 heads × 128 × 2 × 2) is 30_464 B/token at q8_0.
+#[test]
+fn q8_0_kv_is_seventeen_thirty_seconds_of_f16() {
+    use bloomery_core::geometry::q8_0_kv_per_token;
+    assert_eq!(q8_0_kv_per_token(57_344), 30_464);
+    assert_eq!(q8_0_kv_per_token(0), 0);
+}
+
+/// A figure that does not divide evenly rounds up, never down: charging a
+/// byte too few per token is the OOM direction.
+#[test]
+fn q8_0_kv_rounds_up() {
+    use bloomery_core::geometry::q8_0_kv_per_token;
+    // 33 × 17 / 32 = 17.53…
+    assert_eq!(q8_0_kv_per_token(33), 18);
+    assert_eq!(q8_0_kv_per_token(u64::MAX), u64::MAX.div_ceil(32));
+}

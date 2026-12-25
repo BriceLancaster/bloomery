@@ -54,7 +54,9 @@
 use std::path::Path;
 
 use bloomery_substrate::llama::LlamaSubstrate;
-use bloomery_substrate::{ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use bloomery_substrate::{
+    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
+};
 
 /// See the module doc for the full soundness argument behind this type's
 /// `Send` impl.
@@ -91,6 +93,19 @@ impl Substrate for SendLlama {
 
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
         self.0.create_context(m, n_ctx)
+    }
+
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        self.0.create_context_with(m, n_ctx, kv)
+    }
+
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        self.0.supports_kv_cache_type(kv)
     }
 
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {

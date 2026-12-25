@@ -196,7 +196,8 @@ fn status<S: Substrate>(pager: &Mutex<Pager<S>>, memory: Option<&MemoryContext>)
 /// | `UnknownModel` / `UnknownAgent` | 404 | `{error, model\|agent}` |
 /// | `Unprofiled` | 422 | `{error, model}` |
 /// | `DriftBlocked` | 422 | `{error, model, reference}` |
-/// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens}` |
+/// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens, max_placeable_tokens_q8_0}` |
+/// | `KvCacheUnavailable` | 422 | `{error, model, kv_cache, reason}` |
 /// | `PromptTooLarge` | 413 | `{error, needed_tokens, window_tokens}` |
 /// | `Budget` | 402 | `{error, remaining, requested}` |
 /// | `Contract` | 502 | `{error, kind, detail}` |
@@ -215,6 +216,7 @@ fn map_error(e: &PagerError) -> ApiResult {
             free,
             reclaimable,
             max_placeable_tokens,
+            max_placeable_tokens_q8_0,
         } => (
             409,
             json!({
@@ -227,6 +229,23 @@ fn map_error(e: &PagerError) -> ApiResult {
                 // forgot to read it. `null` says "we did not compute one",
                 // which is a different fact from `0` ("nothing fits").
                 "max_placeable_tokens": max_placeable_tokens,
+                // The same advice for a q8_0 KV cache: `null` unless this
+                // agent is f16 and its model allows q8_0. Re-asking with
+                // `kv_cache: "q8_0"` and this `window_cap` places.
+                "max_placeable_tokens_q8_0": max_placeable_tokens_q8_0,
+            }),
+        ),
+        PagerError::KvCacheUnavailable {
+            model,
+            kv_cache,
+            reason,
+        } => (
+            422,
+            json!({
+                "error": "kv_cache_unavailable",
+                "model": model,
+                "kv_cache": kv_cache,
+                "reason": reason,
             }),
         ),
         PagerError::PromptTooLarge {

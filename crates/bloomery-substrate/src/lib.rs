@@ -65,6 +65,41 @@ pub const WINDOW_EXCEEDED: &str = "exceed the window";
 /// instead of treated as a hard substrate fault.
 pub const SESSION_GONE: &str = "session gone";
 
+/// The element type a context's KV cache is stored in.
+///
+/// `F16` is what every bloomery context used before this type existed and
+/// is still the default. `Q8_0` stores K and V in llama.cpp's 8-bit blocks
+/// (32 elements in 34 bytes), roughly halving the cache. Quality is a
+/// per-model question assay has to answer, so the daemon only offers it for
+/// a model whose config allows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum KvCacheType {
+    #[default]
+    F16,
+    Q8_0,
+}
+
+impl KvCacheType {
+    /// The stable spelling used in config, the API and the journal.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            KvCacheType::F16 => "f16",
+            KvCacheType::Q8_0 => "q8_0",
+        }
+    }
+
+    /// Parses `"f16"` or `"q8_0"`; anything else is named back.
+    pub fn parse(raw: &str) -> Result<KvCacheType, String> {
+        match raw {
+            "f16" => Ok(KvCacheType::F16),
+            "q8_0" => Ok(KvCacheType::Q8_0),
+            other => Err(format!(
+                "invalid kv cache type {other:?}: valid values are \"f16\", \"q8_0\""
+            )),
+        }
+    }
+}
+
 /// Opaque handle to a loaded model, minted by [`Substrate::load_model`].
 pub type ModelHandle = u64;
 
@@ -119,6 +154,31 @@ pub trait Substrate {
     fn unload_model(&mut self, m: ModelHandle) -> Result<(), SubstrateError>;
 
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError>;
+
+    /// [`Self::create_context`] with the KV cache stored as `kv`.
+    ///
+    /// The default only knows f16 — what `create_context` has always built —
+    /// and refuses anything else by name rather than quietly building an f16
+    /// cache the pager would then mis-charge.
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        match kv {
+            KvCacheType::F16 => self.create_context(m, n_ctx),
+            other => Err(SubstrateError::Context(format!(
+                "this substrate cannot store a {} KV cache",
+                other.as_str()
+            ))),
+        }
+    }
+
+    /// Whether [`Self::create_context_with`] can build a `kv` cache.
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        kv == KvCacheType::F16
+    }
 
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError>;
 

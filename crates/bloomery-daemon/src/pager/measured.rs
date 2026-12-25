@@ -36,28 +36,34 @@
 
 use std::collections::BTreeMap;
 
-use bloomery_substrate::{CtxHandle, Substrate};
+use bloomery_substrate::{CtxHandle, KvCacheType, Substrate};
 
 use super::journal as jrnl;
 use super::{ModelEntry, Pager, PagerError};
 
-/// Per-model measured charges beyond the KV cache, keyed by window tokens.
-pub(super) type MeasuredExtra = BTreeMap<u32, u64>;
+/// Per-model measured charges beyond the KV cache, keyed by KV element type
+/// and window tokens. The type is part of the key because llama.cpp's
+/// compute buffers differ between an f16 and a quantized cache.
+pub(super) type MeasuredExtra = BTreeMap<(KvCacheType, u32), u64>;
 
 impl ModelEntry {
     /// The per-context charge beyond the KV cache for a `window`-token
     /// context, by the module doc's three rules. `configured` is the
     /// fallback (`ctx_overhead_mib` plus this model's recurrent state).
-    pub(super) fn ctx_extra_bytes(&self, window: u32, configured: u64) -> u64 {
-        if let Some(&exact) = self.measured_extra.get(&window) {
+    pub(super) fn ctx_extra_bytes(&self, kv: KvCacheType, window: u32, configured: u64) -> u64 {
+        if let Some(&exact) = self.measured_extra.get(&(kv, window)) {
             return exact;
         }
-        if let Some((_, &upper)) = self.measured_extra.range(window..).next() {
+        if let Some((_, &upper)) = self
+            .measured_extra
+            .range((kv, window)..=(kv, u32::MAX))
+            .next()
+        {
             return upper;
         }
         let lower = self
             .measured_extra
-            .range(..window)
+            .range((kv, 0)..(kv, window))
             .next_back()
             .map_or(0, |(_, &bytes)| bytes);
         configured.max(lower)
@@ -77,11 +83,11 @@ impl<S: Substrate> Pager<S> {
 
     /// The charge beyond the KV cache a `window`-token context of `model`
     /// is planned against — measured where possible (module doc).
-    pub(crate) fn ctx_extra_bytes(&self, model: &str, window: u32) -> u64 {
+    pub(crate) fn ctx_extra_bytes(&self, model: &str, kv: KvCacheType, window: u32) -> u64 {
         let configured = self.configured_ctx_extra(model);
         self.models
             .get(model)
-            .map_or(configured, |e| e.ctx_extra_bytes(window, configured))
+            .map_or(configured, |e| e.ctx_extra_bytes(kv, window, configured))
     }
 
     /// Re-derives a non-resident agent's reservation from the newest
@@ -98,7 +104,7 @@ impl<S: Substrate> Pager<S> {
         if matches!(agent.state, crate::agents::AgentState::Resident { .. }) {
             return;
         }
-        let extra = self.ctx_extra_bytes(&agent.model, agent.window.tokens);
+        let extra = self.ctx_extra_bytes(&agent.model, agent.kv_cache, agent.window.tokens);
         let reserved = agent.kv_bytes.saturating_add(extra);
         if let Some(agent) = self.table.get_mut(id) {
             agent.reserved_bytes = reserved;
@@ -125,13 +131,14 @@ impl<S: Substrate> Pager<S> {
         let reserved_before = agent.reserved_bytes;
         let kv_bytes = agent.kv_bytes;
         let window = agent.window.tokens;
+        let kv = agent.kv_cache;
         let model = agent.model.clone();
         let reserved = measured.max(kv_bytes);
         agent.reserved_bytes = reserved;
         if let Some(entry) = self.models.get_mut(&model) {
             entry
                 .measured_extra
-                .insert(window, reserved.saturating_sub(kv_bytes));
+                .insert((kv, window), reserved.saturating_sub(kv_bytes));
         }
         jrnl::reservation_measured(
             &mut self.journal,

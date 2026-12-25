@@ -44,7 +44,7 @@ use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
 use bloomery_substrate::contract::{enforce_contract, ContractViolation, VerifiedReply};
-use bloomery_substrate::{ChatTurn, ModelHandle, Substrate};
+use bloomery_substrate::{ChatTurn, KvCacheType, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
 use crate::{config::EnvelopeLens, task::ExecBounds};
@@ -193,6 +193,14 @@ struct ModelEntry {
     /// measures creates a context; a fresh registration starts empty, since
     /// new weights can mean new buffers.
     measured_extra: measured::MeasuredExtra,
+    /// The KV element type an agent on this model gets when it names none
+    /// (`Pager::set_model_kv_cache`). `F16` by default, today's behavior.
+    kv_cache_default: KvCacheType,
+    /// Whether an agent may ask for a `q8_0` cache on this model, and
+    /// whether a refusal advises one. Off by default: quantized KV changes
+    /// what the model computes, so it waits on the operator's word that
+    /// assay found the quality acceptable.
+    q8_0_allowed: bool,
 }
 
 pub struct Pager<S: Substrate> {
@@ -603,6 +611,8 @@ impl<S: Substrate> Pager<S> {
                 envelope: EnvelopeLens::V1,
                 kv_per_token_bytes: None,
                 measured_extra: measured::MeasuredExtra::new(),
+                kv_cache_default: KvCacheType::F16,
+                q8_0_allowed: false,
             },
         );
         Ok(())
@@ -631,13 +641,55 @@ impl<S: Substrate> Pager<S> {
         window_cap: Option<u32>,
         budget_tokens: u64,
     ) -> Result<AgentInfo, PagerError> {
+        self.create_agent_with_kv(model, priority, window_cap, budget_tokens, None)
+    }
+
+    /// [`Pager::create_agent`] with an explicit KV element type. `None` is
+    /// the model's configured default (`f16` unless the operator said
+    /// otherwise). `q8_0` is refused as [`PagerError::KvCacheUnavailable`]
+    /// unless the model allows it and the substrate can build it; the window
+    /// is then computed at q8_0's bytes per token, which is what makes a
+    /// refusal's `max_placeable_tokens_q8_0` advice something a caller can
+    /// re-ask with.
+    pub fn create_agent_with_kv(
+        &mut self,
+        model: &str,
+        priority: u8,
+        window_cap: Option<u32>,
+        budget_tokens: u64,
+        kv_cache: Option<KvCacheType>,
+    ) -> Result<AgentInfo, PagerError> {
+        let kv = {
+            let entry = self
+                .models
+                .get(model)
+                .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?;
+            let kv = kv_cache.unwrap_or(entry.kv_cache_default);
+            if kv == KvCacheType::Q8_0 && !entry.q8_0_allowed {
+                return Err(PagerError::KvCacheUnavailable {
+                    model: model.to_string(),
+                    kv_cache: kv.as_str().to_string(),
+                    reason: "this model's config does not allow a q8_0 KV cache \
+                             (allow_q8_0_kv)"
+                        .to_string(),
+                });
+            }
+            if !self.substrate.supports_kv_cache_type(kv) {
+                return Err(PagerError::KvCacheUnavailable {
+                    model: model.to_string(),
+                    kv_cache: kv.as_str().to_string(),
+                    reason: "the substrate cannot build this KV cache type".to_string(),
+                });
+            }
+            kv
+        };
         let (kv_per_token, training_ctx, weights_bytes, measured_ceiling) = {
             let entry = self
                 .models
                 .get(model)
                 .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?;
             (
-                entry.effective_kv_per_token(), // Part B, spec §10 addendum: see `pager::tuning`
+                entry.kv_per_token_for(kv), // Part B, spec §10 addendum: see `pager::tuning`
                 entry.meta.training_ctx,
                 entry.effective_weights_bytes(), // Task 3: see `pager::tuning`
                 // The anti-ratchet rule, in one expression: a self-probe
@@ -669,7 +721,7 @@ impl<S: Substrate> Pager<S> {
             weights_bytes,
             free_vram_bytes,
             overhead_bytes: self.overhead_bytes,
-            ctx_overhead_bytes: self.ctx_extra_bytes(model, largest_window),
+            ctx_overhead_bytes: self.ctx_extra_bytes(model, kv, largest_window),
             user_cap: window_cap,
             measured_ceiling,
         });
@@ -690,15 +742,17 @@ impl<S: Substrate> Pager<S> {
             id: id.clone(),
             window_tokens: window.tokens,
             bound_by: bound_by.to_string(),
+            kv_cache: kv.as_str(),
         };
         // The KV cache alone (`reserved_bytes` below is what residency plans against).
-        let kv_bytes = self.kv_reservation_bytes(model, window.tokens);
+        let kv_bytes = self.kv_reservation_bytes(model, kv, window.tokens);
         self.table.insert(Agent {
             id,
             model: model.to_string(),
             priority,
             kv_bytes,
-            reserved_bytes: kv_bytes.saturating_add(self.ctx_extra_bytes(model, window.tokens)),
+            reserved_bytes: kv_bytes.saturating_add(self.ctx_extra_bytes(model, kv, window.tokens)),
+            kv_cache: kv,
             window,
             budget: Budget::new(budget_tokens),
             state: AgentState::Fresh,

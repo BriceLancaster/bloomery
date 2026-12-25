@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use crate::{ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError};
 
 /// A scripted, in-process [`Substrate`] implementation.
 ///
@@ -51,6 +51,11 @@ pub struct FakeSubstrate {
     ctx_device_bytes: HashMap<CtxHandle, u64>,
     /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
     create_n_ctx: Vec<u32>,
+    /// The KV type of every context created, in call order.
+    create_kv: Vec<KvCacheType>,
+    /// Whether [`Substrate::create_context_with`] accepts `Q8_0`. Off by
+    /// default, like the trait's own default.
+    quantized_kv: bool,
 }
 
 impl FakeSubstrate {
@@ -69,7 +74,19 @@ impl FakeSubstrate {
             next_ctx_device_bytes: None,
             ctx_device_bytes: HashMap::new(),
             create_n_ctx: Vec::new(),
+            create_kv: Vec::new(),
+            quantized_kv: false,
         }
+    }
+
+    /// Lets this fake build `Q8_0` KV caches, the way the llama backend can.
+    pub fn allow_quantized_kv(&mut self, allow: bool) {
+        self.quantized_kv = allow;
+    }
+
+    /// The KV type of every context created, in call order.
+    pub fn create_kv(&self) -> &[KvCacheType] {
+        &self.create_kv
     }
 
     /// Makes every context created after this call report `bytes` as its
@@ -157,6 +174,25 @@ impl Substrate for FakeSubstrate {
     }
 
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+        self.create_context_with(m, n_ctx, KvCacheType::F16)
+    }
+
+    fn supports_kv_cache_type(&self, kv: KvCacheType) -> bool {
+        kv == KvCacheType::F16 || self.quantized_kv
+    }
+
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
+        if !self.supports_kv_cache_type(kv) {
+            return Err(SubstrateError::Context(format!(
+                "this substrate cannot store a {} KV cache",
+                kv.as_str()
+            )));
+        }
         if !self.models.contains(&m) {
             return Err(SubstrateError::Context(format!("unknown model handle {m}")));
         }
@@ -164,6 +200,7 @@ impl Substrate for FakeSubstrate {
         let handle = self.next_ctx_handle;
         self.log(format!("create_context:c{handle}"));
         self.create_n_ctx.push(n_ctx);
+        self.create_kv.push(kv);
         if let Some(bytes) = self.next_ctx_device_bytes {
             self.ctx_device_bytes.insert(handle, bytes);
         }

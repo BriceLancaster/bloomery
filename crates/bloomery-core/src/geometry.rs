@@ -52,6 +52,26 @@ pub fn kv_bytes_per_token(m: &GgufMeta) -> u64 {
         * F16_BYTES
 }
 
+/// q8_0 stores 32 elements in one 34-byte block (32 int8 values plus an f16
+/// scale): 17 bytes for every 16 an f16 cache spends on those 32 elements'
+/// 64 bytes, i.e. 34/64 = 17/32 of the f16 size.
+const Q8_0_NUM: u64 = 17;
+const Q8_0_DEN: u64 = 32;
+
+/// The KV bytes per token a cache stored as q8_0 costs, given what the same
+/// cache costs at f16.
+///
+/// Scaling the f16 figure (rather than recomputing from the GGUF) means a
+/// declared `kv_per_token_bytes` override is scaled the same way, and the
+/// separate-widths (MLA) formula needs no second copy. Rounded **up**: a
+/// window law that under-charges by a byte a token is the OOM direction.
+///
+/// Exact whenever each K and V row is a whole number of 32-element blocks,
+/// which llama.cpp requires before it will build a q8_0 cache at all.
+pub fn q8_0_kv_per_token(f16_kv_per_token: u64) -> u64 {
+    f16_kv_per_token.saturating_mul(Q8_0_NUM).div_ceil(Q8_0_DEN)
+}
+
 /// Which term of the window law bound the final `usable_window` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum BoundBy {

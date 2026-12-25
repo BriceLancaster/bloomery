@@ -19,6 +19,9 @@ pub struct AgentInfo {
     pub id: String,
     pub window_tokens: u32,
     pub bound_by: String,
+    /// What the agent's KV cache is stored as (`"f16"` or `"q8_0"`): the
+    /// window above was computed at this element size.
+    pub kv_cache: &'static str,
 }
 
 /// A whole-pager snapshot: agents sorted by id, models sorted by name.
@@ -87,6 +90,8 @@ pub struct AgentStatus {
     /// plans against and reporting the bare KV here would be a number that
     /// looks like the accounting and is not.
     pub kv_bytes: u64,
+    /// `"f16"` or `"q8_0"` — see [`AgentInfo::kv_cache`].
+    pub kv_cache: &'static str,
     pub budget_granted: u64,
     pub budget_spent: u64,
 }
@@ -229,6 +234,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 bound_by: bound_by_str(a.window.bound_by),
                 vram_unmeasured: a.window.vram_unmeasured,
                 kv_bytes: a.reserved_bytes,
+                kv_cache: a.kv_cache.as_str(),
                 budget_granted: a.budget.granted(),
                 budget_spent: a.budget.spent(),
             })

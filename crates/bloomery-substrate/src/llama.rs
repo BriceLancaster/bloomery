@@ -36,7 +36,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
 
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType as LlamaKvType, LlamaContextParams};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -48,7 +48,9 @@ use llama_cpp_2::{
     list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
 };
 
-use crate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH};
+use crate::{
+    CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH,
+};
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
 /// its own context, so per-context state is exactly sequence 0's state.
@@ -183,6 +185,24 @@ impl Substrate for LlamaSubstrate {
     /// refusal check reads the real window back from llama.cpp rather than
     /// trusting this argument.
     fn create_context(&mut self, m: ModelHandle, n_ctx: u32) -> Result<CtxHandle, SubstrateError> {
+        self.create_context_with(m, n_ctx, KvCacheType::F16)
+    }
+
+    /// llama.cpp stores K and V at `type_k` / `type_v`; both are set to the
+    /// same type. A quantized V cache needs flash attention, which
+    /// llama.cpp's default (`auto`) turns on where the backend supports it;
+    /// where it cannot, context creation fails and the error says so — it is
+    /// never silently rebuilt as f16.
+    fn supports_kv_cache_type(&self, _kv: KvCacheType) -> bool {
+        true
+    }
+
+    fn create_context_with(
+        &mut self,
+        m: ModelHandle,
+        n_ctx: u32,
+        kv: KvCacheType,
+    ) -> Result<CtxHandle, SubstrateError> {
         let n_ctx = NonZeroU32::new(n_ctx)
             .ok_or_else(|| SubstrateError::Context("n_ctx must be non-zero".to_string()))?;
         let handle = self.mint();
@@ -193,7 +213,14 @@ impl Substrate for LlamaSubstrate {
             .models
             .get_mut(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
-        let params = LlamaContextParams::default().with_n_ctx(Some(n_ctx));
+        let element = match kv {
+            KvCacheType::F16 => LlamaKvType::F16,
+            KvCacheType::Q8_0 => LlamaKvType::Q8_0,
+        };
+        let params = LlamaContextParams::default()
+            .with_n_ctx(Some(n_ctx))
+            .with_type_k(element)
+            .with_type_v(element);
         // Measured, not configured: the device's own free-memory reading on
         // either side of the allocation. llama.cpp allocates the KV cache and
         // reserves the compute buffers inside `new_context`, so the drop is
@@ -203,9 +230,12 @@ impl Substrate for LlamaSubstrate {
         // wrong way is discarded rather than trusted.
         let before = gpu_free_bytes();
         arena.with_dependent_mut(|model, contexts| {
-            let ctx = model
-                .new_context(backend, params)
-                .map_err(|e| SubstrateError::Context(format!("model {m}, n_ctx {n_ctx}: {e}")))?;
+            let ctx = model.new_context(backend, params).map_err(|e| {
+                SubstrateError::Context(format!(
+                    "model {m}, n_ctx {n_ctx}, kv {}: {e}",
+                    kv.as_str()
+                ))
+            })?;
             contexts.insert(handle, ctx);
             Ok::<(), SubstrateError>(())
         })?;

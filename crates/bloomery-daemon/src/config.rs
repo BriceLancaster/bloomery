@@ -222,6 +222,19 @@ pub enum ModelSpec {
         /// so bloomery owns suspend and resume.
         #[serde(default)]
         conversation_cache_mib: Option<u64>,
+        /// The KV cache element type an agent on this (llama.cpp) model gets
+        /// when it names none: `"f16"` (absent: today's behavior) or
+        /// `"q8_0"`. Validated by [`load_config`] through
+        /// [`ModelSpec::kv_cache_type`].
+        #[serde(default)]
+        kv_cache: Option<String>,
+        /// Whether agents may ask for a `q8_0` KV cache on this model, and
+        /// whether a 409 refusal advises the window available at q8_0.
+        /// Explicit opt-in, never inferred: quantized KV changes the model's
+        /// arithmetic, so the operator turns it on once assay says the
+        /// quality holds. `kv_cache = "q8_0"` implies it.
+        #[serde(default)]
+        allow_q8_0_kv: bool,
     },
 }
 
@@ -231,6 +244,28 @@ impl ModelSpec {
         match self {
             Self::Path(p) => p,
             Self::Tuned { path, .. } => path,
+        }
+    }
+
+    /// The model's default KV cache element type (`kv_cache`), validated:
+    /// absent (or the bare-path shape) is f16, an unknown spelling is a named
+    /// config error.
+    pub fn kv_cache_type(&self) -> Result<bloomery_substrate::KvCacheType, String> {
+        match self {
+            Self::Tuned {
+                kv_cache: Some(raw),
+                ..
+            } => bloomery_substrate::KvCacheType::parse(raw),
+            _ => Ok(bloomery_substrate::KvCacheType::F16),
+        }
+    }
+
+    /// Whether agents may ask for a q8_0 KV cache on this model
+    /// (`allow_q8_0_kv`). The bare-path shape is `false`.
+    pub fn allow_q8_0_kv(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Tuned { allow_q8_0_kv, .. } => *allow_q8_0_kv,
         }
     }
 
@@ -732,6 +767,8 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     // use.
     for (name, spec) in &config.models {
         spec.envelope_lens()
+            .map_err(|e| format!("model {name}: {e}"))?;
+        spec.kv_cache_type()
             .map_err(|e| format!("model {name}: {e}"))?;
     }
     Ok(config)

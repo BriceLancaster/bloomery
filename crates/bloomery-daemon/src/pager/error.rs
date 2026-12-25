@@ -43,6 +43,20 @@ pub enum PagerError {
         /// is 0 and no VRAM-bound window exists. Never a confident zero for
         /// a number nobody computed.
         max_placeable_tokens: Option<u32>,
+        /// The same advice for a q8_0 KV cache, offered only when this agent
+        /// is f16, its model allows q8_0 and the substrate can build it —
+        /// `None` otherwise, and `None` exactly when `max_placeable_tokens`
+        /// is for the same reasons. A q8_0 token costs 34/64 of an f16 one,
+        /// so this is often the larger window: re-asking with
+        /// `kv_cache = "q8_0"` and this `window_cap` places.
+        max_placeable_tokens_q8_0: Option<u32>,
+    },
+    /// The agent asked for a KV element type its model or substrate cannot
+    /// give it. The request is at fault, not the daemon.
+    KvCacheUnavailable {
+        model: String,
+        kv_cache: String,
+        reason: String,
     },
     PromptTooLarge {
         needed_tokens: u64,
@@ -73,6 +87,7 @@ impl std::fmt::Display for PagerError {
                 free,
                 reclaimable,
                 max_placeable_tokens,
+                max_placeable_tokens_q8_0,
             } => {
                 write!(
                     f,
@@ -81,11 +96,19 @@ impl std::fmt::Display for PagerError {
                 // Omitted rather than rendered as "none": a caller reading
                 // this line should see advice or nothing, never a word it has
                 // to interpret as an absent number.
-                match max_placeable_tokens {
-                    Some(tokens) => write!(f, "; largest placeable window {tokens} tokens"),
+                if let Some(tokens) = max_placeable_tokens {
+                    write!(f, "; largest placeable window {tokens} tokens")?;
+                }
+                match max_placeable_tokens_q8_0 {
+                    Some(tokens) => write!(f, " ({tokens} with a q8_0 KV cache)"),
                     None => Ok(()),
                 }
             }
+            PagerError::KvCacheUnavailable {
+                model,
+                kv_cache,
+                reason,
+            } => write!(f, "model {model} cannot use a {kv_cache} KV cache: {reason}"),
             PagerError::PromptTooLarge {
                 needed_tokens,
                 window_tokens,

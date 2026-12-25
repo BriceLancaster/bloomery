@@ -79,7 +79,12 @@ semantic store, appliance boot) is not built. See
   is a model's weights or a resident sibling, not the context size. `null`
   means no window is advisable at all (an unmeasured VRAM budget makes the
   refusal residency-count-shaped rather than byte-shaped), never a confident
-  zero for a number nobody computed.
+  zero for a number nobody computed. On a llama.cpp model whose config sets
+  `allow_q8_0_kv = true`, the `409` for an f16 agent also carries
+  `max_placeable_tokens_q8_0`, the same advice for a q8_0 KV cache (34 bytes
+  per 32 elements, about half of f16), and `POST /agents` takes
+  `"kv_cache": "q8_0"` so the caller can re-ask with it. A model that does not
+  allow q8_0 answers such a request with `422 kv_cache_unavailable`.
 * **Boot-time POST.** The daemon probes *itself* with [assay](https://github.com/bricelancasterwcp-sudo/assay)
   and attaches the resulting capability profile, so admission can be gated on a
   measured verdict rather than a promise.
@@ -500,6 +505,10 @@ run_timeout_secs = 120             # task loop: wall-clock cap on a `run` step's
 path = "/mnt/extra/ollama-models/blobs/sha256-f5f1dd89…"
 n_gpu_layers = 28          # optional; omitted = full offload
 weights_vram_mib = 11264   # optional; omitted = charge full weights
+allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,
+                           # and 409s advise the q8_0 window. Measure the
+                           # quality with assay before turning it on.
+kv_cache = "f16"           # optional; "q8_0" makes q8_0 the default
 
 # Native Basalt pack. Build with `--features basalt`. The pager loads the
 # pack, pages KV through `/v1/native/sessions`, and charges VRAM from
