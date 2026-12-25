@@ -85,6 +85,12 @@ semantic store, appliance boot) is not built. See
   per 32 elements, about half of f16), and `POST /agents` takes
   `"kv_cache": "q8_0"` so the caller can re-ask with it. A model that does not
   allow q8_0 answers such a request with `422 kv_cache_unavailable`.
+* **A refusal says when waiting would work.** The `409` also carries
+  `retry_after_ms`, and a `Retry-After` header in whole seconds, when the
+  pager's own rules will free room for the same window by themselves: the
+  equal-priority time-share's quantum still to run, or a held agent's hold
+  still to lapse. `null` means waiting alone will not help. `/v1` sends the
+  same `Retry-After` on its `503 residency_refused`.
 * **Boot-time POST.** The daemon probes *itself* with [assay](https://github.com/bricelancasterwcp-sudo/assay)
   and attaches the resulting capability profile, so admission can be gated on a
   measured verdict rather than a promise.
@@ -288,7 +294,16 @@ Limits after Phase 2a, all known and none hidden:
   not survive two. Phase 2b/2c P3's task loop makes this coarser still: a
   running task holds that same lock for its *whole* duration (see "Task loop"
   above), so a long `run` step can block every other agent's inference for up
-  to `run_timeout_secs`, not just its own task's.
+  to `run_timeout_secs`, not just its own task's. `GET /status` does not wait
+  on it: while the lock is held it answers from the last snapshot the pager
+  published (before paging an agent in, before and after each generation),
+  marked `"stale": true` with `snapshot_age_ms` and `busy_with`. A fresh
+  answer says `"stale": false`.
+* **`/v1` recomputes the conversation.** A `/v1` request carries the whole
+  conversation and, without an `X-Bloomery-Agent` header, gets a fresh agent,
+  so every turn re-reads all of it: kvpress measured one session growing to
+  8k tokens at 130 s on `/v1` against 33 s on the native API, where an agent
+  keeps its KV and each infer adds only the new turn.
 * **`/v1` streaming is buffered.** `stream: true` returns real SSE framing, but
   the whole completion is generated first and then written. The shape is
   compatible, the latency benefit is not there.
@@ -322,8 +337,15 @@ Limits after Phase 2a, all known and none hidden:
 * **Localhost only, no auth, no read timeout.** It binds `127.0.0.1` and
   nothing else, and a client that opens a socket and stops talking stalls the
   worker that accepted it. Both are fine on loopback and unacceptable off it.
-* **`vulkan` was the offload path used for the G2 run**; the CUDA path is not
-  exercised by any committed evidence.
+* **`vulkan` was the offload path used for the G2 run.** CUDA has one
+  committed run, the Dec 22, 2026 admission check on an RTX 5080
+  ([evidence](docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md)),
+  built with `--features llama,cuda`. That run kept the weights and KV cache
+  on the CPU (`n_gpu_layers = 0`) and exercised admission and external-growth
+  accounting with only the CUDA compute buffer on the GPU, so CUDA offload of
+  layers and KV is still unexercised. It also found two open issues: about
+  14 MiB of leftover growth, and a CUDA compute-buffer out-of-memory after
+  admission for windows of 512 tokens and up when `overhead_mib = 0`.
 
 ### Action codec (Phase 2b P1)
 
@@ -556,6 +578,8 @@ python = "python3"
 
 ```bash
 cargo build --release --features llama,vulkan -p bloomery-daemon
+# or, on NVIDIA with the CUDA toolkit installed:
+cargo build --release --features llama,cuda -p bloomery-daemon
 cargo build --release --features basalt -p bloomery-daemon
 target/release/bloomery-daemon --config bloomery.toml
 
