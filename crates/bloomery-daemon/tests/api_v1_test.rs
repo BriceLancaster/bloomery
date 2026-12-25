@@ -722,6 +722,51 @@ fn v1_chat_completions_strips_a_reply_that_is_only_the_bot_marker() {
     assert_eq!(content, "");
 }
 
+/// Live native `/v1` on Qwen4-35B-A3B leaked role markers preceded by a
+/// space, including `"1. dog\n2. cat bot:\n1. fish\n2. hamster."`.
+/// Newline-only matching misses those boundaries.
+#[test]
+fn v1_chat_completions_strips_a_space_prefixed_bot_role_marker() {
+    let content = v1_scripted_content("1. dog\n2. cat bot:\n1. fish\n2. hamster.");
+    assert_eq!(content, "1. dog\n2. cat");
+}
+
+#[test]
+fn v1_chat_completions_strips_space_prefixed_bot_and_user_markers() {
+    let content = v1_scripted_content(
+        "1. dog\n2. cat bot: 1. dog\n2. cat user: Name two pets as a bulleted list.",
+    );
+    assert_eq!(content, "1. dog\n2. cat");
+}
+
+#[test]
+fn v1_chat_completions_strips_a_newline_then_space_user_marker() {
+    let content = v1_scripted_content("你好！\n user: Say hello in one short sentence.");
+    assert_eq!(content, "你好！");
+}
+
+#[test]
+fn v1_chat_completions_strips_endoftext_from_the_reply() {
+    let content = v1_scripted_content("1. dog\n2. cat bot:\n1. cat\n2. fish.<|endoftext|>");
+    assert_eq!(content, "1. dog\n2. cat");
+}
+
+#[test]
+fn v1_chat_completions_does_not_truncate_subsystem_or_super_user_colons() {
+    assert_eq!(
+        v1_scripted_content("restart the subsystem: ok"),
+        "restart the subsystem: ok"
+    );
+    assert_eq!(
+        v1_scripted_content("contact super_user: now"),
+        "contact super_user: now"
+    );
+    assert_eq!(
+        v1_scripted_content("a nonassistant: role"),
+        "a nonassistant: role"
+    );
+}
+
 fn v1_scripted_content(text: &str) -> String {
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::pager::Pager;

@@ -123,9 +123,11 @@ semantic store, appliance boot) is not built. See
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
   accepts a non-negative `temperature` (decoding stays greedy, which is
   what lets assay's pinned `0.2` probe this endpoint) and stops at the
-  fallback template's role boundaries (`\nuser:`, `\nassistant:`,
-  `\nsystem:`, `\nbot:`) when the caller does not pass `stop`, stripping
-  that boundary from the assistant reply. A `.basalt` pack can also sit
+  fallback template's role boundaries (`user:`, `assistant:`,
+  `system:`, `bot:` after a newline, other whitespace, or at the start
+  of the reply) when the caller does not pass `stop`, stripping that
+  boundary and leaked EOS tokens such as `<|endoftext|>` from the
+  assistant reply. A `.basalt` pack can also sit
   in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
   by the pager. Native inference waits on the GPU-swap lock, and
