@@ -70,9 +70,18 @@ use crate::pager::{Pager, PagerError};
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
 /// Default `/v1` stop when the caller does not pass `stop`. The fallback
-/// template starts the next turn with this marker, so generation must end
-/// there instead of echoing another `user:` / `assistant:` pair.
+/// template starts the next turn with `\nuser:`, so generation ends there
+/// instead of echoing another `user:` / `assistant:` pair. The substrate
+/// takes one stop string; other role markers (`\nbot:`, `\nassistant:`,
+/// `\nsystem:`) are stripped from the returned content after infer.
 const DEFAULT_CHAT_STOP: &str = "\nuser:";
+
+/// Role names the fallback template writes as `{role}: `. A completion
+/// that continues into another turn can emit any of these, including
+/// `bot:` from models trained on that spelling. Matching is newline-
+/// prefixed, or a reply that is only the marker, so a legitimate
+/// substring such as `robot:` is left alone.
+const CHAT_ROLE_MARKERS: &[&str] = &["user:", "assistant:", "system:", "bot:"];
 
 /// The wire's terminal SSE event, verbatim (D3): a bare `data: [DONE]`
 /// line, blank-line terminated like every other SSE event.
@@ -205,13 +214,17 @@ fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
         ));
     }
 
-    // --- sampling: the substrate samples with `LlamaSampler::greedy()`, so
-    // --- only the values that *describe* greedy decoding can be accepted.
-    if req.temperature.is_some_and(|t| t != 0.0) {
+    // --- sampling: every substrate behind this shim decodes greedily
+    // --- (llama.cpp uses `LlamaSampler::greedy()`; Basalt native infer
+    // --- pins `temperature: 0`). Temperature is accepted anyway: assay
+    // --- 0.14 pins `0.2` on every probe call and has no CLI override, so
+    // --- refusing non-zero made boot POST fail with HTTP 400. The
+    // --- requested value is not applied. Negative temperature is not a
+    // --- sampler setting and is refused.
+    if req.temperature.is_some_and(|t| t < 0.0) {
         return Some(unsupported(
             "temperature",
-            "decoding is greedy; only `0` is honest here, and any other value would be \
-             ignored while the reply looked sampled",
+            "temperature must be >= 0; decoding is greedy and the requested value is not applied",
         ));
     }
     if req.top_p.is_some_and(|p| p != 1.0) {
@@ -439,8 +452,10 @@ fn chat_completions<S: Substrate>(
     }
 
     // Protocol §11: the `/v1` chat surface never passes the task-loop
-    // `</action>` stop. It does pass the fallback-template turn boundary so
-    // a completion cannot run on into another `user:` turn.
+    // `</action>` stop. It does pass the fallback-template `\nuser:`
+    // boundary so a completion cannot run on into another `user:` turn.
+    // Other role markers (`\nbot:` and friends) are stripped from the
+    // returned content after infer.
     let infer_result = p.infer(&agent_id, &prompt, max_tokens, Some(DEFAULT_CHAT_STOP));
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -479,7 +494,7 @@ fn chat_completions<S: Substrate>(
             let completion_id = format!("chatcmpl-{agent_id}-{created}");
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
             let headers = vec![("X-Bloomery-Template", "fallback".to_string())];
-            let content = strip_chat_stop(&reply.text, DEFAULT_CHAT_STOP);
+            let content = strip_chat_stops(&reply.text);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
@@ -544,12 +559,23 @@ fn fallback_prompt(messages: &[ChatMessage]) -> String {
 }
 
 /// Drop the default turn boundary, and anything the model wrote after it,
-/// from the assistant message. A reply that never hit the stop is unchanged.
-fn strip_chat_stop(text: &str, stop: &str) -> String {
-    match text.find(stop) {
-        Some(idx) => text[..idx].to_string(),
-        None => text.to_string(),
+/// from the assistant message. A reply that never hit a role marker is
+/// unchanged. Also drops a reply that is only a marker such as `bot:`.
+fn strip_chat_stops(text: &str) -> String {
+    if CHAT_ROLE_MARKERS
+        .iter()
+        .any(|marker| text.trim() == *marker)
+    {
+        return String::new();
     }
+    let mut cut = text.len();
+    for marker in CHAT_ROLE_MARKERS {
+        let needle = format!("\n{marker}");
+        if let Some(idx) = text.find(&needle) {
+            cut = cut.min(idx);
+        }
+    }
+    text[..cut].to_string()
 }
 
 /// Renders the buffered-SSE wire format D3 calls for: one delta chunk

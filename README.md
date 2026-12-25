@@ -121,9 +121,12 @@ semantic store, appliance boot) is not built. See
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
-  stops at the fallback template's `\nuser:` boundary when the caller does
-  not pass `stop`, and strips that boundary from the assistant reply. A
-  `.basalt` pack can also sit in `[models]` and load through the native
+  accepts a non-negative `temperature` (decoding stays greedy, which is
+  what lets assay's pinned `0.2` probe this endpoint) and stops at the
+  fallback template's role boundaries (`\nuser:`, `\nassistant:`,
+  `\nsystem:`, `\nbot:`) when the caller does not pass `stop`, stripping
+  that boundary from the assistant reply. A `.basalt` pack can also sit
+  in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
   by the pager. Native inference waits on the GPU-swap lock, and
   `GET /health` answers in native mode.
