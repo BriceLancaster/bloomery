@@ -85,6 +85,13 @@ pub struct Reply {
     pub duration_ms: u64,
 }
 
+/// One message of a chat request, as [`Substrate::render_chat`] takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTurn<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+}
+
 /// Errors a [`Substrate`] implementation can raise.
 #[derive(Debug)]
 pub enum SubstrateError {
@@ -92,6 +99,9 @@ pub enum SubstrateError {
     Context(String),
     Infer(String),
     State(String),
+    /// The model's chat template refused these messages, for example an
+    /// unknown role. The request is at fault, not the substrate.
+    Template(String),
 }
 
 /// The kernel/inference boundary.
@@ -131,6 +141,16 @@ pub trait Substrate {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<Reply, SubstrateError>;
+
+    /// Renders `turns` with the served model's own chat template, ready for
+    /// [`Self::infer`]. `Ok(None)` means this substrate has no template and
+    /// the caller must build a prompt itself.
+    ///
+    /// Control tokens written inside a message must come back as ordinary
+    /// text: a message must not be able to open a turn of its own.
+    fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+        Ok(None)
+    }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;
 

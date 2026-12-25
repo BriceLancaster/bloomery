@@ -8,18 +8,12 @@
 //! envelope here, same discipline as [`map_error`] in `api_native.rs`, just
 //! against OpenAI's shape instead of the native one.
 //!
-//! **Chat templating (D4):** the `Substrate` trait exposes no model-native
-//! chat template today — `FakeSubstrate` has none, and neither does the
-//! llama.cpp backend's current surface — so there is nothing to select
-//! between yet. Every request uses D4's documented fallback concatenation,
-//! `"{role}: {content}\n"` per message plus a trailing `"assistant: "`, and
-//! every response says so via `X-Bloomery-Template: fallback`. Model-native
-//! templates are a substrate capability for a later phase; when one lands,
-//! this is the one place that picks between `model` and `fallback`. Task
-//! 1's obligation to catch a template *failure* at apply time (not fetch
-//! time) is moot while the fallback concatenation cannot fail — string
-//! formatting has no error path — but it stays relevant the day a real,
-//! fallible template arrives here.
+//! **Chat templating (D4):** a substrate that can render the model's own
+//! chat template does so (`Substrate::render_chat`), and the response says
+//! `X-Bloomery-Template: model`. Every other request uses D4's documented
+//! fallback concatenation, `"{role}: {content}\n"` per message plus a
+//! trailing `"assistant:"`, and says `fallback`. A template that refuses the
+//! messages is a `400`, never a quiet switch to the fallback.
 //!
 //! **Streaming (D3):** `stream:true` gets real SSE wire format
 //! (`Content-Type: text/event-stream`, `data: ...` lines, terminal
@@ -58,7 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{ChatTurn, Substrate};
 
 use crate::api_native::lock_pager;
 use crate::chat_stops;
@@ -378,7 +372,15 @@ fn chat_completions<S: Substrate>(
         );
     }
 
-    let prompt = fallback_prompt(&req.messages);
+    let turns: Vec<ChatTurn<'_>> = req
+        .messages
+        .iter()
+        .map(|m| ChatTurn {
+            role: &m.role,
+            // Guaranteed a string: `reject_unsupported` refused any other shape.
+            content: m.content.as_ref().and_then(Value::as_str).unwrap_or(""),
+        })
+        .collect();
     let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
 
     let mut p = match lock_pager_v1(pager) {
@@ -439,16 +441,23 @@ fn chat_completions<S: Substrate>(
     }
 
     // Protocol §11: the `/v1` chat surface never passes the task-loop
-    // `</action>` stop. It does pass the fallback-template `\nuser:`
-    // boundary so a completion cannot run on into another `user:` turn.
-    // Other leaked turns and EOS special tokens are stripped from the
-    // returned content after infer; see `chat_stops`.
-    let infer_result = p.infer(
-        &agent_id,
-        &prompt,
-        max_tokens,
-        Some(chat_stops::DEFAULT_CHAT_STOP),
-    );
+    // `</action>` stop. A templated reply ends on the model's own
+    // end-of-turn token and takes no stop string. The fallback passes the
+    // `\nuser:` boundary so a completion cannot run on into another turn;
+    // other leaks are stripped after infer; see `chat_stops`.
+    let mut template = Template::Fallback;
+    let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
+        Some(prompt) => {
+            template = Template::Model;
+            p.infer(&agent_id, &prompt, max_tokens, None)
+        }
+        None => p.infer(
+            &agent_id,
+            &fallback_prompt(&turns),
+            max_tokens,
+            Some(chat_stops::DEFAULT_CHAT_STOP),
+        ),
+    });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
     // <term>)" parenthetical — looked up from the still-live agent, since
@@ -485,16 +494,8 @@ fn chat_completions<S: Substrate>(
             let created = unix_now();
             let completion_id = format!("chatcmpl-{agent_id}-{created}");
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
-            let headers = vec![("X-Bloomery-Template", "fallback".to_string())];
-            let turns: Vec<(&str, &str)> = req
-                .messages
-                .iter()
-                .map(|m| {
-                    let text = m.content.as_ref().and_then(Value::as_str).unwrap_or("");
-                    (m.role.as_str(), text)
-                })
-                .collect();
-            let content = chat_stops::strip_chat_stops(&reply.text, &turns);
+            let headers = vec![("X-Bloomery-Template", template.name().to_string())];
+            let content = template.clean_reply(&reply.text, &turns);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
@@ -541,20 +542,47 @@ fn chat_completions<S: Substrate>(
     }
 }
 
-/// D4's documented fallback template: `"{role}: {content}\n"` per message,
-/// plus a trailing `"assistant: "` to prompt the completion. See the module
-/// doc's "Chat templating" note for why every model uses this in Phase 1.
-fn fallback_prompt(messages: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for m in messages {
-        out.push_str(&m.role);
-        out.push_str(": ");
-        // Guaranteed a string: `reject_unsupported` refuses any other shape
-        // before a prompt is ever built.
-        out.push_str(m.content.as_ref().and_then(Value::as_str).unwrap_or(""));
-        out.push('\n');
+/// Which prompt format a request used, as `X-Bloomery-Template` names it.
+#[derive(Clone, Copy)]
+enum Template {
+    Model,
+    Fallback,
+}
+
+impl Template {
+    fn name(self) -> &'static str {
+        match self {
+            Template::Model => "model",
+            Template::Fallback => "fallback",
+        }
     }
-    out.push_str("assistant: ");
+
+    /// Drops what the format leaves around the answer: an end-of-turn token,
+    /// and for the fallback also leaked turns and the space after the colon.
+    fn clean_reply(self, text: &str, turns: &[ChatTurn<'_>]) -> String {
+        match self {
+            Template::Model => chat_stops::strip_eos(text).to_string(),
+            Template::Fallback => {
+                let pairs: Vec<_> = turns.iter().map(|t| (t.role, t.content)).collect();
+                let text = text.strip_prefix(' ').unwrap_or(text);
+                chat_stops::strip_chat_stops(text, &pairs)
+            }
+        }
+    }
+}
+
+/// D4's documented fallback template: `"{role}: {content}\n"` per message,
+/// plus a trailing `"assistant:"` to prompt the completion.
+///
+/// No space follows that colon. English words carry their own leading space
+/// as part of the token, so a prompt that already ends in one steers the
+/// model away from them: Qwen4 answered English prompts in Chinese.
+fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
+    let mut out = String::new();
+    for t in turns {
+        out.push_str(&format!("{}: {}\n", t.role, t.content));
+    }
+    out.push_str("assistant:");
     out
 }
 
@@ -671,6 +699,15 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 "contract_violation",
                 format!("substrate reply omitted token stats ({kind})"),
                 None,
+            ),
+        ),
+        PagerError::ChatTemplate(reason) => (
+            400,
+            error_envelope(
+                "invalid_request_error",
+                "chat_template_rejected",
+                format!("the model's chat template refused the messages: {reason}"),
+                Some("messages"),
             ),
         ),
         PagerError::Substrate(message) => (

@@ -53,6 +53,8 @@ pub enum PagerError {
         requested: u64,
     },
     Contract(String),
+    /// The model's chat template refused the request's messages.
+    ChatTemplate(String),
     Substrate(String),
 }
 
@@ -96,6 +98,7 @@ impl std::fmt::Display for PagerError {
                 requested,
             } => write!(f, "budget exhausted: {remaining} left, {requested} asked"),
             PagerError::Contract(m) => write!(f, "substrate contract violation: {m}"),
+            PagerError::ChatTemplate(m) => write!(f, "chat template refused the messages: {m}"),
             PagerError::Substrate(m) => write!(f, "substrate error: {m}"),
         }
     }
@@ -113,10 +116,14 @@ pub(crate) fn substrate_msg(e: &SubstrateError) -> String {
         SubstrateError::ModelLoad(m)
         | SubstrateError::Context(m)
         | SubstrateError::Infer(m)
-        | SubstrateError::State(m) => m.clone(),
+        | SubstrateError::State(m)
+        | SubstrateError::Template(m) => m.clone(),
     }
 }
 
 pub(crate) fn sub(e: SubstrateError) -> PagerError {
-    PagerError::Substrate(substrate_msg(&e))
+    match e {
+        SubstrateError::Template(m) => PagerError::ChatTemplate(m),
+        other => PagerError::Substrate(substrate_msg(&other)),
+    }
 }

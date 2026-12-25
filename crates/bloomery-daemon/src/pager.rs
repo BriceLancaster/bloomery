@@ -43,7 +43,7 @@ use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
 use bloomery_substrate::contract::{enforce_contract, ContractViolation, VerifiedReply};
-use bloomery_substrate::{ModelHandle, Substrate};
+use bloomery_substrate::{ChatTurn, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
 use crate::{config::EnvelopeLens, task::ExecBounds};
@@ -882,6 +882,12 @@ impl<S: Substrate> Pager<S> {
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
         Ok(verified)
+    }
+
+    /// Renders chat messages with the model's own template, or `None` when
+    /// the substrate has none. See [`Substrate::render_chat`].
+    pub fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, PagerError> {
+        self.substrate.render_chat(turns).map_err(sub)
     }
 
     /// Pages `id` out to NVMe: save its image, spill it, drop the context.

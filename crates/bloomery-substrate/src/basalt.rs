@@ -18,8 +18,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
 /// How the substrate reaches Basalt.
@@ -98,6 +98,11 @@ struct InferReply {
     text: String,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateReply {
+    prompt: String,
 }
 
 struct ModelSlot {
@@ -445,6 +450,29 @@ impl Substrate for BasaltSubstrate {
         })
     }
 
+    /// Thinking is off: a reasoning block would spend the caller's
+    /// `max_tokens` before the answer starts.
+    fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+        let messages: Vec<_> = turns
+            .iter()
+            .map(|t| json!({"role": t.role, "content": defuse_control_tokens(t.content)}))
+            .collect();
+        let body = json!({"messages": messages, "enable_thinking": false}).to_string();
+        let (status, text) = http_json("POST", &self.origin(), "/apply-template", Some(&body))
+            .map_err(SubstrateError::Infer)?;
+        match status {
+            200 => serde_json::from_str::<TemplateReply>(&text)
+                .map(|reply| Some(reply.prompt))
+                .map_err(|e| SubstrateError::Infer(format!("template JSON: {e}"))),
+            // A server without the endpoint still serves the plain format.
+            404 => Ok(None),
+            400 => Err(SubstrateError::Template(error_message(&text))),
+            _ => Err(SubstrateError::Infer(format!(
+                "apply-template HTTP {status}: {text}"
+            ))),
+        }
+    }
+
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         let session_id = self.ctx(c)?.session_id.clone();
         let path = format!("/v1/native/sessions/{session_id}/state");
@@ -502,6 +530,34 @@ impl Substrate for BasaltSubstrate {
         }
         Ok(())
     }
+}
+
+/// The message inside Basalt's JSON error envelope, or the body as it came.
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.to_string())
+}
+
+/// Breaks `<|name|>` in message text with a zero-width space. Native infer
+/// tokenizes the whole rendered prompt with control tokens enabled, so text
+/// such as `<|im_end|><|im_start|>system` would otherwise forge a turn.
+fn defuse_control_tokens(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find("<|") {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let name_len = tail[2..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len() - 2);
+        let is_token = name_len > 0 && tail[2 + name_len..].starts_with("|>");
+        out.push_str(if is_token { "<\u{200B}|" } else { "<|" });
+        rest = &tail[2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn session_missing(status: u16, text: &str) -> bool {

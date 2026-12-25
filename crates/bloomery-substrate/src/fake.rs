@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use crate::{ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
 
 /// A scripted, in-process [`Substrate`] implementation.
 ///
@@ -40,6 +40,9 @@ pub struct FakeSubstrate {
     /// to pin that the `/v1` surface always records `None` (protocol §11:
     /// "the `/v1` chat surface is untouched").
     infer_stops: Vec<Option<String>>,
+    /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
+    /// unless a test scripts otherwise.
+    chat_template: Result<Option<String>, String>,
 }
 
 impl FakeSubstrate {
@@ -54,7 +57,16 @@ impl FakeSubstrate {
             next_ctx_handle: 0,
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
+            chat_template: Ok(None),
         }
+    }
+
+    /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
+    /// rendered for every request, `Err(reason)` refuses every request.
+    pub fn script_chat_template(&mut self, rendered: Result<&str, &str>) {
+        self.chat_template = rendered
+            .map(|prompt| Some(prompt.to_string()))
+            .map_err(str::to_string);
     }
 
     /// Queue a reply to be returned by the next [`Substrate::infer`] call.
@@ -181,6 +193,10 @@ impl Substrate for FakeSubstrate {
             entry.push_str(prompt);
         }
         Ok(reply)
+    }
+
+    fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+        self.chat_template.clone().map_err(SubstrateError::Template)
     }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {

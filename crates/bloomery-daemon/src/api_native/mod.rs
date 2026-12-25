@@ -251,6 +251,10 @@ fn map_error(e: &PagerError) -> ApiResult {
                 "requested": requested,
             }),
         ),
+        PagerError::ChatTemplate(reason) => (
+            400,
+            json!({"error": "chat_template_rejected", "message": reason}),
+        ),
         PagerError::Contract(kind) => (
             502,
             json!({

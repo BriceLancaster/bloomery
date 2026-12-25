@@ -122,12 +122,13 @@ semantic store, appliance boot) is not built. See
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
   accepts a non-negative `temperature` (decoding stays greedy, which is
-  what lets assay's pinned `0.2` probe this endpoint) and stops at the
-  fallback template's role boundaries (`user:`, `assistant:`,
-  `system:`, `bot:` after a newline, other whitespace, or at the start
-  of the reply) when the caller does not pass `stop`, stripping that
-  boundary and leaked EOS tokens such as `<|endoftext|>` from the
-  assistant reply. A `.basalt` pack can also sit
+  what lets assay's pinned `0.2` probe this endpoint). On native Basalt
+  it renders the model's own chat template, with thinking off, and the
+  response says `X-Bloomery-Template: model`; control tokens written
+  inside a message are passed on as plain text. Other substrates get a
+  plain `role: content` prompt (`X-Bloomery-Template: fallback`), and
+  turns the model leaks in that format are stripped from the reply, as
+  are EOS tokens such as `<|endoftext|>`. A `.basalt` pack can also sit
   in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
   by the pager. Native inference waits on the GPU-swap lock, and
