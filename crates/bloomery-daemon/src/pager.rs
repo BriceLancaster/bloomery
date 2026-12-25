@@ -32,6 +32,7 @@ mod paging;
 mod priority_hold;
 mod probing;
 mod status;
+mod status_board;
 mod task_config;
 mod tuning;
 
@@ -60,6 +61,7 @@ pub use status::{
     AgentInfo, AgentStatus, CodecGateStatus, ModelStatus, RefusalGateStatus, StatusReport,
     TierStatus,
 };
+pub use status_board::{StatusBoard, StatusSnapshot};
 
 /// VRAM held back from the window law for allocator and compute buffers.
 /// Zero by default: the pager has not measured this machine's overhead, and
@@ -278,6 +280,9 @@ pub struct Pager<S: Substrate> {
     /// can never make a later, unrelated refusal look like it has already
     /// waited a full quantum.
     waiting_since: HashMap<String, u64>,
+    /// Where this pager publishes its status for readers that cannot wait
+    /// for its lock — see [`StatusBoard`] and [`Pager::status_board`].
+    status_board: std::sync::Arc<StatusBoard>,
     /// `agent id -> clock reading at that agent's most recent "use"`
     /// (Task 4), the LRU tiebreak's ordering key. **Set at two points, by
     /// ruling:** (1) the transition to `Resident` — a successful placement,
@@ -366,6 +371,7 @@ impl<S: Substrate> Pager<S> {
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
             priority_hold: None,
             waiting_since: HashMap::new(),
+            status_board: std::sync::Arc::new(StatusBoard::default()),
             last_use: HashMap::new(),
             // Dark by default (the P3 plan's binding constraint): a pager
             // nobody has told to enable tasks serves no task surface at
@@ -939,9 +945,22 @@ impl<S: Substrate> Pager<S> {
             });
         }
 
-        let ctx = self.ensure_resident(id)?;
+        // Paging in (a model load, an image restore) and generation are the
+        // long stretches this lock is held for: publish before each, so
+        // `/status` can say what the pager holds without waiting.
+        self.republish_status(Some(format!("page in {id}")));
+        let ctx = match self.ensure_resident(id) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                self.republish_status(None);
+                return Err(e);
+            }
+        };
         jrnl::infer_started(&mut self.journal, id, prompt)?;
-        let reply = match self.substrate.infer(ctx, prompt, max_tokens, stop) {
+        self.republish_status(Some(format!("infer {id}")));
+        let result = self.substrate.infer(ctx, prompt, max_tokens, stop);
+        self.republish_status(None);
+        let reply = match result {
             Ok(reply) => reply,
             Err(e) => {
                 return Err(self.classify_infer_error(id, e, needed_tokens, window_tokens)?)
@@ -976,6 +995,35 @@ impl<S: Substrate> Pager<S> {
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
         Ok(verified)
+    }
+
+    /// The board this pager publishes its status on. The HTTP layer takes
+    /// it once, at startup, so `/status` can read it without this lock.
+    pub fn status_board(&self) -> std::sync::Arc<StatusBoard> {
+        std::sync::Arc::clone(&self.status_board)
+    }
+
+    /// Publishes the current [`Pager::status`] on the board, with what the
+    /// pager is about to do (`None` between operations).
+    pub fn publish_status(&self, activity: Option<String>) {
+        let report = serde_json::to_value(self.status()).expect("StatusReport serializes");
+        self.status_board.publish(report, activity);
+    }
+
+    /// [`Self::publish_status`] from inside the pager's own operations: only
+    /// once someone reads the board (the HTTP layer publishes first, at
+    /// startup), and reusing the static VRAM budget it already holds rather
+    /// than asking the probe again once per generation. The probe's call
+    /// count is something tests pin, and a pager nobody serves over HTTP
+    /// has no reader to publish for.
+    fn republish_status(&self, activity: Option<String>) {
+        let Some(previous) = self.status_board.latest() else {
+            return;
+        };
+        let free_vram = previous.report["free_vram_bytes"].as_u64();
+        let report = serde_json::to_value(self.status_with_free_vram(free_vram))
+            .expect("StatusReport serializes");
+        self.status_board.publish(report, activity);
     }
 
     /// A floor on how many tokens `prompt` is for `model` — see

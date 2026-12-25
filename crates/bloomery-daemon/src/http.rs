@@ -12,7 +12,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use crate::api_native;
 use crate::api_task;
 use crate::api_v1::{self, V1Body, V1Result};
 use crate::memory::MemoryContext;
-use crate::pager::Pager;
+use crate::pager::{Pager, StatusBoard};
 use crate::passthrough::PassthroughConfig;
 use crate::swap::SwapContext;
 use crate::swap_gate::{self, SwapGateConfig};
@@ -40,6 +40,39 @@ use crate::task::TaskRegistry;
 /// cannot stall later daemon requests. Chat forwards stay serialized so
 /// Basalt still sees one chat at a time. Read endpoints skip that gate.
 const WORKER_COUNT: usize = 4;
+
+/// What lets `GET /status` answer while inference holds the pager's lock.
+///
+/// Two things kept `/status` waiting under load (kvpress, Dec 25, 2026: one
+/// gap of 7 minutes). The handler took the pager's lock, which a generation
+/// holds throughout; `board` fixes that half (see [`StatusBoard`]). And
+/// every worker could be parked on that same lock, leaving none to accept
+/// the `/status` request at all; `pager_waiters` fixes that half: a request
+/// that would park the last free worker on the pager runs on a thread of its
+/// own instead, so one worker is always left to take the next request.
+#[derive(Clone)]
+struct StatusLane {
+    board: Option<Arc<StatusBoard>>,
+    /// Workers currently inside a dispatch that may wait on the pager.
+    pager_waiters: Arc<AtomicUsize>,
+}
+
+/// Counts a worker as waiting on the pager for as long as it lives, so a
+/// panicking dispatch cannot leave the count high.
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        WaiterGuard(count)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone)]
 struct PassthroughRuntime {
@@ -307,10 +340,21 @@ fn serve_inner<S: Substrate + Send + 'static>(
         (None, None)
     };
 
+    // Taken now, before any worker exists, so no request can hold the lock.
+    let lane = StatusLane {
+        board: pager.lock().ok().map(|p| {
+            // Published once up front, so `/status` always has an answer.
+            p.publish_status(None);
+            p.status_board()
+        }),
+        pager_waiters: Arc::new(AtomicUsize::new(0)),
+    };
+
     let workers = (0..WORKER_COUNT)
         .map(|_| {
             let server = Arc::clone(&server);
             let pager = Arc::clone(&pager);
+            let lane = lane.clone();
             let registry = Arc::clone(&registry);
             let swap = swap.clone();
             let memory = memory.clone();
@@ -320,6 +364,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
                 worker_loop(
                     &server,
                     &pager,
+                    &lane,
                     &registry,
                     swap.as_ref(),
                     memory.as_ref(),
@@ -352,9 +397,11 @@ fn serve_inner<S: Substrate + Send + 'static>(
 /// unchanged, via the ordinary `&Arc<T> -> &T` deref coercion. `S: Send +
 /// 'static` is a new bound on this function specifically because that
 /// spawn requires it (`api_native`/`api_v1` never needed it).
+#[allow(clippy::too_many_arguments)]
 fn worker_loop<S: Substrate + Send + 'static>(
     server: &tiny_http::Server,
     pager: &Arc<Mutex<Pager<S>>>,
+    lane: &StatusLane,
     registry: &Arc<TaskRegistry>,
     swap: Option<&Arc<SwapContext>>,
     memory: Option<&Arc<MemoryContext>>,
@@ -415,6 +462,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                         let swap = swap.cloned();
                         let memory = memory.cloned();
                         let gate = gate.clone();
+                        let board = lane.board.clone();
                         std::thread::spawn(move || {
                             if let Err(err) = gate.wait_until_ready() {
                                 eprintln!("bloomery-daemon: native inference waited out: {err}");
@@ -435,6 +483,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                                 request,
                                 DispatchCtx {
                                     pager: &pager,
+                                    board: board.as_ref(),
                                     registry: &registry,
                                     swap: swap.as_ref(),
                                     memory: memory.as_ref(),
@@ -448,10 +497,40 @@ fn worker_loop<S: Substrate + Send + 'static>(
                         continue;
                     }
                 }
+                let is_status = method == "GET" && segments.as_slice() == ["status"];
+                if !is_status && lane.pager_waiters.load(Ordering::SeqCst) + 1 >= WORKER_COUNT {
+                    // Every other worker may already be parked on the pager:
+                    // run this one off the pool so a worker stays free.
+                    let pager = Arc::clone(pager);
+                    let registry = Arc::clone(registry);
+                    let swap = swap.cloned();
+                    let memory = memory.cloned();
+                    let board = lane.board.clone();
+                    std::thread::spawn(move || {
+                        dispatch_local(
+                            request,
+                            DispatchCtx {
+                                pager: &pager,
+                                board: board.as_ref(),
+                                registry: &registry,
+                                swap: swap.as_ref(),
+                                memory: memory.as_ref(),
+                            },
+                            &method,
+                            &segments,
+                            &body,
+                            agent_header.as_deref(),
+                        );
+                    });
+                    continue;
+                }
+                // `/status` never waits on the pager, so it is not counted.
+                let _waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
                 dispatch_local(
                     request,
                     DispatchCtx {
                         pager,
+                        board: lane.board.as_ref(),
                         registry,
                         swap,
                         memory,
@@ -487,6 +566,7 @@ fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
 
 struct DispatchCtx<'a, S: Substrate> {
     pager: &'a Arc<Mutex<Pager<S>>>,
+    board: Option<&'a Arc<StatusBoard>>,
     registry: &'a Arc<TaskRegistry>,
     swap: Option<&'a Arc<SwapContext>>,
     memory: Option<&'a Arc<MemoryContext>>,
@@ -519,7 +599,15 @@ fn dispatch_local<S: Substrate + Send + 'static>(
             None => respond_empty(request, status),
         }
     } else {
-        match api_native::dispatch(ctx.pager, ctx.swap, ctx.memory, method, segments, body) {
+        match api_native::dispatch(
+            ctx.pager,
+            ctx.board.map(Arc::as_ref),
+            ctx.swap,
+            ctx.memory,
+            method,
+            segments,
+            body,
+        ) {
             (status, Some(value)) => respond_json(request, status, &value),
             (status, None) => respond_empty(request, status),
         }

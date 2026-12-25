@@ -36,14 +36,14 @@ use agents::{create_agent, delete_agent, infer, resume, suspend};
 use candidate::{swap_candidate, swap_candidate_status};
 use models::{bless, unblock, unload};
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde_json::{json, Value};
 
 use bloomery_substrate::Substrate;
 
 use crate::memory::MemoryContext;
-use crate::pager::{Pager, PagerError};
+use crate::pager::{Pager, PagerError, StatusBoard};
 use crate::swap::SwapContext;
 
 /// `dispatch`'s result: `None` for a body-less response (the `204`s),
@@ -68,8 +68,13 @@ pub(crate) type ApiResult = (u16, Option<Value>);
 /// read only by `status` below — `None` for a daemon served without one
 /// (same set of entry points as `swap`'s `None` case above), in which case
 /// `/status` simply carries no `memory` object rather than inventing one.
+///
+/// `board` is the pager's [`StatusBoard`], taken once at startup, so
+/// `/status` can answer while inference holds the pager's lock. `None` makes
+/// `/status` wait for the lock, as it always used to.
 pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     pager: &Arc<Mutex<Pager<S>>>,
+    board: Option<&StatusBoard>,
     swap: Option<&Arc<SwapContext>>,
     memory: Option<&Arc<MemoryContext>>,
     method: &str,
@@ -88,7 +93,7 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
         ("POST", ["models", name, "unblock"]) => unblock(pager, name),
         ("POST", ["models", name, "swap-candidate"]) => swap_candidate(pager, swap, name, body),
         ("GET", ["models", name, "swap-candidate"]) => swap_candidate_status(swap, name),
-        ("GET", ["status"]) => status(pager, memory.map(Arc::as_ref)),
+        ("GET", ["status"]) => status(pager, board, memory.map(Arc::as_ref)),
         _ => (404, Some(json!({"error": "not_found"}))),
     }
 }
@@ -163,14 +168,54 @@ pub(crate) fn lock_pager<S: Substrate>(
 /// `pager.lock()`, and `organ_after_run` locks the store strictly after the
 /// pager block has already closed) — never both systemic locks live on one
 /// thread at once, so an AB-BA ordering between them can never arise.
-fn status<S: Substrate>(pager: &Mutex<Pager<S>>, memory: Option<&MemoryContext>) -> ApiResult {
-    let mut v = {
-        let p = match lock_pager(pager) {
-            Ok(p) => p,
-            Err(poisoned) => return poisoned,
-        };
-        serde_json::to_value(p.status()).expect("StatusReport serializes")
+///
+/// **It does not wait on inference.** Fresh when the pager's lock is free, otherwise the last
+/// snapshot the pager published, marked `stale` with its age and what the
+/// pager was doing (see [`StatusBoard`]). Every answer carries `stale`, so a
+/// reader never has to guess which kind it got.
+fn status<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    board: Option<&StatusBoard>,
+    memory: Option<&MemoryContext>,
+) -> ApiResult {
+    let fresh = |p: &Pager<S>| {
+        let mut v = serde_json::to_value(p.status()).expect("StatusReport serializes");
+        if let Some(board) = board {
+            board.publish(v.clone(), None);
+        }
+        v["stale"] = json!(false);
+        v
     };
+    let published = match pager.try_lock() {
+        Ok(p) => {
+            let v = fresh(&p);
+            drop(p); // before the memory store's lock: see above
+            return status_with_memory(v, memory);
+        }
+        Err(TryLockError::WouldBlock) => board.and_then(StatusBoard::latest),
+        // Fall through to `lock_pager`, which gives poison its one sticky 500.
+        Err(TryLockError::Poisoned(_)) => None,
+    };
+    let v = match published {
+        Some(snapshot) => {
+            let mut v = snapshot.report;
+            v["stale"] = json!(true);
+            v["snapshot_age_ms"] =
+                json!(u64::try_from(snapshot.taken.elapsed().as_millis()).unwrap_or(u64::MAX));
+            v["busy_with"] = json!(snapshot.activity);
+            v
+        }
+        // Nothing published yet (or no board): this answer waits, as before.
+        None => match lock_pager(pager) {
+            Ok(p) => fresh(&p),
+            Err(poisoned) => return poisoned,
+        },
+    };
+    status_with_memory(v, memory)
+}
+
+/// Adds the memory organ's counts to a `/status` document.
+fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult {
     if let Some(m) = memory {
         let counts = m.store.as_ref().map(|s| {
             s.lock()
