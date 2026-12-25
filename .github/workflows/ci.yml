@@ -59,3 +59,43 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cargo test --locked ${{ matrix.args }} --no-fail-fast
+
+  # Run from the repo root: the tests open files by repo-relative path.
+  # The tests that need torch skip themselves here.
+  python:
+    name: python (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: openai-tools
+            args: -s adapters/openai-tools/tests -t adapters/openai-tools
+            packages: jinja2==3.1.6
+          - name: evidence
+            args: -s tools/evidence/tests -t .
+          - name: flywheel
+            args: -s tools/flywheel/tests -t .
+            flywheel_tool: true
+          - name: memory-battery
+            args: -s tools/memory_battery/tests -t .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install packages
+        if: ${{ matrix.packages }}
+        run: python -m pip install ${{ matrix.packages }}
+      # Without this binary the tests that drive it skip instead of failing.
+      - name: Build flywheel-tool
+        if: ${{ matrix.flywheel_tool }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --locked -p bloomery-daemon --bin flywheel-tool
+      - name: Test
+        run: python -m unittest discover ${{ matrix.args }} -v
