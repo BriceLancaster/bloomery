@@ -496,12 +496,14 @@ fn chat_completions<S: Substrate>(
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
             let headers = vec![("X-Bloomery-Template", template.name().to_string())];
             let content = template.clean_reply(&reply.text, &turns);
+            let finish = finish_reason(&reply.text, reply.completion_tokens, max_tokens, template);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
                     created,
                     &req.model,
                     &content,
+                    finish,
                     reply.prompt_tokens,
                     reply.completion_tokens,
                     total_tokens,
@@ -520,7 +522,7 @@ fn chat_completions<S: Substrate>(
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": content},
-                        "finish_reason": "stop",
+                        "finish_reason": finish,
                     }],
                     "usage": {
                         "prompt_tokens": reply.prompt_tokens,
@@ -539,6 +541,31 @@ fn chat_completions<S: Substrate>(
             let (status, value) = map_error(&e, bound_by.as_deref());
             V1Result::json(status, value)
         }
+    }
+}
+
+/// OpenAI's `finish_reason` for a reply: `"length"` when generation ran
+/// all the way to `max_tokens`, `"stop"` when it ended on its own.
+///
+/// Every substrate stops its loop at `max_tokens`, and counts only the tokens
+/// it actually generated (an end-of-generation token is never counted), so a
+/// count that reached the cap is a reply the cap cut off. The one exception
+/// is a stop string that landed on the very last token: the fallback
+/// template's turn boundary is still in the raw text then, and that reply
+/// ended on its own. `kvpress` found every cut reply labelled `"stop"`
+/// (Dec 25, 2026), so a client could not tell a cut reply from a whole one.
+fn finish_reason(
+    raw_text: &str,
+    completion_tokens: u32,
+    max_tokens: u32,
+    template: Template,
+) -> &'static str {
+    let hit_stop =
+        matches!(template, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP);
+    if !hit_stop && completion_tokens >= max_tokens {
+        "length"
+    } else {
+        "stop"
     }
 }
 
@@ -590,11 +617,13 @@ fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
 /// carrying the whole reply, one final chunk carrying real `usage`, then
 /// the terminal `data: [DONE]`. See the module doc's "Streaming" note for
 /// why this is buffered rather than token-incremental in Phase 1.
+#[allow(clippy::too_many_arguments)]
 fn render_sse(
     id: &str,
     created: u64,
     model: &str,
     text: &str,
+    finish: &str,
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u64,
@@ -618,7 +647,7 @@ fn render_sse(
         "choices": [{
             "index": 0,
             "delta": {},
-            "finish_reason": "stop",
+            "finish_reason": finish,
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,

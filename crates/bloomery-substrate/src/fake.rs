@@ -136,6 +136,12 @@ impl FakeSubstrate {
         self.scripted_replies.push_back(r);
     }
 
+    /// Drops every reply still scripted, so a test can replace a fixture's
+    /// generic replies with its own.
+    pub fn clear_script(&mut self) {
+        self.scripted_replies.clear();
+    }
+
     /// Every call made so far, in order (e.g. `"load_model"`, `"infer:c1"`).
     pub fn calls(&self) -> &[String] {
         &self.calls
