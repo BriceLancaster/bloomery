@@ -24,6 +24,7 @@ pub mod mcp;
 pub mod ollama;
 pub mod proc;
 pub mod recover;
+pub mod slots;
 pub mod swap;
 pub mod vram_gate;
 pub mod workflow;

@@ -61,6 +61,10 @@ pub struct SwapConfig {
     pub llama_launcher: PathBuf,
     pub llama_log: PathBuf,
     pub llama_match: String,
+    /// Save llama-server's conversation slots before a swap stops it and
+    /// restore them after (`crate::slots`). Needs the server started with
+    /// `--slot-save-path`. Off by default.
+    pub llama_save_slots: bool,
     pub ollama_host: String,
     pub ollama_port: u16,
     pub ollama_model: String,
@@ -98,6 +102,7 @@ impl Default for SwapConfig {
             llama_launcher: PathBuf::new(),
             llama_log: PathBuf::from("/tmp/llama-server.log"),
             llama_match: "llama-server".into(),
+            llama_save_slots: false,
             ollama_host: "127.0.0.1".into(),
             ollama_port: 11434,
             ollama_model: String::new(),
@@ -234,6 +239,9 @@ impl SwapConfig {
         }
         if let Some(v) = file.llama.r#match {
             self.llama_match = v;
+        }
+        if let Some(v) = file.llama.save_slots {
+            self.llama_save_slots = v;
         }
         if let Some(v) = file.ollama.host {
             self.ollama_host = v;
@@ -396,6 +404,7 @@ struct LlamaSection {
     launcher: Option<PathBuf>,
     log: Option<PathBuf>,
     r#match: Option<String>,
+    save_slots: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

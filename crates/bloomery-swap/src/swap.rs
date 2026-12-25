@@ -1,6 +1,7 @@
 use crate::config::SwapPolicy;
 use crate::error::SwapError;
 use crate::host::Host;
+use crate::slots::SavedSlot;
 use crate::vram_gate::card_ready_after_occupant_stop;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,6 +11,19 @@ use std::time::{Duration, Instant};
 pub struct SwapOutcome {
     pub images: Vec<PathBuf>,
     pub restored_basalt: bool,
+    /// llama-server conversation slots saved before the stop and restored
+    /// after the start (`crate::slots`). 0 when slot saving is off.
+    pub restored_slots: usize,
+    /// Why slots were not all kept, when they were not: a save or restore
+    /// that failed. The swap itself still succeeded.
+    pub slot_note: Option<String>,
+}
+
+/// What the slot save left for the restore to do.
+#[derive(Default)]
+struct Slots {
+    saved: Vec<SavedSlot>,
+    note: Option<String>,
 }
 
 /// Run one exclusive Basalt -> ComfyUI -> Basalt handoff.
@@ -24,14 +38,23 @@ pub fn run_swap(
 
     let basalt_was_running = host.basalt_running()?;
     let mut started_comfy = false;
+    let mut slots = Slots::default();
     let generate_result = generate_all(
         host,
         prompts,
         policy,
         basalt_was_running,
         &mut started_comfy,
+        &mut slots,
     );
     let restore_result = restore(host, policy, basalt_was_running, started_comfy);
+    let mut restored_slots = 0;
+    if restore_result.is_ok() && !slots.saved.is_empty() {
+        match host.restore_engine_slots(&slots.saved) {
+            Ok(n) => restored_slots = n,
+            Err(err) => slots.note = Some(format!("slot restore failed: {err}")),
+        }
+    }
     if restore_result.is_ok() {
         let _ = host.clear_restore_needed();
     }
@@ -40,6 +63,8 @@ pub fn run_swap(
         (Ok(images), Ok(())) => Ok(SwapOutcome {
             images,
             restored_basalt: basalt_was_running,
+            restored_slots,
+            slot_note: slots.note,
         }),
         (Err(err), Ok(())) => Err(err),
         (Ok(images), Err(SwapError::ComfyConflict { .. })) => {
@@ -58,6 +83,7 @@ fn generate_all(
     policy: &SwapPolicy,
     basalt_was_running: bool,
     started_comfy: &mut bool,
+    slots: &mut Slots,
 ) -> Result<Vec<PathBuf>, SwapError> {
     if host.aborted() {
         return Err(SwapError::Interrupted);
@@ -73,6 +99,13 @@ fn generate_all(
             return Err(SwapError::Interrupted);
         }
         host.note_restore_needed(false)?;
+        // After the chats drained, so the slots hold their finished turns;
+        // before the stop, which loses them. A failed save never blocks
+        // the swap: without it the slots were lost anyway.
+        match host.save_engine_slots() {
+            Ok(saved) => slots.saved = saved,
+            Err(err) => slots.note = Some(format!("slot save failed: {err}")),
+        }
         host.stop_basalt()?;
     }
     wait_for_free_card(host, policy, true, occupied_before)?;

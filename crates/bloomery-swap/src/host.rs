@@ -1,4 +1,5 @@
 use crate::error::SwapError;
+use crate::slots::SavedSlot;
 use std::path::PathBuf;
 
 /// Machine operations the supervisor needs. Tests inject a fake.
@@ -31,5 +32,18 @@ pub trait Host {
     /// Drop the restore obligation after Basalt is back, or when none was owed.
     fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
         Ok(())
+    }
+
+    /// Save the engine's conversation slots just before it is stopped, and
+    /// say which were saved (`crate::slots`). The default saves nothing:
+    /// only llama-server has slots, and only when the config asks.
+    fn save_engine_slots(&mut self) -> Result<Vec<SavedSlot>, SwapError> {
+        Ok(Vec::new())
+    }
+
+    /// Put `saved` back once the engine is running again; returns how many
+    /// came back.
+    fn restore_engine_slots(&mut self, _saved: &[SavedSlot]) -> Result<usize, SwapError> {
+        Ok(0)
     }
 }

@@ -55,6 +55,23 @@ match = "llama-server"
     );
     assert_eq!(cfg.llama_match, "llama-server");
     assert_eq!(cfg.basalt_port, 8081, "Basalt defaults stay in place");
+    assert!(!cfg.llama_save_slots, "slot saving is off unless asked for");
+}
+
+#[test]
+fn llama_slot_saving_is_turned_on_from_config_file() {
+    let path = write_config(
+        "llama-slots",
+        r#"
+[engine]
+kind = "llama.cpp"
+
+[llama]
+save_slots = true
+"#,
+    );
+    let cfg = SwapConfig::load(Some(&path)).expect("load llama.cpp config");
+    assert!(cfg.llama_save_slots);
 }
 
 #[test]
