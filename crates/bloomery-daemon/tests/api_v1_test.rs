@@ -694,6 +694,99 @@ fn v1_chat_completions_strips_the_default_turn_boundary() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Live native `/v1` on Qwen4-35B-A3B returned `"1. Dog\n2. Cat\nbot:"`.
+/// `\nuser:` alone does not catch that role marker, so the default chat
+/// stops also cut at `\nbot:` (and the other fallback-template roles)
+/// without treating a substring such as `robot:` as a boundary.
+#[test]
+fn v1_chat_completions_strips_a_trailing_bot_role_marker() {
+    let content = v1_scripted_content("1. Dog\n2. Cat\nbot:");
+    assert_eq!(content, "1. Dog\n2. Cat");
+}
+
+#[test]
+fn v1_chat_completions_strips_bot_marker_and_the_leaked_turn_after_it() {
+    let content = v1_scripted_content("1. Dog\n2. Cat\nbot: leaked");
+    assert_eq!(content, "1. Dog\n2. Cat");
+}
+
+#[test]
+fn v1_chat_completions_does_not_truncate_robot_colon_in_a_legitimate_reply() {
+    let content = v1_scripted_content("Ask the robot: yes");
+    assert_eq!(content, "Ask the robot: yes");
+}
+
+#[test]
+fn v1_chat_completions_strips_a_reply_that_is_only_the_bot_marker() {
+    let content = v1_scripted_content("bot:");
+    assert_eq!(content, "");
+}
+
+fn v1_scripted_content(text: &str) -> String {
+    use bloomery_daemon::agents::ImageStore;
+    use bloomery_daemon::pager::Pager;
+    use bloomery_substrate::fake::FakeSubstrate;
+    use bloomery_substrate::Reply;
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "bloomery-v1-chat-bot-stop-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = bloomery_core::journal::Journal::open(&dir.join("j.jsonl")).unwrap();
+    let images = ImageStore::new(&dir.join("img")).unwrap();
+    let mut fake = FakeSubstrate::new();
+    fake.script_reply(Reply {
+        text: text.into(),
+        prompt_tokens: Some(8),
+        completion_tokens: Some(12),
+        duration_ms: 1,
+    });
+    let mut pager = Pager::new(fake, journal, images, Box::new(|| Some(1 << 30)));
+    let gguf = dir.join("qwen.gguf");
+    std::fs::write(&gguf, b"weights").unwrap();
+    pager
+        .register_model(
+            "qwen",
+            &gguf,
+            bloomery_core::gguf::GgufMeta {
+                arch: "qwen2".into(),
+                layers: 28,
+                attention_layers: 28,
+                kv_heads: 4,
+                head_dim: 128,
+                training_ctx: 4096,
+                weights_bytes: 1000,
+                value_length: None,
+                recurrent_state_bytes: 0,
+            },
+            None,
+        )
+        .unwrap();
+    pager.set_allow_unprofiled(true);
+    let pager = std::sync::Mutex::new(pager);
+
+    let (st, body) = bloomery_daemon::test_support::dispatch_v1_fake(
+        &pager,
+        "POST",
+        "/v1/chat/completions",
+        r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":64}"#,
+        None,
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let content = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = std::fs::remove_dir_all(dir);
+    content
+}
+
 /// The 2026-08-30 hermes spike found `/v1` accepting a 37-entry `tools`
 /// array, dropping it (serde has no `deny_unknown_fields` here), and
 /// answering **200 with empty content and `finish_reason: "stop"`** — a

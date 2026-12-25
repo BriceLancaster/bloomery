@@ -4,9 +4,12 @@
 //! The governing rule is **accept the no-op value, refuse the meaningful
 //! one** -- a value describing what bloomery already does is honest to
 //! accept, so `tools: []`, `temperature: 0`, `top_p: 1` and `n: 1` all still
-//! pass. The accept-side tests are not decoration: they are the guard against
-//! over-rejection, which would be its own dishonesty, and they are what kills
-//! the mutants that widen a refusal too far.
+//! pass. Temperature is the documented exception: every substrate behind
+//! this shim decodes greedily, and assay 0.14 pins `temperature: 0.2` on
+//! every probe call with no CLI override, so a non-negative temperature is
+//! accepted and not applied. The accept-side tests are not decoration: they
+//! are the guard against over-rejection, which would be its own dishonesty,
+//! and they are what kills the mutants that widen a refusal too far.
 //!
 //! Split out of `api_v1_test.rs` on 2026-09-01 (carried-debt slice D).
 
@@ -63,8 +66,8 @@ fn legacy_functions_field_is_refused() {
 }
 
 #[test]
-fn nonzero_temperature_is_refused_because_the_sampler_is_greedy() {
-    assert_refused(r#""temperature":0.8"#, "temperature");
+fn negative_temperature_is_refused() {
+    assert_refused(r#""temperature":-0.1"#, "temperature");
 }
 
 #[test]
@@ -106,6 +109,23 @@ fn empty_tools_array_is_accepted_it_asks_for_nothing() {
 #[test]
 fn temperature_zero_is_accepted_it_is_what_greedy_means() {
     assert_accepted(r#""temperature":0"#);
+}
+
+/// assay 0.14 pins `PROBE_TEMPERATURE = 0.2` on every OpenAI-compat probe
+/// call and exposes no `--temperature` flag. Boot POST talks to this
+/// daemon's own `/v1`, so refusing that value left native `[models]`
+/// boots unprofiled (`assay exited 4: HTTP 400`).
+#[test]
+fn assay_probe_temperature_is_accepted() {
+    assert_accepted(r#""temperature":0.2"#);
+}
+
+/// Decoding stays greedy, so a non-zero temperature cannot change the
+/// reply. Accepting it is what lets assay profile this endpoint; the
+/// value is not applied.
+#[test]
+fn nonzero_temperature_is_accepted_because_decoding_stays_greedy() {
+    assert_accepted(r#""temperature":0.8"#);
 }
 
 #[test]

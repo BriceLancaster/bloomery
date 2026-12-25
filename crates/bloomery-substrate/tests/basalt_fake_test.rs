@@ -17,6 +17,7 @@ struct FakeState {
     sessions: HashMap<String, Vec<u8>>,
     reject_restore: bool,
     overflow_infer: bool,
+    last_infer: Option<serde_json::Value>,
 }
 
 struct FakeBasalt {
@@ -140,6 +141,7 @@ fn route(
             }
             let req: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
+            st.last_infer = Some(req.clone());
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let entry = st.sessions.get_mut(id).unwrap();
             entry.extend_from_slice(prompt.as_bytes());
@@ -199,6 +201,17 @@ fn load_infer_save_destroy_restore_round_trip() {
     assert_eq!(reply.text, "ok:hello");
     assert_eq!(reply.prompt_tokens, Some(3));
     assert_eq!(reply.completion_tokens, Some(2));
+    let infer = server
+        .state
+        .lock()
+        .unwrap()
+        .last_infer
+        .clone()
+        .expect("infer payload");
+    assert_eq!(
+        infer["temperature"], 0,
+        "native Basalt infer stays greedy: {infer}"
+    );
 
     let image = s.save_state(ctx).expect("save");
     assert!(!image.is_empty());
