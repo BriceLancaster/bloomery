@@ -235,6 +235,15 @@ pub enum ModelSpec {
         /// quality holds. `kv_cache = "q8_0"` implies it.
         #[serde(default)]
         allow_q8_0_kv: bool,
+        /// Whether chat message text on this model is also defused against
+        /// the vocabulary's *user-defined* tokens (Qwen's `<think>` and
+        /// `<tool_call>`, say), not only its control tokens. Off by default:
+        /// some vocabularies mark ordinary strings user-defined, and
+        /// defusing those puts a zero-width space into innocent text. Turn
+        /// it on for a model whose user-defined tokens carry meaning a
+        /// message must not forge, such as tool-call markers.
+        #[serde(default)]
+        defuse_user_defined_tokens: bool,
     },
 }
 
@@ -266,6 +275,19 @@ impl ModelSpec {
         match self {
             Self::Path(_) => false,
             Self::Tuned { allow_q8_0_kv, .. } => *allow_q8_0_kv,
+        }
+    }
+
+    /// Whether message text is defused against this model's user-defined
+    /// tokens too (`defuse_user_defined_tokens`). The bare-path shape is
+    /// `false`.
+    pub fn defuse_user_defined_tokens(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Tuned {
+                defuse_user_defined_tokens,
+                ..
+            } => *defuse_user_defined_tokens,
         }
     }
 

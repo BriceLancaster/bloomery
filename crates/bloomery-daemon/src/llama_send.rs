@@ -134,6 +134,10 @@ impl Substrate for SendLlama {
         self.0.control_tokens(m)
     }
 
+    fn user_defined_tokens(&self, m: ModelHandle) -> Vec<String> {
+        self.0.user_defined_tokens(m)
+    }
+
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         self.0.save_state(c)
     }

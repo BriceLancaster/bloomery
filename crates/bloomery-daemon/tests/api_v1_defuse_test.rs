@@ -67,3 +67,42 @@ fn ordinary_text_reaches_the_model_unchanged() {
         "{sent:?}"
     );
 }
+
+/// User-defined tokens (Qwen's `<think>`, `<tool_call>`) are left alone by
+/// default, since some vocabularies mark ordinary strings user-defined, and
+/// defused once the model is configured to.
+#[test]
+fn user_defined_tokens_are_defused_only_when_the_model_opts_in() {
+    let send = |opt_in: bool| {
+        let (dir, pager) = fake_pager_for_v1();
+        let agent = {
+            let mut p = pager.lock().unwrap();
+            p.substrate_mut()
+                .set_user_defined_tokens(vec!["<tool_call>".to_string()]);
+            p.set_model_defuse_user_defined("qwen", opt_in).unwrap();
+            p.create_agent("qwen", 50, None, 1_000_000).unwrap().id
+        };
+        let body = serde_json::json!({
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "a <tool_call>{} b"}],
+            "max_tokens": 16,
+        })
+        .to_string();
+        let (st, resp) =
+            dispatch_v1_fake(&pager, "POST", "/v1/chat/completions", &body, Some(&agent));
+        assert_eq!(st, 200, "{resp}");
+        let sent = pager
+            .lock()
+            .unwrap()
+            .substrate()
+            .ctx_history(1)
+            .unwrap()
+            .to_string();
+        let _ = std::fs::remove_dir_all(dir);
+        sent
+    };
+    assert!(send(false).contains("a <tool_call>{} b"), "off by default");
+    let on = send(true);
+    assert!(!on.contains("<tool_call>"), "{on:?}");
+    assert!(on.contains(&format!("a <{ZWSP}tool_call>{{}} b")), "{on:?}");
+}

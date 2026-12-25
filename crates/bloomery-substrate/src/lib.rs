@@ -234,6 +234,16 @@ pub trait Substrate {
         Vec::new()
     }
 
+    /// The text of every *user-defined* token in model `m`'s vocabulary
+    /// (Qwen's `<think>` and `<tool_call>`, say), which a tokenizer with
+    /// special parsing on also matches in prompt text. Kept apart from
+    /// [`Self::control_tokens`] because some vocabularies mark ordinary
+    /// strings user-defined; the pager defuses these only for a model
+    /// configured to. Empty when this substrate cannot read the vocabulary.
+    fn user_defined_tokens(&self, _m: ModelHandle) -> Vec<String> {
+        Vec::new()
+    }
+
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError>;

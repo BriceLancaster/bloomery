@@ -59,6 +59,13 @@ fn live_count_and_control_tokens() {
         assert!(broken > 1, "{token:?} defused still tokenized as one token");
     }
 
+    // User-defined tokens are read too (this vocab may have none).
+    eprintln!("{} user-defined tokens", s.user_defined_tokens(m).len());
+
     s.unload_model(m).unwrap();
     assert!(s.control_tokens(m).is_empty(), "forgotten with the model");
+    assert!(
+        s.user_defined_tokens(m).is_empty(),
+        "forgotten with the model"
+    );
 }

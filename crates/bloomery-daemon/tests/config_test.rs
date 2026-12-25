@@ -928,6 +928,21 @@ fn kv_cache_defaults_to_f16_and_q8_0_off() {
         bloomery_substrate::KvCacheType::F16
     );
     assert!(!model.allow_q8_0_kv());
+    assert!(!model.defuse_user_defined_tokens(), "off unless configured");
+}
+
+#[test]
+fn defuse_user_defined_tokens_parses_per_model() {
+    let path = write_temp_toml(
+        "defuse-user-defined.toml",
+        &kv_cache_toml("defuse_user_defined_tokens = true"),
+    );
+    let config = load_config(&path).unwrap();
+    assert!(config
+        .models
+        .get("qwen")
+        .unwrap()
+        .defuse_user_defined_tokens());
 }
 
 #[test]

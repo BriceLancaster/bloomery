@@ -26,6 +26,8 @@ pub struct FakeSubstrate {
     bytes_per_token: Option<u32>,
     /// See [`FakeSubstrate::set_control_tokens`].
     control_tokens: Vec<String>,
+    /// See [`FakeSubstrate::set_user_defined_tokens`].
+    user_defined_tokens: Vec<String>,
     calls: Vec<String>,
     history: HashMap<CtxHandle, String>,
     models: HashSet<ModelHandle>,
@@ -73,6 +75,7 @@ impl FakeSubstrate {
             scripted_replies: VecDeque::new(),
             bytes_per_token: None,
             control_tokens: Vec::new(),
+            user_defined_tokens: Vec::new(),
             calls: Vec::new(),
             history: HashMap::new(),
             models: HashSet::new(),
@@ -153,6 +156,12 @@ impl FakeSubstrate {
     /// standing in for a vocabulary.
     pub fn set_control_tokens(&mut self, tokens: Vec<String>) {
         self.control_tokens = tokens;
+    }
+
+    /// Makes [`Substrate::user_defined_tokens`] answer `tokens` for every
+    /// model.
+    pub fn set_user_defined_tokens(&mut self, tokens: Vec<String>) {
+        self.user_defined_tokens = tokens;
     }
 
     /// Drops every reply still scripted, so a test can replace a fixture's
@@ -312,6 +321,10 @@ impl Substrate for FakeSubstrate {
 
     fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {
         self.control_tokens.clone()
+    }
+
+    fn user_defined_tokens(&self, _m: ModelHandle) -> Vec<String> {
+        self.user_defined_tokens.clone()
     }
 
     fn count_tokens(&self, _m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {

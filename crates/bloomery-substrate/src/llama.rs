@@ -98,6 +98,9 @@ pub struct LlamaSubstrate {
     /// Each loaded model's control tokens, as text — read once at load. See
     /// [`Substrate::control_tokens`].
     control_tokens: HashMap<ModelHandle, Vec<String>>,
+    /// The same for user-defined tokens — see
+    /// [`Substrate::user_defined_tokens`].
+    user_defined_tokens: HashMap<ModelHandle, Vec<String>>,
     next_handle: u64,
 }
 
@@ -128,6 +131,7 @@ impl LlamaSubstrate {
             ctx_device_bytes: HashMap::new(),
             ctx_tokens: HashMap::new(),
             control_tokens: HashMap::new(),
+            user_defined_tokens: HashMap::new(),
             next_handle: 0,
         })
     }
@@ -160,7 +164,9 @@ impl Substrate for LlamaSubstrate {
             .map_err(|e| SubstrateError::ModelLoad(format!("{}: {e}", path.display())))?;
         let handle = self.mint();
         self.control_tokens
-            .insert(handle, vocab_control_tokens(&model));
+            .insert(handle, vocab_tokens(&model, LlamaTokenAttr::Control));
+        self.user_defined_tokens
+            .insert(handle, vocab_tokens(&model, LlamaTokenAttr::UserDefined));
         self.models
             .insert(handle, ModelCell::new(model, |_| HashMap::new()));
         Ok(handle)
@@ -188,6 +194,7 @@ impl Substrate for LlamaSubstrate {
             self.ctx_tokens.remove(&c);
         }
         self.control_tokens.remove(&m);
+        self.user_defined_tokens.remove(&m);
         Ok(())
     }
 
@@ -269,6 +276,13 @@ impl Substrate for LlamaSubstrate {
 
     fn control_tokens(&self, m: ModelHandle) -> Vec<String> {
         self.control_tokens.get(&m).cloned().unwrap_or_default()
+    }
+
+    fn user_defined_tokens(&self, m: ModelHandle) -> Vec<String> {
+        self.user_defined_tokens
+            .get(&m)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Tokenized the same way [`generate`] tokenizes a prompt (control
@@ -793,14 +807,15 @@ fn generate_from(
 /// is a rendering fact, not a failure, so it maps to an empty piece. The
 /// token is still counted — the model really did emit it and we really did
 /// decode it.
-/// The text of every token the vocabulary marks as a control token —
-/// `<|im_start|>`, `<start_of_turn>`, `[INST]`, whatever this family uses —
-/// as [`generate`]'s tokenizer would match it in a prompt. A token whose text
-/// is not valid UTF-8 cannot appear in a prompt string and is skipped.
-fn vocab_control_tokens(model: &LlamaModel) -> Vec<String> {
+/// The text of every token the vocabulary marks with `attr` — for
+/// [`LlamaTokenAttr::Control`], `<|im_start|>`, `<start_of_turn>`, `[INST]`,
+/// whatever this family uses — as [`generate`]'s tokenizer would match it in
+/// a prompt. A token whose text is not valid UTF-8 cannot appear in a prompt
+/// string and is skipped.
+fn vocab_tokens(model: &LlamaModel, attr: LlamaTokenAttr) -> Vec<String> {
     (0..model.n_vocab())
         .map(LlamaToken::new)
-        .filter(|t| model.token_attr(*t).contains(LlamaTokenAttr::Control))
+        .filter(|t| model.token_attr(*t).contains(attr))
         .filter_map(|t| {
             let bytes = match model.token_to_piece_bytes(t, 64, true, None) {
                 Err(TokenToStringError::InsufficientBufferSpace(needed)) => {

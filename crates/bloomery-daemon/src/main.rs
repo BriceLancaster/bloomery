@@ -321,6 +321,9 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         pager
             .set_model_kv_cache(name, kv_cache, spec.allow_q8_0_kv())
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+        pager
+            .set_model_defuse_user_defined(name, spec.defuse_user_defined_tokens())
+            .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
     }
 
     // Opened before the socket binds, so no request can arrive in the gap

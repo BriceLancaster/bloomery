@@ -216,6 +216,10 @@ struct ModelEntry {
     /// what the model computes, so it waits on the operator's word that
     /// assay found the quality acceptable.
     q8_0_allowed: bool,
+    /// Whether message text is defused against this model's user-defined
+    /// tokens as well as its control tokens — see
+    /// [`Pager::set_model_defuse_user_defined`].
+    defuse_user_defined: bool,
 }
 
 pub struct Pager<S: Substrate> {
@@ -645,6 +649,7 @@ impl<S: Substrate> Pager<S> {
                 measured_extra: measured::MeasuredExtra::new(),
                 kv_cache_default: KvCacheType::F16,
                 q8_0_allowed: false,
+                defuse_user_defined: false,
             },
         );
         Ok(())
@@ -1060,12 +1065,17 @@ impl<S: Substrate> Pager<S> {
         if self.models.get(&model).and_then(|m| m.handle).is_none() {
             self.ensure_resident(id)?;
         }
-        Ok(self
-            .models
-            .get(&model)
-            .and_then(|m| m.handle)
-            .map(|handle| self.substrate.control_tokens(handle))
-            .unwrap_or_default())
+        let Some(entry) = self.models.get(&model) else {
+            return Ok(Vec::new());
+        };
+        let Some(handle) = entry.handle else {
+            return Ok(Vec::new());
+        };
+        let mut tokens = self.substrate.control_tokens(handle);
+        if entry.defuse_user_defined {
+            tokens.extend(self.substrate.user_defined_tokens(handle));
+        }
+        Ok(tokens)
     }
 
     /// Renders chat messages with the model's own template, or `None` when

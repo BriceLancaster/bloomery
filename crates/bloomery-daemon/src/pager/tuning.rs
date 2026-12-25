@@ -245,4 +245,20 @@ impl<S: Substrate> crate::pager::Pager<S> {
         entry.q8_0_allowed = allow_q8_0 || default == KvCacheType::Q8_0;
         Ok(())
     }
+
+    /// Sets whether chat message text for `model` is defused against its
+    /// vocabulary's user-defined tokens too, not only its control tokens.
+    /// Off unless configured: `main.rs` wires this from the model's
+    /// `defuse_user_defined_tokens` key.
+    pub fn set_model_defuse_user_defined(
+        &mut self,
+        model: &str,
+        on: bool,
+    ) -> Result<(), PagerError> {
+        self.models
+            .get_mut(model)
+            .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?
+            .defuse_user_defined = on;
+        Ok(())
+    }
 }

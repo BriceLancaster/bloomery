@@ -541,6 +541,10 @@ allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,
                            # and 409s advise the q8_0 window. Measure the
                            # quality with assay before turning it on.
 kv_cache = "f16"           # optional; "q8_0" makes q8_0 the default
+defuse_user_defined_tokens = true  # optional; also defuse user-defined
+                           # tokens such as <think> or <tool_call> written
+                           # in /v1 messages, not only control tokens. Off by
+                           # default: it can alter ordinary text.
 
 # Native Basalt pack. Build with `--features basalt`. The pager loads the
 # pack, pages KV through `/v1/native/sessions`, and charges VRAM from
