@@ -38,6 +38,18 @@ fn suspend(id: &str, ms: u64) -> Event {
     }
 }
 
+fn measured(id: &str) -> Event {
+    Event::ReservationMeasured {
+        id: id.into(),
+        model: "qwen".into(),
+        n_ctx: 16384,
+        measured_bytes: 1200,
+        kv_bytes: 900,
+        reserved_before: 1300,
+        reserved_bytes: 1200,
+    }
+}
+
 fn started(id: &str) -> Event {
     Event::InferStarted {
         id: id.into(),
@@ -189,4 +201,53 @@ fn an_nvme_image_is_cold_without_a_model_load() {
     let r = compute_report(&events);
     assert_eq!((r.warm.n, r.cold.n), (0, 1));
     assert_eq!(r.cold.p50_ms, 305);
+}
+
+/// The pager journals `ReservationMeasured` when it opens the target's
+/// context, which is between the victim's `EvictSave` and the `ResumeLoad`.
+/// It is part of that switch, so it must not end the sequence: the Dec 25,
+/// 2026 GPU run read p50 5 ms where the journal held 14 + 5.
+#[test]
+fn a_reservation_measurement_inside_a_switch_does_not_split_it() {
+    let events = vec![evict("v", 14), measured("t"), resume("t", 5, "ram")];
+    let r = compute_report(&events);
+    assert_eq!((r.warm.n, r.cold.n), (1, 0));
+    assert_eq!(r.warm.p95_ms, 19);
+}
+
+/// Same rule on the cold side: dropping the `ModelLoaded` would not only
+/// lose the weight load, it would call the switch warm.
+#[test]
+fn a_reservation_measurement_after_a_model_load_keeps_the_switch_cold() {
+    let events = vec![
+        Event::ModelLoaded {
+            model: "qwen".into(),
+            duration_ms: 2500,
+        },
+        measured("t"),
+        resume("t", 30, "ram"),
+    ];
+    let r = compute_report(&events);
+    assert_eq!((r.warm.n, r.cold.n), (0, 1));
+    assert_eq!(r.cold.p95_ms, 2530);
+}
+
+/// It still carries nothing across a request: a first context with no image
+/// to restore ends at the infer that follows it.
+#[test]
+fn a_measured_cold_start_does_not_leak_into_the_next_switch() {
+    let events = vec![
+        Event::ModelLoaded {
+            model: "qwen".into(),
+            duration_ms: 3000,
+        },
+        measured("a1"),
+        started("a1"),
+        evict("a1", 10),
+        measured("a2"),
+        resume("a2", 40, "ram"),
+    ];
+    let r = compute_report(&events);
+    assert_eq!((r.warm.n, r.cold.n), (1, 0));
+    assert_eq!(r.warm.p95_ms, 50);
 }
