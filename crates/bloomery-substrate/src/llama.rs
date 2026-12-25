@@ -259,6 +259,21 @@ impl Substrate for LlamaSubstrate {
         Ok(handle)
     }
 
+    /// Tokenized the same way [`generate`] tokenizes a prompt (control
+    /// tokens parsed), minus the BOS, so the count is a floor of what infer
+    /// will decode.
+    fn count_tokens(&self, m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {
+        let arena = self
+            .models
+            .get(&m)
+            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
+        let tokens = arena
+            .borrow_owner()
+            .str_to_token(text, AddBos::Never)
+            .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
+        Ok(Some(u32::try_from(tokens.len()).unwrap_or(u32::MAX)))
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         let m = self
             .ctx_owner

@@ -22,6 +22,8 @@ use crate::{ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, Sub
 ///   stand-in for real KV-cache suspend/resume.
 pub struct FakeSubstrate {
     scripted_replies: VecDeque<Reply>,
+    /// See [`FakeSubstrate::set_token_count`].
+    bytes_per_token: Option<u32>,
     calls: Vec<String>,
     history: HashMap<CtxHandle, String>,
     models: HashSet<ModelHandle>,
@@ -67,6 +69,7 @@ impl FakeSubstrate {
     pub fn new() -> Self {
         Self {
             scripted_replies: VecDeque::new(),
+            bytes_per_token: None,
             calls: Vec::new(),
             history: HashMap::new(),
             models: HashSet::new(),
@@ -134,6 +137,13 @@ impl FakeSubstrate {
     /// Replies are served FIFO across the whole fake, regardless of context.
     pub fn script_reply(&mut self, r: Reply) {
         self.scripted_replies.push_back(r);
+    }
+
+    /// Makes [`Substrate::count_tokens`] answer `len / bytes_per_token`
+    /// for every model, standing in for a real tokenizer. `None` (the
+    /// default) answers `None`, as a substrate with no tokenizer does.
+    pub fn set_token_count(&mut self, bytes_per_token: Option<u32>) {
+        self.bytes_per_token = bytes_per_token;
     }
 
     /// Drops every reply still scripted, so a test can replace a fixture's
@@ -289,6 +299,13 @@ impl Substrate for FakeSubstrate {
 
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
+    }
+
+    fn count_tokens(&self, _m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {
+        Ok(self.bytes_per_token.map(|per| {
+            let per = per.max(1) as usize;
+            u32::try_from(text.len() / per).unwrap_or(u32::MAX)
+        }))
     }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {

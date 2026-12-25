@@ -212,6 +212,19 @@ pub trait Substrate {
         Ok(None)
     }
 
+    /// How many tokens `text` is for model `m`, counted by the model's own
+    /// tokenizer with no BOS added, or `None` when this substrate has no
+    /// tokenizer to ask.
+    ///
+    /// The pager's prompt pre-check uses this to refuse a prompt that cannot
+    /// fit with the real number instead of a characters-per-token guess. A
+    /// count without the BOS is a floor, which is what a pre-check wants: it
+    /// must never refuse a prompt that fits, and the exact check (cached
+    /// tokens, BOS and all) is the substrate's own at infer time.
+    fn count_tokens(&self, _m: ModelHandle, _text: &str) -> Result<Option<u32>, SubstrateError> {
+        Ok(None)
+    }
+
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError>;
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError>;

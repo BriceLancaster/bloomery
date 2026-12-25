@@ -80,8 +80,19 @@ const DEFAULT_CTX_OVERHEAD_BYTES: u64 = 0;
 /// cache lives on the GPU, so anything less would make its arithmetic a lie.
 const DEFAULT_N_GPU_LAYERS: u32 = u32::MAX;
 
-/// Conservative chars-per-token floor for the pre-tokenization prompt gate.
-const CHARS_PER_TOKEN: u64 = 3;
+/// Bytes per token the prompt pre-check assumes when the substrate has no
+/// tokenizer to count with ([`Substrate::count_tokens`] answered `None`, or
+/// the model is not loaded yet).
+///
+/// The pre-check must never refuse a prompt that fits, so this has to be a
+/// floor on the token count, which means a *high* bytes-per-token figure:
+/// English prose runs 4 to 5 bytes per token and code 3 to 4, so 8 only
+/// catches a prompt that is hopeless on any tokenizer. The exact check is the
+/// substrate's own, at infer time, and it refuses with the real numbers.
+/// This used to be 3, a ceiling rather than a floor: kvpress (Dec 25, 2026)
+/// saw prompts of about 9,700 real tokens refused as 16,836 against a 16,384
+/// window.
+const FALLBACK_BYTES_PER_TOKEN: u64 = 8;
 
 /// Priority and budget an API request that names neither is created with.
 ///
@@ -887,12 +898,12 @@ impl<S: Substrate> Pager<S> {
         stop: Option<&str>,
     ) -> Result<VerifiedReply, PagerError> {
         let requested = u64::from(max_tokens);
-        let (window_tokens, budget_check) = {
+        let (window_tokens, budget_check, model) = {
             let a = self
                 .table
                 .get(id)
                 .ok_or_else(|| PagerError::UnknownAgent(id.to_string()))?;
-            (a.window.tokens, a.budget.check(requested))
+            (a.window.tokens, a.budget.check(requested), a.model.clone())
         };
         if let Err(BudgetExhausted {
             remaining,
@@ -906,10 +917,14 @@ impl<S: Substrate> Pager<S> {
             });
         }
 
-        // Conservative chars->tokens floor. The substrate's real tokenizer is
-        // the backstop; this gate exists so an obviously-too-large prompt is
-        // refused with arithmetic instead of silently truncated (law 2).
-        let needed_tokens = (prompt.len() as u64 / CHARS_PER_TOKEN).saturating_add(requested);
+        // A floor on the prompt's tokens: the model's own count when the
+        // substrate can give one, a loose bytes bound otherwise. The
+        // substrate's exact check is the backstop; this gate exists so a
+        // prompt that cannot fit is refused with arithmetic before any
+        // paging happens, and never one that could (law 2).
+        let needed_tokens = self
+            .prompt_token_floor(&model, prompt)
+            .saturating_add(requested);
         if needed_tokens > u64::from(window_tokens) {
             jrnl::refusal(
                 &mut self.journal,
@@ -961,6 +976,21 @@ impl<S: Substrate> Pager<S> {
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
         Ok(verified)
+    }
+
+    /// A floor on how many tokens `prompt` is for `model` — see
+    /// [`FALLBACK_BYTES_PER_TOKEN`]. A tokenizer error is not this gate's to
+    /// report: infer tokenizes the same text and names it there.
+    fn prompt_token_floor(&self, model: &str, prompt: &str) -> u64 {
+        let counted = self
+            .models
+            .get(model)
+            .and_then(|entry| entry.handle)
+            .and_then(|handle| self.substrate.count_tokens(handle, prompt).ok().flatten());
+        match counted {
+            Some(tokens) => u64::from(tokens),
+            None => prompt.len() as u64 / FALLBACK_BYTES_PER_TOKEN,
+        }
     }
 
     /// Renders chat messages with the model's own template, or `None` when
