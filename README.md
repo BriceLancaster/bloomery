@@ -91,6 +91,8 @@ semantic store, appliance boot) is not built. See
   equal-priority time-share's quantum still to run, or a held agent's hold
   still to lapse. `null` means waiting alone will not help. `/v1` sends the
   same `Retry-After` on its `503 residency_refused`.
+  Calls without an agent header share one wait per model, so one that comes
+  back after `Retry-After` is not made to wait again.
 * **Boot-time POST.** The daemon probes *itself* with [assay](https://github.com/bricelancasterwcp-sudo/assay)
   and attaches the resulting capability profile, so admission can be gated on a
   measured verdict rather than a promise.
