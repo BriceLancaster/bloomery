@@ -741,7 +741,10 @@ fn v1_chat_completions_strips_space_prefixed_bot_and_user_markers() {
 
 #[test]
 fn v1_chat_completions_strips_a_newline_then_space_user_marker() {
-    let content = v1_scripted_content("你好！\n user: Say hello in one short sentence.");
+    let content = v1_scripted_reply(
+        "Say hello in one short sentence.",
+        "你好！\n user: Say hello in one short sentence.",
+    );
     assert_eq!(content, "你好！");
 }
 
@@ -767,7 +770,24 @@ fn v1_chat_completions_does_not_truncate_subsystem_or_super_user_colons() {
     );
 }
 
+/// `system:` and `user:` are ordinary text too. Cutting at them returned
+/// "Operating" for "Operating system: Linux", with `finish_reason: "stop"`.
+#[test]
+fn v1_chat_completions_keeps_role_words_that_are_ordinary_text() {
+    for text in [
+        "Operating system: Linux",
+        "services:\n  web:\n    user: root",
+        "Pass the user: field in the JSON body.",
+    ] {
+        assert_eq!(v1_scripted_content(text), text);
+    }
+}
+
 fn v1_scripted_content(text: &str) -> String {
+    v1_scripted_reply("hi", text)
+}
+
+fn v1_scripted_reply(prompt: &str, text: &str) -> String {
     use bloomery_daemon::agents::ImageStore;
     use bloomery_daemon::pager::Pager;
     use bloomery_substrate::fake::FakeSubstrate;
@@ -815,11 +835,17 @@ fn v1_scripted_content(text: &str) -> String {
     pager.set_allow_unprofiled(true);
     let pager = std::sync::Mutex::new(pager);
 
+    let request = serde_json::json!({
+        "model": "qwen",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 64
+    })
+    .to_string();
     let (st, body) = bloomery_daemon::test_support::dispatch_v1_fake(
         &pager,
         "POST",
         "/v1/chat/completions",
-        r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":64}"#,
+        &request,
         None,
     );
     assert_eq!(st, 200, "{body}");

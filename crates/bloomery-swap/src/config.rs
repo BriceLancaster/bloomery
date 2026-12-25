@@ -48,6 +48,9 @@ impl EngineKind {
 /// Paths, ports, and timeouts. Defaults match Brice's Linux PC.
 #[derive(Debug, Clone)]
 pub struct SwapConfig {
+    /// File named by `--config`, passed on to the restore watchdog so it
+    /// restores with the same launcher.
+    pub config_path: Option<PathBuf>,
     pub engine: EngineKind,
     pub basalt_host: String,
     pub basalt_port: u16,
@@ -84,6 +87,7 @@ pub struct SwapConfig {
 impl Default for SwapConfig {
     fn default() -> Self {
         Self {
+            config_path: None,
             engine: EngineKind::Basalt,
             basalt_host: "127.0.0.1".into(),
             basalt_port: 8081,
@@ -172,7 +176,10 @@ impl SwapConfig {
     }
 
     pub fn load(path: Option<&PathBuf>) -> Result<Self, SwapError> {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            config_path: path.cloned(),
+            ..Self::default()
+        };
         let file_path = path
             .cloned()
             .or_else(|| env::var_os("BLOOMERY_SWAP_CONFIG").map(PathBuf::from))

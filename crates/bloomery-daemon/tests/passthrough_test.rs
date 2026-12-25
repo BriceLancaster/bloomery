@@ -483,11 +483,10 @@ fn abandoned_swap_restore_brings_basalt_back_without_a_manual_start() {
         "stop_wait_secs": 2,
         "poll_ms": 50
     });
-    std::fs::write(
-        lock_path.with_extension("restore"),
-        serde_json::to_vec_pretty(&journal).unwrap(),
-    )
-    .unwrap();
+    let journal: bloomery_swap::journal::RestoreJournal = serde_json::from_value(journal).unwrap();
+    bloomery_swap::journal::write_journal(&lock_path.with_extension("restore"), &journal).unwrap();
+    // The daemon runs only the launcher its own swap config names.
+    std::env::set_var("BLOOMERY_SWAP_BASALT_LAUNCHER", &launcher);
 
     let (_port, handle) = serve_fake_with_passthrough(cfg(basalt_port, lock_path.clone()));
     let deadline = Instant::now() + Duration::from_secs(6);

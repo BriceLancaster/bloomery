@@ -200,7 +200,7 @@ impl Host for LiveHost {
         let path = journal_path_for(&self.cfg);
         let journal = RestoreJournal::from_config(&self.cfg, true, started_comfy);
         write_journal(&path, &journal)?;
-        spawn_restore_watchdog(&path)?;
+        spawn_restore_watchdog(&path, self.cfg.config_path.as_deref())?;
         Ok(())
     }
 
@@ -265,22 +265,27 @@ fn wait_for_starttime(pid: u32) -> Option<String> {
     None
 }
 
-pub fn spawn_restore_watchdog(journal: &std::path::Path) -> Result<(), SwapError> {
+pub fn spawn_restore_watchdog(journal: &Path, config: Option<&Path>) -> Result<(), SwapError> {
     let exe = std::env::current_exe()
         .map_err(|e| SwapError::Io(format!("could not find bloomery-swap binary: {e}")))?;
-    spawn_restore_watchdog_with(&exe, journal)
+    spawn_restore_watchdog_with(&exe, journal, config)
 }
 
 pub fn spawn_restore_watchdog_with(
-    exe: &std::path::Path,
-    journal: &std::path::Path,
+    exe: &Path,
+    journal: &Path,
+    config: Option<&Path>,
 ) -> Result<(), SwapError> {
     if watchdog_running(journal) {
         return Ok(());
     }
     let pid = std::process::id();
     let starttime = process_starttime(pid).unwrap_or_else(|| "0".into());
-    let child = Command::new(exe)
+    let mut command = Command::new(exe);
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    let child = command
         .arg("--watch-restore")
         .arg(journal)
         .arg(pid.to_string())

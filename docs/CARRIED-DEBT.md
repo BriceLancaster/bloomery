@@ -1907,6 +1907,10 @@ requested context window; still unaddressed, unchanged by this turn.
   boot-time free budget. A fitting admission is allowed when the only
   external occupancy was already present at boot. Bloomery's own post-boot
   GPU memory, including an uncharged CUDA context, is not external growth.
+  **Amended 2026-12-24:** growth no longer refuses ahead of the planner, which
+  had disabled eviction. The planner's room is `budget - max(overhead, growth)
+  - charged`, and it may evict to fit. Basalt's PIDs are looked up on every
+  sample, because a GPU swap restarts it under a new one.
 - **Anti-ratchet**: self-measured (POST) profiles never clamp geometry
   via `measured_ceiling`; external profiles do.
 - **`SendLlama`**: the `unsafe impl Send` lives in the daemon beside

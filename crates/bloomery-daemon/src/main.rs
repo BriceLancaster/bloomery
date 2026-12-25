@@ -614,7 +614,8 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         spec.weights_vram_mib(),
         geometry.weights_vram_bytes,
     );
-    let basalt_pids = basalt_gpu_pids(&substrate);
+    let (child_pid, listen_port) = (substrate.child_pid(), substrate.listen_port());
+    let basalt_pids = basalt_gpu_pids(child_pid, listen_port);
     let probed_free = free_vram_bytes(smi);
     let basalt_own = sum_process_vram_bytes(smi, &basalt_pids);
     let resident = bloomery_daemon::basalt_boot::basalt_resident_bytes(
@@ -642,11 +643,15 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     };
     pager.set_boot_used_bytes(boot_external);
     pager.set_used_vram(Box::new(move || used_vram_bytes(smi)));
-    let own_pids = basalt_pids.clone();
+    let identified_at_boot = basalt_own.is_some();
     pager.set_own_vram(Box::new(move || {
         bloomery_daemon::basalt_boot::own_vram_with_basalt(
             process_vram_bytes(smi, pid),
-            sum_process_vram_bytes(smi, &own_pids).or(Some(0)),
+            bloomery_daemon::basalt_boot::live_basalt_bytes(
+                identified_at_boot,
+                || basalt_gpu_pids(child_pid, listen_port),
+                |pids| sum_process_vram_bytes(smi, pids),
+            ),
         )
     }));
     pager.set_overhead_bytes(config.overhead_mib.saturating_mul(1024 * 1024));
@@ -790,16 +795,15 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     }
 }
 
-/// PIDs that may hold the already-loaded Basalt pack: the spawned child and
-/// its descendants, or the listeners on an attached `base_url` port.
+/// PIDs that may hold the Basalt pack right now: the child this daemon
+/// spawned, whatever listens on Basalt's port, and their descendants. Both
+/// are needed because a GPU swap replaces a spawned child with a detached
+/// process on the same port. The child is not reaped while the substrate
+/// holds it, so its PID cannot be reused by an unrelated process.
 #[cfg(feature = "basalt")]
-fn basalt_gpu_pids(substrate: &bloomery_substrate::basalt::BasaltSubstrate) -> Vec<u32> {
-    let mut roots = Vec::new();
-    if let Some(pid) = substrate.child_pid() {
-        roots.push(pid);
-    } else {
-        roots.extend(bloomery_swap::proc::listener_pids(substrate.listen_port()));
-    }
+fn basalt_gpu_pids(child_pid: Option<u32>, listen_port: u16) -> Vec<u32> {
+    let mut roots = bloomery_swap::proc::listener_pids(listen_port);
+    roots.extend(child_pid);
     let mut pids = roots.clone();
     for root in roots {
         pids.extend(bloomery_swap::proc::descendants(root));

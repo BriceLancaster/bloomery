@@ -51,7 +51,7 @@ pub fn recover_abandoned_locked(cfg: &SwapConfig) -> Result<bool, SwapError> {
         return Ok(false);
     }
     let mut live_cfg = cfg.clone();
-    journal.apply_to(&mut live_cfg);
+    journal.apply_to(&mut live_cfg)?;
     let abort = Arc::new(AtomicBool::new(false));
     let mut host = LiveHost::new(live_cfg, abort);
     recover_with_host(&mut host, cfg, &journal)

@@ -1,0 +1,136 @@
+//! Removes leaked turns from `/v1` chat replies.
+//!
+//! The fallback template writes turns as `{role}: {content}\n`, so a model
+//! that runs past its own turn can emit another `user:` or `bot:` turn. Words
+//! like `system:` are also ordinary text ("Operating system: Linux"), and
+//! cutting those silently loses part of the answer. A marker on its own line
+//! start is always a turn. Anywhere else it needs evidence: the text after it
+//! repeats a message from this request, or starts the reply over.
+
+/// Default `/v1` stop when the caller does not pass `stop`: the start of the
+/// next turn in the fallback template. The substrate takes one stop string,
+/// so other leaks are removed from the returned text by [`strip_chat_stops`].
+pub const DEFAULT_CHAT_STOP: &str = "\nuser:";
+
+/// Roles a leaked turn can open with. `bot` is a spelling some models use for
+/// `assistant`.
+const CHAT_ROLES: &[&str] = &["user", "assistant", "system", "bot"];
+
+/// Special tokens native Basalt infer can leak into `Reply::text`.
+/// llama.cpp already renders control tokens as empty pieces.
+const CHAT_EOS_TOKENS: &[&str] = &["<|endoftext|>", "<|im_end|>"];
+
+/// Cuts `text` at the first leaked EOS token or turn. `turns` holds the
+/// request's `(role, content)` messages. A reply without a leak is unchanged.
+pub fn strip_chat_stops(text: &str, turns: &[(&str, &str)]) -> String {
+    let eos = CHAT_EOS_TOKENS.iter().filter_map(|t| text.find(t)).min();
+    let body = &text[..eos.unwrap_or(text.len())];
+    match first_leaked_turn(body, turns) {
+        Some(idx) => body[..idx].trim_end().to_string(),
+        None if eos.is_some() => body.trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
+fn first_leaked_turn(text: &str, turns: &[(&str, &str)]) -> Option<usize> {
+    CHAT_ROLES
+        .iter()
+        .filter_map(|role| {
+            let marker = format!("{role}:");
+            text.match_indices(marker.as_str())
+                .map(|(idx, _)| idx)
+                .find(|&idx| is_leaked_turn(text, idx, role, turns))
+        })
+        .min()
+}
+
+fn is_leaked_turn(text: &str, idx: usize, role: &str, turns: &[(&str, &str)]) -> bool {
+    let before = &text[..idx];
+    if before.trim().is_empty() || before.ends_with('\n') {
+        return true;
+    }
+    if !before.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let after = text[idx + role.len() + 1..].trim_start();
+    if role == "user" || role == "system" {
+        return repeats_message(after, role, turns);
+    }
+    repeats_message(after, "assistant", turns) || starts_over(before, after)
+}
+
+fn repeats_message(after: &str, role: &str, turns: &[(&str, &str)]) -> bool {
+    turns.iter().any(|(turn_role, content)| {
+        let content = content.trim();
+        *turn_role == role && !content.is_empty() && after.starts_with(content)
+    })
+}
+
+/// True when a second attempt at the same answer follows the marker, as in
+/// `1. dog\n2. cat bot:\n1. fish`: both begin with the same word.
+fn starts_over(before: &str, after: &str) -> bool {
+    match (
+        before.split_whitespace().next(),
+        after.split_whitespace().next(),
+    ) {
+        (Some(first), Some(again)) => first == again,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PETS: &[(&str, &str)] = &[("user", "Name two pets as a bulleted list.")];
+
+    #[test]
+    fn keeps_role_words_that_are_ordinary_text() {
+        for text in [
+            "Operating system: Linux",
+            "Pass the user: field in the JSON body.",
+            "services:\n  web:\n    user: root\n    image: nginx",
+            "To set up a bot:\n1. Create an app\n2. Copy the token",
+            "Google assistant: a voice service",
+            "Ask the robot: yes",
+            "contact super_user: now",
+            "a nonassistant: role",
+            "hello there",
+        ] {
+            assert_eq!(strip_chat_stops(text, PETS), text);
+        }
+    }
+
+    #[test]
+    fn strips_a_mid_line_turn_that_starts_the_answer_over() {
+        for text in [
+            "1. dog\n2. cat bot:\n1. fish\n2. hamster.",
+            "1. dog\n2. cat bot: 1. dog\n2. cat user: Name two pets as a bulleted list.",
+            "1. dog\n2. cat bot:\n1. cat\n2. fish.<|endoftext|>",
+        ] {
+            assert_eq!(strip_chat_stops(text, PETS), "1. dog\n2. cat");
+        }
+    }
+
+    #[test]
+    fn strips_a_mid_line_turn_that_repeats_a_request_message() {
+        let turns = [("system", "Be brief."), ("user", "Say hello.")];
+        assert_eq!(strip_chat_stops("Hi!\n user: Say hello.", &turns), "Hi!");
+        assert_eq!(strip_chat_stops("Hi! system: Be brief.", &turns), "Hi!");
+    }
+
+    #[test]
+    fn strips_a_role_marker_at_a_line_start_or_reply_start() {
+        assert_eq!(strip_chat_stops("hello\nassistant: leaked", PETS), "hello");
+        assert_eq!(strip_chat_stops("hello\nbot:", PETS), "hello");
+        assert_eq!(strip_chat_stops("user: leaked", PETS), "");
+        assert_eq!(strip_chat_stops(" bot: leaked", PETS), "");
+    }
+
+    #[test]
+    fn strips_eos_tokens() {
+        assert_eq!(strip_chat_stops("hello<|endoftext|>", PETS), "hello");
+        assert_eq!(strip_chat_stops("hello<|im_end|>", PETS), "hello");
+        assert_eq!(strip_chat_stops("<|endoftext|>", PETS), "");
+    }
+}

@@ -26,8 +26,8 @@ pub fn parse_basalt_meta(path: &Path) -> Result<GgufMeta, GgufError> {
     let file_len = std::fs::metadata(path)
         .map_err(|e| GgufError::Basalt(format!("{}: {e}", path.display())))?
         .len();
-    let mut file = File::open(path)
-        .map_err(|e| GgufError::Basalt(format!("{}: {e}", path.display())))?;
+    let mut file =
+        File::open(path).map_err(|e| GgufError::Basalt(format!("{}: {e}", path.display())))?;
 
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic).map_err(|e| {
@@ -101,16 +101,13 @@ pub fn parse_basalt_meta(path: &Path) -> Result<GgufMeta, GgufError> {
         )));
     }
 
-    file.seek(SeekFrom::Start(offset)).map_err(|e| {
-        GgufError::Basalt(format!("{}: cannot seek to meta: {e}", path.display()))
-    })?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| GgufError::Basalt(format!("{}: cannot seek to meta: {e}", path.display())))?;
     let mut raw = vec![0u8; bytes as usize];
-    file.read_exact(&mut raw).map_err(|e| {
-        GgufError::Basalt(format!("{}: cannot read meta: {e}", path.display()))
-    })?;
-    let doc: Value = serde_json::from_slice(&raw).map_err(|e| {
-        GgufError::Basalt(format!("{}: meta is not JSON: {e}", path.display()))
-    })?;
+    file.read_exact(&mut raw)
+        .map_err(|e| GgufError::Basalt(format!("{}: cannot read meta: {e}", path.display())))?;
+    let doc: Value = serde_json::from_slice(&raw)
+        .map_err(|e| GgufError::Basalt(format!("{}: meta is not JSON: {e}", path.display())))?;
     let kv = doc.get("gguf_kv").ok_or_else(|| {
         GgufError::Basalt(format!("{}: meta has no gguf_kv object", path.display()))
     })?;

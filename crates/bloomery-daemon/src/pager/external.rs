@@ -15,8 +15,9 @@ use super::{Pager, PagerError, UsedVramFn};
 
 /// Outcome of the admission-time external residual check.
 pub(super) enum ExternalAdmission {
-    /// Probe unwired, or residual measured and fits beside current charges.
-    Proceed,
+    /// Outside bytes that appeared after boot. Zero when the probe is
+    /// unwired or nothing grew. Placement holds these back from the budget.
+    Growth(u64),
     /// Sample missing or self-contradictory: cap residency at one agent.
     UnmeasuredCap,
 }
@@ -46,77 +47,30 @@ impl<S: Substrate> Pager<S> {
         self.boot_used_bytes = boot_used_bytes;
     }
 
-    /// Bytes this pager has already charged: loaded effective weights plus
-    /// resident reservations. The same two sums placement already uses.
-    pub(super) fn charged_bytes(&self) -> u64 {
-        self.loaded_weights_bytes()
-            .saturating_add(self.resident_reserved_bytes())
-    }
-
-    /// Samples used bytes and decides whether this admission may proceed
-    /// on the static budget, must fall back to the unmeasured cap, or
-    /// must refuse because post-boot external growth leaves no room for
-    /// the new demand.
+    /// Samples used bytes and reports post-boot external growth, or that it
+    /// could not be measured.
     ///
-    /// Does not read `memory.free`. The static budget is consulted only
-    /// when growth was actually measured, and only as the boot-time
-    /// total already stored on the pager.
-    pub(super) fn check_external_admission(
-        &mut self,
-        id: &str,
-        demand: u64,
-        window_tokens: u32,
-    ) -> Result<ExternalAdmission, PagerError> {
+    /// This never refuses. Growth shrinks the room placement plans against,
+    /// and the planner still decides whether evicting a resident makes the
+    /// request fit. Does not read `memory.free`.
+    pub(super) fn sample_external_growth(&mut self) -> Result<ExternalAdmission, PagerError> {
         if !self.used_vram_wired {
-            return Ok(ExternalAdmission::Proceed);
+            return Ok(ExternalAdmission::Growth(0));
         }
-
-        let charged = self.charged_bytes();
-        let growth = match (
-            outside_used_bytes((self.used_vram)(), (self.own_vram)()),
-            self.boot_used_bytes,
-        ) {
-            (Some(external), Some(boot_external)) => Some(external.saturating_sub(boot_external)),
-            _ => None,
-        };
-        match growth {
-            None => {
-                if !self.external_vram_unmeasured_logged {
-                    self.external_vram_unmeasured_logged = true;
-                    jrnl::degraded(
-                        &mut self.journal,
-                        "external vram unmeasured; residency capped at 1 agent".to_string(),
-                    )?;
-                }
-                Ok(ExternalAdmission::UnmeasuredCap)
-            }
-            Some(growth) => {
-                if let Some(total) = self.probe_free_vram()? {
-                    if growth.saturating_add(charged).saturating_add(demand) > total {
-                        jrnl::scheduler_decision(&mut self.journal, id, "refuse", &[])?;
-                        let free = total.saturating_sub(charged).saturating_sub(growth);
-                        let detail = format!(
-                            "external vram: needed {demand} B, growth {growth} B, \
-                             charged {charged} B vs budget {total} B"
-                        );
-                        jrnl::refusal(
-                            &mut self.journal,
-                            id,
-                            u64::from(window_tokens),
-                            window_tokens,
-                            detail,
-                        )?;
-                        return Err(PagerError::Refused {
-                            needed: demand,
-                            free,
-                            reclaimable: 0,
-                            max_placeable_tokens: None,
-                        });
-                    }
-                }
-                Ok(ExternalAdmission::Proceed)
-            }
+        let external = outside_used_bytes((self.used_vram)(), (self.own_vram)());
+        if let (Some(external), Some(boot_external)) = (external, self.boot_used_bytes) {
+            return Ok(ExternalAdmission::Growth(
+                external.saturating_sub(boot_external),
+            ));
         }
+        if !self.external_vram_unmeasured_logged {
+            self.external_vram_unmeasured_logged = true;
+            jrnl::degraded(
+                &mut self.journal,
+                "external vram unmeasured; residency capped at 1 agent".to_string(),
+            )?;
+        }
+        Ok(ExternalAdmission::UnmeasuredCap)
     }
 }
 

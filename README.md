@@ -187,8 +187,10 @@ Limits after Phase 2a, all known and none hidden:
   sample), plus current charges, plus the new demand. Bloomery's own
   post-boot GPU memory is not external growth. A missing or
   self-contradictory used sample stays unmeasured (`None`, never zero) and
-  caps residency at one agent. Growth that leaves no room for the new
-  admission refuses with the arithmetic.
+  caps residency at one agent. Growth spends the configured overhead margin
+  first; beyond that it shrinks the room agents are planned into. Residents
+  can still be evicted to make room, and a request that does not fit even
+  then is refused with the arithmetic.
 * **Weights are charged but never evicted.** They spend from the same budget
   KV does, so residency planning is honest about them; nothing, however,
   unloads a model automatically to make room. `POST /models/{m}/unload` is the

@@ -106,7 +106,8 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<FakeState>>) -
             if st.overflow_infer {
                 return (413, b"prompt would exceed the window".to_vec());
             }
-            let req: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
+            let req: serde_json::Value =
+                serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(entry) = st.sessions.get_mut(id) {
                 entry.extend_from_slice(prompt.as_bytes());
@@ -257,7 +258,9 @@ fn pager_size_mismatch_cold_starts() {
     pager.infer(&agent.id, "again", 8, None).unwrap();
     let events = replay(&dir.join("j.jsonl")).unwrap();
     assert!(
-        events.iter().any(|e| matches!(e, Event::Degraded { reason } if reason.contains("invalidated"))),
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Degraded { reason } if reason.contains("invalidated"))),
         "{events:?}"
     );
 }
