@@ -69,6 +69,11 @@ use crate::pager::{Pager, PagerError};
 /// `prompt_too_large` refusal driven entirely by a field they never set.
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
+/// Default `/v1` stop when the caller does not pass `stop`. The fallback
+/// template starts the next turn with this marker, so generation must end
+/// there instead of echoing another `user:` / `assistant:` pair.
+const DEFAULT_CHAT_STOP: &str = "\nuser:";
+
 /// The wire's terminal SSE event, verbatim (D3): a bare `data: [DONE]`
 /// line, blank-line terminated like every other SSE event.
 const SSE_DONE: &str = "data: [DONE]\n\n";
@@ -433,9 +438,10 @@ fn chat_completions<S: Substrate>(
         }
     }
 
-    // Protocol §11: the `/v1` chat surface is untouched by envelope-v3 — it
-    // always passes `stop: None`, never a task-loop stop sequence.
-    let infer_result = p.infer(&agent_id, &prompt, max_tokens, None);
+    // Protocol §11: the `/v1` chat surface never passes the task-loop
+    // `</action>` stop. It does pass the fallback-template turn boundary so
+    // a completion cannot run on into another `user:` turn.
+    let infer_result = p.infer(&agent_id, &prompt, max_tokens, Some(DEFAULT_CHAT_STOP));
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
     // <term>)" parenthetical — looked up from the still-live agent, since
@@ -473,12 +479,13 @@ fn chat_completions<S: Substrate>(
             let completion_id = format!("chatcmpl-{agent_id}-{created}");
             let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
             let headers = vec![("X-Bloomery-Template", "fallback".to_string())];
+            let content = strip_chat_stop(&reply.text, DEFAULT_CHAT_STOP);
             if req.stream.unwrap_or(false) {
                 let sse = render_sse(
                     &completion_id,
                     created,
                     &req.model,
-                    &reply.text,
+                    &content,
                     reply.prompt_tokens,
                     reply.completion_tokens,
                     total_tokens,
@@ -496,7 +503,7 @@ fn chat_completions<S: Substrate>(
                     "model": req.model,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": reply.text},
+                        "message": {"role": "assistant", "content": content},
                         "finish_reason": "stop",
                     }],
                     "usage": {
@@ -534,6 +541,15 @@ fn fallback_prompt(messages: &[ChatMessage]) -> String {
     }
     out.push_str("assistant: ");
     out
+}
+
+/// Drop the default turn boundary, and anything the model wrote after it,
+/// from the assistant message. A reply that never hit the stop is unchanged.
+fn strip_chat_stop(text: &str, stop: &str) -> String {
+    match text.find(stop) {
+        Some(idx) => text[..idx].to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// Renders the buffered-SSE wire format D3 calls for: one delta chunk

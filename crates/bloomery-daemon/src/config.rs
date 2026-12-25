@@ -410,6 +410,15 @@ pub struct BasaltDaemonConfig {
     pub max_context: u32,
     #[serde(default)]
     pub conversation_cache_mib: u64,
+    /// `--ple-io` mode passed when spawning Basalt, for example `direct`.
+    #[serde(default)]
+    pub ple_io: Option<String>,
+    /// `--max-running` passed when spawning Basalt.
+    #[serde(default)]
+    pub max_running: Option<u32>,
+    /// Extra flags appended to the spawned `basalt serve` command.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
 }
 
 impl Default for BasaltDaemonConfig {
@@ -422,6 +431,9 @@ impl Default for BasaltDaemonConfig {
             kv: default_basalt_kv(),
             max_context: default_basalt_max_context(),
             conversation_cache_mib: 0,
+            ple_io: None,
+            max_running: None,
+            extra_args: Vec::new(),
         }
     }
 }

@@ -609,11 +609,9 @@ fn an_ephemeral_agent_is_minted_at_the_pagers_configured_budget() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Protocol §11: "the `/v1` chat surface is untouched" by envelope-v3 — the
-/// `stop` this route's `Pager::infer` call carries is always `None`, never
-/// the task loop's `</action>` sequence, observed the way `X-Bloomery-Agent`
-/// binding is (`FakeSubstrate`, via `fake_pager_for_v1`/`dispatch_v1_fake`,
-/// no socket).
+/// Protocol §11: the `/v1` chat surface never passes the task loop's
+/// `</action>` sequence. It does pass the fallback template's turn
+/// boundary so generation cannot echo another `user:` turn.
 #[test]
 fn v1_chat_completions_always_infers_with_no_stop_sequence() {
     let (dir, pager) = bloomery_daemon::test_support::fake_pager_for_v1();
@@ -630,10 +628,69 @@ fn v1_chat_completions_always_infers_with_no_stop_sequence() {
     let p = pager.lock().unwrap();
     assert_eq!(
         p.substrate().infer_stops(),
-        &[None],
-        "the /v1 surface must never pass a task-loop stop sequence"
+        &[Some("\nuser:".to_string())],
+        "the /v1 surface must stop at the fallback template turn boundary"
     );
     drop(p);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A completion that ran past the assistant turn used to echo
+/// `\nuser: ...\nassistant: ...` up to `max_tokens`. The default stop
+/// cuts that off, and the returned content drops the boundary itself.
+#[test]
+fn v1_chat_completions_strips_the_default_turn_boundary() {
+    use bloomery_daemon::agents::ImageStore;
+    use bloomery_daemon::pager::Pager;
+    use bloomery_substrate::fake::FakeSubstrate;
+    use bloomery_substrate::Reply;
+
+    let dir = std::env::temp_dir().join(format!("bloomery-v1-chat-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = bloomery_core::journal::Journal::open(&dir.join("j.jsonl")).unwrap();
+    let images = ImageStore::new(&dir.join("img")).unwrap();
+    let mut fake = FakeSubstrate::new();
+    fake.script_reply(Reply {
+        text: "hello there\nuser: again\nassistant: leaked".into(),
+        prompt_tokens: Some(8),
+        completion_tokens: Some(12),
+        duration_ms: 1,
+    });
+    let mut pager = Pager::new(fake, journal, images, Box::new(|| Some(1 << 30)));
+    let gguf = dir.join("qwen.gguf");
+    std::fs::write(&gguf, b"weights").unwrap();
+    pager
+        .register_model(
+            "qwen",
+            &gguf,
+            bloomery_core::gguf::GgufMeta {
+                arch: "qwen2".into(),
+                layers: 28,
+                attention_layers: 28,
+                kv_heads: 4,
+                head_dim: 128,
+                training_ctx: 4096,
+                weights_bytes: 1000,
+                value_length: None,
+                recurrent_state_bytes: 0,
+            },
+            None,
+        )
+        .unwrap();
+    pager.set_allow_unprofiled(true);
+    let pager = std::sync::Mutex::new(pager);
+
+    let (st, body) = bloomery_daemon::test_support::dispatch_v1_fake(
+        &pager,
+        "POST",
+        "/v1/chat/completions",
+        r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":64}"#,
+        None,
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "hello there");
     let _ = std::fs::remove_dir_all(dir);
 }
 

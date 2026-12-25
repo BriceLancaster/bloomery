@@ -783,10 +783,14 @@ assay = { enabled = false, python = "python3" }
 
 [basalt]
 bin = "/opt/basalt/bin/basalt"
+host = "127.0.0.1"
 port = 8082
 kv = "int8"
 max_context = 65536
 conversation_cache_mib = 0
+ple_io = "direct"
+max_running = 1
+extra_args = ["--fit-max-tokens", "4096"]
 
 [models.qwen4]
 path = "/models/Qwen4-35B-A3B-abliterated-NVFP4.basalt"
@@ -797,9 +801,19 @@ weights_vram_mib = 12288
 "#;
     let path = write_temp_toml("basalt-native.toml", toml);
     let config = load_config(&path).unwrap();
-    assert_eq!(config.basalt.bin, std::path::PathBuf::from("/opt/basalt/bin/basalt"));
+    assert_eq!(
+        config.basalt.bin,
+        std::path::PathBuf::from("/opt/basalt/bin/basalt")
+    );
+    assert_eq!(config.basalt.host, "127.0.0.1");
     assert_eq!(config.basalt.port, 8082);
     assert_eq!(config.basalt.conversation_cache_mib, 0);
+    assert_eq!(config.basalt.ple_io.as_deref(), Some("direct"));
+    assert_eq!(config.basalt.max_running, Some(1));
+    assert_eq!(
+        config.basalt.extra_args,
+        vec!["--fit-max-tokens".to_string(), "4096".to_string()]
+    );
     let spec = config.models.get("qwen4").unwrap();
     assert_eq!(
         spec.path(),
@@ -826,4 +840,8 @@ llama = "/models/llama.gguf"
     assert_eq!(config.basalt.conversation_cache_mib, 0);
     assert_eq!(config.basalt.kv, "int8");
     assert_eq!(config.basalt.port, 8082);
+    assert_eq!(config.basalt.host, "127.0.0.1");
+    assert_eq!(config.basalt.ple_io, None);
+    assert_eq!(config.basalt.max_running, None);
+    assert!(config.basalt.extra_args.is_empty());
 }
