@@ -162,6 +162,14 @@ stopped before the swap, the journal does not ask for a restore. The
 watchdog exits when that journal is cleared, so a long-lived MCP server
 does not keep one idle watchdog per swap.
 
+The journal is written with mode 0600. It is ignored with an error unless it
+is a regular file that you own and only you can write. It records which
+launcher the swap used, but a restore only runs the launcher named in the
+restorer's own swap config. If the two differ, nothing is started and the
+journal stays in place. The daemon reads `~/.config/bloomery/swap.toml`, so
+put a custom launcher there. If you ran the swap with `--config`, its watchdog
+uses the same file, and so can `bloomery-swap --config <path> --recover`.
+
 Every restore path starts Basalt or llama.cpp in its own session and leaves
 it running after the process that restored it exits. Closing
 `bloomery-swap --mcp` or its process tree does not stop that restored

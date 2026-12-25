@@ -280,15 +280,22 @@ fn serve_inner<S: Substrate + Send + 'static>(
         let stop_flag = Arc::clone(&stop);
         let watch = std::thread::spawn(move || {
             let swap_cfg = bloomery_swap::SwapConfig::load(None).unwrap_or_default();
+            let mut last_error = String::new();
             while !stop_flag.load(Ordering::SeqCst) {
                 if bloomery_swap::restore_pending(&lock_path)
                     && !bloomery_swap::lock::swap_in_progress(&lock_path)
                 {
                     if let Err(err) = bloomery_swap::recover_abandoned_at(&lock_path, &swap_cfg) {
-                        if !matches!(err, bloomery_swap::SwapError::ComfyConflict { .. }) {
+                        // This polls four times a second, so a standing
+                        // failure is reported once, not on every pass.
+                        let text = err.to_string();
+                        if !matches!(err, bloomery_swap::SwapError::ComfyConflict { .. })
+                            && text != last_error
+                        {
                             eprintln!(
-                                "bloomery-daemon: Basalt restore after swap crash failed: {err}"
+                                "bloomery-daemon: Basalt restore after swap crash failed: {text}"
                             );
+                            last_error = text;
                         }
                     }
                 }
