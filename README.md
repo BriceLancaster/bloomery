@@ -288,6 +288,11 @@ Limits after Phase 2a, all known and none hidden:
   sibling: it still sizes an agent as if it were alone. The 2026-09-01
   placement-time downsize stays rejected. The remaining sibling-blindness
   is [carried debt](docs/CARRIED-DEBT.md), not a surprise.
+* **A llama.cpp context that cannot be created with no agent resident costs a
+  model reload.** On the GPU such failures outlasted the shortage that caused
+  them until the weights were reloaded, so the pager reloads them and tries
+  once more, at most every 10 s per model, and journals it. The cause is not
+  known.
 * **The VRAM probe is `nvidia-smi`-only.** Anywhere else it reports
   *unmeasured* (`None`, never zero) and residency falls back to a cap of one
   resident agent, journaled as a degradation.

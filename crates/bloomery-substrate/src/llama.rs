@@ -300,6 +300,11 @@ impl Substrate for LlamaSubstrate {
         Ok(Some(u32::try_from(tokens.len()).unwrap_or(u32::MAX)))
     }
 
+    /// Seen live: see the daemon's `pager::context_reload`.
+    fn reload_recovers_contexts(&self) -> bool {
+        true
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         let m = self
             .ctx_owner

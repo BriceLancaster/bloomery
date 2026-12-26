@@ -24,6 +24,7 @@
 
 mod anonymous_wait;
 mod codec_gate;
+mod context_reload;
 mod drift_watch;
 mod error;
 mod external;
@@ -275,6 +276,8 @@ pub struct Pager<S: Substrate> {
     /// captured at [`Pager::new`]; [`Pager::set_clock`] swaps in a fake for
     /// deterministic tests.
     clock: ClockFn,
+    /// `model -> clock reading at its last reload` (`pager::context_reload`).
+    last_reload: HashMap<String, u64>,
     /// How long a qualifying equal-priority refusal must wait before
     /// [`paging::try_time_share`] evicts the LRU resident anyway — see
     /// [`Pager::set_time_share_quantum_ms`].
@@ -378,6 +381,7 @@ impl<S: Substrate> Pager<S> {
             // scheduling purposes — everywhere else reads through
             // `self.clock`. `set_clock` replaces it wholesale for tests, so
             // nothing here needs to be swappable piecemeal.
+            last_reload: HashMap::new(),
             clock: Box::new(move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)),
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
             priority_hold: None,

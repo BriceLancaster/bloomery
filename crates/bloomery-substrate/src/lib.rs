@@ -181,6 +181,12 @@ pub trait Substrate {
         kv == KvCacheType::F16
     }
 
+    /// Whether reloading a model's weights is worth trying when it cannot
+    /// create a context on a card no agent is using.
+    fn reload_recovers_contexts(&self) -> bool {
+        false
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError>;
 
     /// `stop`, when `Some`, is a literal stop string (protocol §11's
