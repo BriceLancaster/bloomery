@@ -32,6 +32,7 @@ fn serve(tag: &str, hold_secs: u64) -> (u16, ServerHandle, PathBuf) {
         lock_path: lock_path.clone(),
         hold_secs,
         health_origin: None,
+        start_basalt: false,
     };
     let (port, handle) = serve_shared_with_swap_gate(Arc::new(Mutex::new(p)), 0, gate);
     (port, handle, lock_path)
@@ -159,6 +160,7 @@ fn a_queued_request_does_not_run_inside_a_swap_that_started_meanwhile() {
         lock_path: lock_path.clone(),
         hold_secs: 5,
         health_origin: None,
+        start_basalt: false,
     };
     let pager = Arc::new(Mutex::new(p));
     let (port, handle) = serve_shared_with_swap_gate(Arc::clone(&pager), 0, gate);

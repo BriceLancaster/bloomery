@@ -200,6 +200,7 @@ fn serve_native(
         lock_path,
         hold_secs: 5,
         health_origin: Some(format!("http://127.0.0.1:{basalt_port}")),
+        start_basalt: false,
     };
     let (port, mut handle) = serve_shared_with_swap_gate(Arc::new(Mutex::new(pager)), 0, gate);
     handle.set_scratch_dir(dir.clone());

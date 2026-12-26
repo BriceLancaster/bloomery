@@ -266,6 +266,17 @@ agent_memory_lost` once, and the one after it starts empty. Suspended agents
 load back from their saved image, and chats without an agent header are not
 affected.
 
+A Basalt whose engine crashed or was unloaded still answers, without a model.
+The next native request has it load the model, under the swap lock, so a swap
+asked for meanwhile is told that the GPU is busy. A Basalt that is not running
+at all stays that way, in case you stopped it to have the GPU. To have a
+request start it with `swap.toml`'s launcher instead:
+
+```toml
+[gpu_swap]
+start_basalt = true
+```
+
 A request looks at the lock again when its turn on the pager comes, since a
 swap may have begun while it queued. The boot probes and the start of a task
 wait the same way. A task that is already running does not: it keeps the

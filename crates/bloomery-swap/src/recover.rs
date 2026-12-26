@@ -57,6 +57,19 @@ pub fn recover_abandoned_locked(cfg: &SwapConfig) -> Result<bool, SwapError> {
     recover_with_host(&mut host, cfg, &journal)
 }
 
+/// Starts an engine that is not running, for a caller that holds the swap
+/// lock. Not while ComfyUI is up: the card would not hold both.
+pub fn start_stopped_engine(cfg: &SwapConfig) -> Result<(), SwapError> {
+    let mut host = LiveHost::new(cfg.clone(), Arc::new(AtomicBool::new(false)));
+    if host.basalt_running()? {
+        return Ok(());
+    }
+    if host.comfy_running()? {
+        return Err(SwapError::ComfyConflict { images: Vec::new() });
+    }
+    host.start_basalt()
+}
+
 pub fn recover_with_host(
     host: &mut dyn Host,
     cfg: &SwapConfig,
