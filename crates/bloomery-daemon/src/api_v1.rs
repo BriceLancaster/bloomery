@@ -57,6 +57,7 @@ use bloomery_substrate::{ChatTurn, Substrate};
 use crate::api_native::lock_pager;
 use crate::chat_stops;
 use crate::pager::{Pager, PagerError};
+use crate::swap_gate::{self, LockFault};
 
 /// `max_tokens` a request omits entirely. Chosen as a small, safe default
 /// rather than "as many as the window allows" — an unbounded default would
@@ -321,20 +322,34 @@ pub(crate) fn dispatch<S: Substrate>(
 fn lock_pager_v1<S: Substrate>(
     pager: &Mutex<Pager<S>>,
 ) -> Result<MutexGuard<'_, Pager<S>>, V1Result> {
-    lock_pager(pager).map_err(|_| {
-        // `api_native::lock_pager`'s own body is shaped for the native API;
-        // only its sticky-poison *decision* (not its JSON spelling) is
-        // reused here — `/v1` still owes callers the OpenAI envelope even
-        // on a poisoned pager.
-        V1Result::json(
-            500,
-            error_envelope(
-                "server_error",
-                "internal",
-                "pager state poisoned by a prior panic; restart the daemon".to_string(),
-                None,
-            ),
-        )
+    lock_pager(pager).map_err(|_| poisoned_v1())
+}
+
+/// `api_native::lock_pager`'s own body is shaped for the native API; only its
+/// sticky-poison *decision* (not its JSON spelling) is reused here — `/v1`
+/// still owes callers the OpenAI envelope even on a poisoned pager.
+fn poisoned_v1() -> V1Result {
+    V1Result::json(
+        500,
+        error_envelope(
+            "server_error",
+            "internal",
+            "pager state poisoned by a prior panic; restart the daemon".to_string(),
+            None,
+        ),
+    )
+}
+
+/// [`lock_pager_v1`] for a chat: it also waits out a swap that started while
+/// the request queued for the lock.
+fn lock_pager_for_chat<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+) -> Result<MutexGuard<'_, Pager<S>>, V1Result> {
+    swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+        LockFault::Poisoned => poisoned_v1(),
+        LockFault::Unavailable { message, code } => {
+            V1Result::json(502, swap_gate::unavailable_body(&message, code))
+        }
     })
 }
 
@@ -398,7 +413,7 @@ fn chat_completions<S: Substrate>(
         .collect();
     let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
 
-    let mut p = match lock_pager_v1(pager) {
+    let mut p = match lock_pager_for_chat(pager) {
         Ok(p) => p,
         Err(resp) => return resp,
     };

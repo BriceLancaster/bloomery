@@ -342,7 +342,10 @@ fn serve_inner<S: Substrate + Send + 'static>(
 
     // Taken now, before any worker exists, so no request can hold the lock.
     let lane = StatusLane {
-        board: pager.lock().ok().map(|p| {
+        board: pager.lock().ok().map(|mut p| {
+            if let Some(gate) = &native_gate {
+                p.set_swap_gate(gate.clone());
+            }
             // Published once up front, so `/status` always has an answer.
             p.publish_status(None);
             p.status_board()
@@ -472,13 +475,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                                 respond_json(
                                     request,
                                     502,
-                                    &serde_json::json!({
-                                        "error": {
-                                            "message": err,
-                                            "type": "server_error",
-                                            "code": gate.unavailable_code()
-                                        }
-                                    }),
+                                    &swap_gate::unavailable_body(&err, gate.unavailable_code()),
                                 );
                                 return;
                             }
