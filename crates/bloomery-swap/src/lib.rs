@@ -35,6 +35,7 @@ pub use error::SwapError;
 pub use host::Host;
 pub use recover::{
     recover_abandoned, recover_abandoned_at, recover_abandoned_locked, restore_pending,
+    start_stopped_engine,
 };
 pub use swap::{run_swap, SwapOutcome};
 pub use vram_gate::{card_ready_after_occupant_stop, card_ready_for_next_occupant};

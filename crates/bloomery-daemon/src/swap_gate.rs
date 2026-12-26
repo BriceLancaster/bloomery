@@ -9,13 +9,16 @@
 
 use bloomery_substrate::Substrate;
 use serde::Deserialize;
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::pager::Pager;
+
+mod wake;
+
+use self::wake::Engine;
 
 /// Operator settings for the GPU-swap wait gate.
 #[derive(Debug, Clone)]
@@ -24,6 +27,8 @@ pub struct SwapGateConfig {
     pub hold_secs: u64,
     /// When set, native inference also waits until this Basalt origin is healthy.
     pub health_origin: Option<String>,
+    /// Start a Basalt that is not running at all (see [`GpuSwapConfig`]).
+    pub start_basalt: bool,
 }
 
 /// Optional `[gpu_swap]` table. Omitted fields inherit `[passthrough]`.
@@ -33,6 +38,12 @@ pub struct GpuSwapConfig {
     pub lock_path: Option<PathBuf>,
     #[serde(default)]
     pub hold_secs: Option<u64>,
+    /// Start Basalt with `swap.toml`'s launcher when a request needs it and
+    /// nothing listens on its port. Off by default: someone may have stopped
+    /// it to have the GPU. A Basalt that runs without its model is always
+    /// told to load it.
+    #[serde(default)]
+    pub start_basalt: bool,
 }
 
 pub fn default_lock_path() -> PathBuf {
@@ -57,10 +68,12 @@ impl SwapGateConfig {
                 .unwrap_or_else(|| passthrough_lock.to_path_buf()),
             hold_secs: gpu_swap.hold_secs.unwrap_or(passthrough_hold_secs),
             health_origin,
+            start_basalt: gpu_swap.start_basalt,
         }
     }
 
-    /// Wait until the swap lock is free and Basalt is reachable again.
+    /// Wait until the swap lock is free and Basalt is reachable again. A
+    /// Basalt whose engine died, or that is unloaded, is woken first.
     pub fn wait_until_ready(&self) -> Result<(), String> {
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
@@ -70,13 +83,15 @@ impl SwapGateConfig {
             if !swapping && self.engine_ready() {
                 return Ok(());
             }
-            if !swapping && !restoring && start.elapsed() > Duration::from_secs(2) {
-                if let Some(origin) = &self.health_origin {
-                    if !engine_reachable(origin) {
+            if let (Some(origin), false, false) = (&self.health_origin, swapping, restoring) {
+                let left = hold.saturating_sub(start.elapsed());
+                if wake::engine(origin) == Engine::Unloaded {
+                    wake::load_model(origin, &self.lock_path, left)?;
+                } else if start.elapsed() > Duration::from_secs(2) && !engine_reachable(origin) {
+                    if !self.start_basalt {
                         return Err(format!("Basalt at {origin} is not reachable"));
                     }
-                } else {
-                    return Ok(());
+                    wake::start_basalt(&self.lock_path)?;
                 }
             }
             if start.elapsed() > hold {
@@ -105,7 +120,7 @@ impl SwapGateConfig {
 
     fn engine_ready(&self) -> bool {
         match &self.health_origin {
-            Some(origin) => basalt_healthy(origin),
+            Some(origin) => probe_health(origin),
             None => true,
         }
     }
@@ -188,7 +203,7 @@ pub fn native_inference_request(method: &str, segments: &[String]) -> bool {
 
 /// Quick Basalt `/health` probe used by native `GET /health`.
 pub fn probe_health(origin: &str) -> bool {
-    basalt_healthy(origin)
+    wake::engine(origin) == Engine::Ready
 }
 
 fn engine_reachable(origin: &str) -> bool {
@@ -196,46 +211,6 @@ fn engine_reachable(origin: &str) -> bool {
         .ok()
         .and_then(|(host, port)| TcpStream::connect((host.as_str(), port)).ok())
         .is_some()
-}
-
-fn basalt_healthy(origin: &str) -> bool {
-    let Ok((host, port)) = parse_origin(origin) else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect((host.as_str(), port)) else {
-        return false;
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_millis(400)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_millis(400)))
-        .ok();
-    let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut raw = Vec::new();
-    if stream.read_to_end(&mut raw).is_err() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let Some((_, body)) = text.split_once("\r\n\r\n") else {
-        return false;
-    };
-    health_loaded(body)
-}
-
-fn health_loaded(body: &str) -> bool {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if v.get("loaded").and_then(|x| x.as_bool()) == Some(true) {
-            return true;
-        }
-        if v.get("status").and_then(|x| x.as_str()) == Some("ok") {
-            return v.get("loaded").and_then(|x| x.as_bool()).unwrap_or(true);
-        }
-    }
-    false
 }
 
 fn parse_origin(origin: &str) -> Result<(String, u16), String> {
