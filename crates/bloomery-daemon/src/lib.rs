@@ -34,6 +34,7 @@ pub mod pager;
 pub mod passthrough;
 pub mod post;
 pub mod request_guard;
+pub mod stop;
 pub mod swap;
 pub mod swap_gate;
 pub mod task;
