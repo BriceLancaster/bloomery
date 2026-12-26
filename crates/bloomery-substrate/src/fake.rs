@@ -261,6 +261,10 @@ impl Default for FakeSubstrate {
 }
 
 impl Substrate for FakeSubstrate {
+    fn close(&mut self) {
+        self.calls.push("close".to_string());
+    }
+
     fn load_model(
         &mut self,
         _path: &std::path::Path,

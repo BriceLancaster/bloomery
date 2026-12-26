@@ -197,6 +197,11 @@ pub trait Substrate {
         true
     }
 
+    /// Releases what would outlive this process. Called once, when the
+    /// daemon stops; every handle is void afterwards. Nothing to do for an
+    /// engine that ends with the process.
+    fn close(&mut self) {}
+
     /// Whether the backend still holds context `c`. `false` only when it is
     /// certain that the context, and what it remembered, is gone.
     ///

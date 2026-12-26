@@ -17,6 +17,9 @@ use bloomery_substrate::{
 const UNKNOWN_SESSION: &[u8] =
     br#"{"error":{"type":"server_error","message":"unknown native session"}}"#;
 
+/// What Basalt answers when every slot has a session.
+const NO_SLOT: &[u8] = br#"{"error":{"type":"server_error","message":"no free native slot"}}"#;
+
 /// What live Basalt answers for a prompt that does not fit its session.
 const LIVE_OVERFLOW: &str = r#"{"error":{"type":"invalid_request_error","message":"WINDOW_EXCEEDED: WINDOW_EXCEEDED context_overflow prompt=900 max_new=8 context=64: WINDOW_EXCEEDED"}}"#;
 
@@ -41,6 +44,11 @@ struct FakeState {
     geometry: Option<&'static str>,
     /// The answer to `/props`; `None` is a server without it.
     props: Option<&'static str>,
+    /// How many sessions fit; `None` is no limit.
+    slots: Option<usize>,
+    /// The owner of each session, for a Basalt that lists them; `None` is
+    /// one that does not.
+    owners: Option<HashMap<String, serde_json::Value>>,
 }
 
 struct FakeBasalt {
@@ -166,11 +174,30 @@ fn route(
             return (status, "application/json", text.as_bytes().to_vec());
         }
     }
+    if method == "GET" && path == "/v1/native/sessions" {
+        let st = state.lock().unwrap();
+        if let Some(owners) = &st.owners {
+            let listed: Vec<_> = st
+                .sessions
+                .keys()
+                .map(|id| serde_json::json!({"session_id": id, "n_ctx": 128, "tokens": 0, "owner": owners[id]}))
+                .collect();
+            let json = serde_json::json!({ "sessions": listed }).to_string();
+            return (200, "application/json", json.into_bytes());
+        }
+    }
     if method == "POST" && path == "/v1/native/sessions" {
         let mut st = state.lock().unwrap();
+        if st.slots.is_some_and(|slots| st.sessions.len() >= slots) {
+            return (500, "application/json", NO_SLOT.to_vec());
+        }
         st.next_session += 1;
         let id = format!("s{}", st.next_session);
         st.sessions.insert(id.clone(), b"fresh".to_vec());
+        let asked: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if let Some(owners) = &mut st.owners {
+            owners.insert(id.clone(), asked["owner"].clone());
+        }
         let json =
             format!(r#"{{"session_id":"{id}","n_ctx":128,"kv_bytes":0,"running_bytes":65863680}}"#);
         return (200, "application/json", json.into_bytes());
@@ -575,4 +602,82 @@ fn engine_limits_come_from_geometry_first_and_props_second() {
     // Nothing is made up about an engine this process did not start.
     assert_eq!(limits(None, None), (None, None));
     assert_eq!(limits(None, Some(UNKNOWN)), (None, None));
+}
+
+/// Puts a session into Basalt the way another daemon left it.
+#[cfg(target_os = "linux")]
+fn leave_session(server: &FakeBasalt, id: &str, owner: &str) {
+    let mut st = server.state.lock().unwrap();
+    st.sessions.insert(id.into(), Vec::new());
+    st.owners
+        .get_or_insert_default()
+        .insert(id.into(), owner.into());
+}
+
+/// The label this process's sessions get, with another process in it.
+#[cfg(target_os = "linux")]
+fn label_of(server: &FakeBasalt, process: &str) -> String {
+    let (mut sub, _, ctx) = with_context(server);
+    let own = {
+        let st = server.state.lock().unwrap();
+        let owners = st.owners.as_ref().unwrap();
+        owners.values().next().unwrap().as_str().unwrap().to_owned()
+    };
+    sub.destroy_context(ctx).unwrap();
+    let (place, _) = own.rsplit_once(':').unwrap();
+    format!("{place}:{process}")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_drops_what_an_ended_daemon_left_and_nothing_else() {
+    let server = FakeBasalt::start();
+    server.state.lock().unwrap().owners = Some(HashMap::new());
+    let ended = label_of(&server, "999999999-1");
+    leave_session(&server, "left", &ended);
+    leave_session(&server, "stranger", "another-program");
+
+    let (_sub, _, _) = with_context(&server);
+    let mut left: Vec<_> = {
+        let st = server.state.lock().unwrap();
+        st.sessions.keys().cloned().collect()
+    };
+    left.sort();
+    assert_eq!(left, ["s2", "stranger"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_basalt_is_cleared_of_ended_daemons_before_it_refuses() {
+    let server = FakeBasalt::start();
+    server.state.lock().unwrap().owners = Some(HashMap::new());
+    let ended = label_of(&server, "999999999-1");
+    let (mut sub, model, _) = with_context(&server);
+    server.state.lock().unwrap().slots = Some(2);
+    leave_session(&server, "left", &ended);
+
+    sub.create_context(model, 128).unwrap();
+    assert!(!server.state.lock().unwrap().sessions.contains_key("left"));
+    let full = sub.create_context(model, 128).unwrap_err();
+    assert!(
+        format!("{full:?}").contains("no free native slot"),
+        "{full:?}"
+    );
+}
+
+#[test]
+fn closing_gives_every_slot_back() {
+    let server = FakeBasalt::start();
+    let (mut sub, model, _) = with_context(&server);
+    let second = sub.create_context(model, 128).unwrap();
+    // One drop that did not get through earlier is made good too.
+    server.state.lock().unwrap().drop_answer = Some((500, "{}"));
+    sub.destroy_context(second).unwrap();
+    server.state.lock().unwrap().drop_answer = None;
+    assert_eq!(server.state.lock().unwrap().sessions.len(), 2);
+
+    sub.close();
+    assert!(server.state.lock().unwrap().sessions.is_empty());
+    server.stop();
+    sub.close();
 }

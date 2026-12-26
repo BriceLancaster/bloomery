@@ -119,4 +119,10 @@ impl<S: Substrate> Pager<S> {
         }
         Ok(done)
     }
+
+    /// Gives back what would outlive this process: Basalt's session slots.
+    /// For a daemon about to exit; every agent on this pager is gone after.
+    pub fn close(&mut self) {
+        self.substrate.close();
+    }
 }

@@ -29,6 +29,8 @@ use crate::{
     STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
+mod owner;
+
 /// How the substrate reaches Basalt.
 #[derive(Debug, Clone)]
 pub struct BasaltConfig {
@@ -394,6 +396,13 @@ impl BasaltSubstrate {
         }
     }
 
+    fn stop_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// Tries the drops that failed before once more, so their slots are free
     /// for the session about to be created.
     fn retry_undropped(&mut self) {
@@ -418,29 +427,17 @@ impl BasaltSubstrate {
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {model}")))?
             .name
             .clone();
-        let body = json!({ "model": name, "n_ctx": n_ctx }).to_string();
-        let (status, text) = http_json("POST", &self.origin(), "/v1/native/sessions", Some(&body))
-            .map_err(SubstrateError::Context)?;
-        if status != 200 {
-            return Err(SubstrateError::Context(format!(
-                "recreate session HTTP {status}: {text}"
-            )));
-        }
-        let created: SessionCreated = serde_json::from_str(&text)
-            .map_err(|e| SubstrateError::Context(format!("recreate session JSON: {e}")))?;
+        let session_id = self.open_session(&name, n_ctx)?;
         if let Some(slot) = self.ctxs.get_mut(&c) {
-            slot.session_id = created.session_id.clone();
+            slot.session_id = session_id.clone();
         }
-        Ok(created.session_id)
+        Ok(session_id)
     }
 }
 
 impl Drop for BasaltSubstrate {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop_child();
     }
 }
 
@@ -462,6 +459,7 @@ impl Substrate for BasaltSubstrate {
             self.cfg.model.clone()
         };
         self.prepare(path, &name)?;
+        self.drop_orphans();
         let handle = self.mint();
         self.models.insert(
             handle,
@@ -477,6 +475,24 @@ impl Substrate for BasaltSubstrate {
         false
     }
 
+    /// Stops a Basalt this daemon started. One it only uses keeps running,
+    /// so its sessions are dropped, up to the first that does not answer:
+    /// the next daemon to start drops the rest.
+    fn close(&mut self) {
+        if self.child.is_some() {
+            self.stop_child();
+        } else {
+            let _ = self
+                .ctxs
+                .values()
+                .map(|slot| &slot.session_id)
+                .chain(&self.undropped)
+                .all(|session_id| self.drop_session(session_id).is_ok());
+        }
+        self.ctxs.clear();
+        self.undropped.clear();
+    }
+
     fn unload_model(&mut self, m: ModelHandle) -> Result<(), SubstrateError> {
         if self.models.remove(&m).is_none() {
             return Err(SubstrateError::ModelLoad(format!(
@@ -485,10 +501,7 @@ impl Substrate for BasaltSubstrate {
         }
         self.ctxs.retain(|_, ctx| ctx.model != m);
         if self.models.is_empty() {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            self.stop_child();
             self.geometry = None;
         }
         Ok(())
@@ -498,24 +511,17 @@ impl Substrate for BasaltSubstrate {
         let model = self
             .models
             .get(&m)
-            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
-        let body = json!({ "model": model.name, "n_ctx": n_ctx }).to_string();
+            .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?
+            .name
+            .clone();
         self.retry_undropped();
-        let (status, text) = http_json("POST", &self.origin(), "/v1/native/sessions", Some(&body))
-            .map_err(SubstrateError::Context)?;
-        if status != 200 {
-            return Err(SubstrateError::Context(format!(
-                "create session HTTP {status}: {text}"
-            )));
-        }
-        let created: SessionCreated = serde_json::from_str(&text)
-            .map_err(|e| SubstrateError::Context(format!("create session JSON: {e}")))?;
+        let session_id = self.open_session(&model, n_ctx)?;
         let handle = self.mint();
         self.ctxs.insert(
             handle,
             CtxSlot {
                 model: m,
-                session_id: created.session_id,
+                session_id,
                 n_ctx,
             },
         );

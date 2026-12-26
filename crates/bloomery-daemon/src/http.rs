@@ -15,12 +15,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Request, Response, StatusCode};
 
 use bloomery_substrate::Substrate;
 
+mod lane;
+
+use self::lane::{StatusLane, WaiterGuard};
 use crate::api_memory;
 use crate::api_native;
 use crate::api_task;
@@ -41,50 +44,6 @@ use crate::task::TaskRegistry;
 /// cannot stall later daemon requests. Chat forwards stay serialized so
 /// Basalt still sees one chat at a time. Read endpoints skip that gate.
 const WORKER_COUNT: usize = 4;
-
-/// What lets `GET /status` answer while inference holds the pager's lock.
-///
-/// Two things kept `/status` waiting under load (kvpress, Dec 25, 2026: one
-/// gap of 7 minutes). The handler took the pager's lock, which a generation
-/// holds throughout; `board` fixes that half (see [`StatusBoard`]). And
-/// every worker could be parked on that same lock, leaving none to accept
-/// the `/status` request at all; `pager_waiters` fixes that half: a request
-/// that would park the last free worker on the pager runs on a thread of its
-/// own instead, so one worker is always left to take the next request.
-#[derive(Clone)]
-struct StatusLane {
-    board: Option<Arc<StatusBoard>>,
-    /// Workers currently inside a dispatch that may wait on the pager.
-    pager_waiters: Arc<AtomicUsize>,
-}
-
-/// Counts a worker as waiting on the pager for as long as it lives, so a
-/// panicking dispatch cannot leave the count high.
-struct WaiterGuard<'a> {
-    count: &'a AtomicUsize,
-    /// How many workers were waiting when this one joined, itself included.
-    /// Read in the same step that joins: workers that looked first and joined
-    /// after could all see a free worker, and all park.
-    place: usize,
-}
-
-impl<'a> WaiterGuard<'a> {
-    fn enter(count: &'a AtomicUsize) -> Self {
-        let place = count.fetch_add(1, Ordering::SeqCst) + 1;
-        WaiterGuard { count, place }
-    }
-
-    /// Whether parking this worker too would leave none to take requests.
-    fn is_last_worker(&self) -> bool {
-        self.place >= WORKER_COUNT
-    }
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 #[derive(Clone)]
 struct PassthroughRuntime {
@@ -122,9 +81,32 @@ pub struct ServerHandle {
     scratch_dir: Option<PathBuf>,
     restore_stop: Option<Arc<AtomicBool>>,
     restore_watch: Option<JoinHandle<()>>,
+    detached: Arc<AtomicUsize>,
 }
 
 impl ServerHandle {
+    /// Takes no more requests and waits until every one already taken is
+    /// answered, but not past `deadline`. Says whether all were.
+    pub fn drain(&self, deadline: Instant) -> bool {
+        if let Some(stop) = &self.restore_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        for _ in 0..self.workers.len() {
+            self.server.unblock();
+        }
+        loop {
+            if self.workers.iter().all(JoinHandle::is_finished)
+                && self.detached.load(Ordering::SeqCst) == 0
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Registers `dir` to be best-effort removed (`remove_dir_all`, errors
     /// ignored — this is litter cleanup, not a source of truth) when
     /// [`shutdown`](Self::shutdown) runs.
@@ -431,7 +413,9 @@ fn serve_inner<S: Substrate + Send + 'static>(
             p.status_board()
         }),
         pager_waiters: Arc::new(AtomicUsize::new(0)),
+        detached: Arc::new(AtomicUsize::new(0)),
     };
+    let detached = Arc::clone(&lane.detached);
 
     let workers = (0..WORKER_COUNT)
         .map(|_| {
@@ -468,6 +452,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
             scratch_dir: None,
             restore_stop,
             restore_watch,
+            detached,
         },
     )
 }
@@ -535,7 +520,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                         let path = format!("/{}", segments.join("/"));
                         let serialize_chat = runtime.cfg.is_chat_forward(&method, &segments, &body);
                         let runtime = runtime.clone();
-                        std::thread::spawn(move || {
+                        lane.detach(move || {
                             let _guard = if serialize_chat {
                                 Some(
                                     runtime
@@ -565,7 +550,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                         let memory = memory.cloned();
                         let gate = gate.clone();
                         let board = lane.board.clone();
-                        std::thread::spawn(move || {
+                        lane.detach(move || {
                             if let Err(err) = gate.wait_until_ready() {
                                 eprintln!("bloomery-daemon: native inference waited out: {err}");
                                 respond_json(
@@ -605,7 +590,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     let swap = swap.cloned();
                     let memory = memory.cloned();
                     let board = lane.board.clone();
-                    std::thread::spawn(move || {
+                    lane.detach(move || {
                         dispatch_local(
                             request,
                             DispatchCtx {
@@ -814,36 +799,4 @@ fn respond_v1(req: Request, result: V1Result) {
         // practice, not a silent data loss risk.
     }
     let _ = req.respond(response);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Workers that arrive together must not all find a free worker. When
-    /// looking and joining were two steps, four could, and then nothing
-    /// answered `/status` until the pager was free again.
-    #[test]
-    fn workers_that_arrive_together_never_all_park() {
-        for _ in 0..200 {
-            let count = AtomicUsize::new(0);
-            let start = std::sync::Barrier::new(WORKER_COUNT);
-            let parked: usize = std::thread::scope(|s| {
-                let workers: Vec<_> = (0..WORKER_COUNT)
-                    .map(|_| {
-                        s.spawn(|| {
-                            start.wait();
-                            let guard = WaiterGuard::enter(&count);
-                            // Everyone has joined before anyone leaves.
-                            start.wait();
-                            usize::from(!guard.is_last_worker())
-                        })
-                    })
-                    .collect();
-                workers.into_iter().map(|w| w.join().unwrap()).sum()
-            });
-            assert_eq!(parked, WORKER_COUNT - 1);
-            assert_eq!(count.load(Ordering::SeqCst), 0);
-        }
-    }
 }

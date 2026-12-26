@@ -350,7 +350,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     // operator's `[memory]` config — a load failure degrades to
     // `disabled_reason` rather than blocking boot, so this call never fails.
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) = serve_daemon_with_gate(
+    let (bound_port, handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
@@ -487,12 +487,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
             }
         }
     }
-    // `_handle`'s workers do the actual serving; the main thread just needs
-    // to stay alive for the process to keep running. `park()` can wake
-    // spuriously, hence the loop.
-    loop {
-        std::thread::park();
-    }
+    bloomery_daemon::stop::run_until_stopped(handle, &pager)
 }
 
 /// Without the `llama` feature there is no real substrate to serve
@@ -536,7 +531,7 @@ fn run_passthrough(config: Config, journal: Journal) -> ! {
         config.tier.clone(),
     ));
     let memory = build_memory(&config.memory, &config.data_dir);
-    let (bound_port, _handle) = serve_daemon_with_gate(
+    let (bound_port, handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
@@ -549,9 +544,7 @@ fn run_passthrough(config: Config, journal: Journal) -> ! {
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (passthrough to {}; model: {})",
         config.passthrough.base_url, config.passthrough.model
     );
-    loop {
-        std::thread::park();
-    }
+    bloomery_daemon::stop::run_until_stopped(handle, &pager)
 }
 
 /// Native `.basalt` boot: start or attach to Basalt, read measured geometry,
@@ -745,7 +738,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     ));
     let memory = build_memory(&config.memory, &config.data_dir);
     let health_origin = native_basalt_origin(&config);
-    let (bound_port, _handle) = serve_daemon_with_gate(
+    let (bound_port, handle) = serve_daemon_with_gate(
         Arc::clone(&pager),
         config.port,
         swap,
@@ -827,9 +820,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
             }
         }
     }
-    loop {
-        std::thread::park();
-    }
+    bloomery_daemon::stop::run_until_stopped(handle, &pager)
 }
 
 /// PIDs that may hold the Basalt pack right now: the child this daemon
