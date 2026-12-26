@@ -113,6 +113,7 @@ use crate::memory::render::render_memory_block;
 use crate::memory::store::MemoryStore;
 use crate::memory::{MemoryContext, MEMORY_BLOCK_MAX_BYTES};
 use crate::pager::Pager;
+use crate::swap_gate::lock_when_clear;
 use crate::task::{exec_run, run_task, Observation, TaskResult, TaskSpec, TaskStatus};
 
 /// `Arc<Mutex<HashMap<task id, TaskResult>>>` per the Task 5 brief.
@@ -845,7 +846,11 @@ impl TaskRegistry {
 
             // Step 5. The v1 locking decision, exactly: one lock, held for
             // the whole task — see this module's docs.
-            let (result, model) = match pager.lock() {
+            //
+            // A swap that is under way is waited out first, however long the
+            // task queued. One that starts while the task runs is not: the
+            // task keeps the lock between its steps.
+            let (result, model) = match lock_when_clear(&pager) {
                 Ok(mut guard) => {
                     // Step 4: the other half of the provenance pair, which
                     // *does* need the guard (it is an agent-table lookup).
@@ -873,7 +878,7 @@ impl TaskRegistry {
                     };
                     (result, model)
                 }
-                Err(_) => {
+                Err(fault) => {
                     // Deliberately NOT `.into_inner()` here: this is the
                     // pager's own mutex, not the registry's bookkeeping
                     // one, and `api_native::lock_pager`'s sticky-poison
@@ -883,13 +888,7 @@ impl TaskRegistry {
                     // same fallback the `Ok` arm uses stands in; nothing
                     // reads it, because an `Error` result can never mint.
                     (
-                        without_evidence(
-                            TaskStatus::Error,
-                            Some(
-                                "pager state poisoned by a prior panic; restart the daemon"
-                                    .to_string(),
-                            ),
-                        ),
+                        without_evidence(TaskStatus::Error, Some(fault.reason())),
                         agent_id.clone(),
                     )
                 }

@@ -45,6 +45,7 @@ use bloomery_substrate::Substrate;
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, PagerError, StatusBoard};
 use crate::swap::SwapContext;
+use crate::swap_gate::{self, LockFault};
 
 /// `dispatch`'s result: `None` for a body-less response (the `204`s),
 /// `Some(value)` for a JSON one.
@@ -135,15 +136,30 @@ pub(super) fn bad_request_message(message: String) -> ApiResult {
 pub(crate) fn lock_pager<S: Substrate>(
     pager: &Mutex<Pager<S>>,
 ) -> Result<MutexGuard<'_, Pager<S>>, ApiResult> {
-    pager.lock().map_err(|_| {
-        (
-            500,
-            Some(json!({
-                "error": "internal",
-                "detail": "pager state poisoned by a prior panic; restart the daemon",
-            })),
-        )
+    pager.lock().map_err(|_| poisoned())
+}
+
+/// [`lock_pager`] for a route that uses the GPU: it also waits out a swap
+/// that started while the request queued for the lock.
+pub(super) fn lock_pager_for_gpu<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+) -> Result<MutexGuard<'_, Pager<S>>, ApiResult> {
+    swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+        LockFault::Poisoned => poisoned(),
+        LockFault::Unavailable { message, code } => {
+            (502, Some(swap_gate::unavailable_body(&message, code)))
+        }
     })
+}
+
+fn poisoned() -> ApiResult {
+    (
+        500,
+        Some(json!({
+            "error": "internal",
+            "detail": "pager state poisoned by a prior panic; restart the daemon",
+        })),
+    )
 }
 /// `GET /status`. `memory` is `None` for a daemon served without a memory
 /// organ (`crate::http::dispatch`'s callers that wire no context) — the

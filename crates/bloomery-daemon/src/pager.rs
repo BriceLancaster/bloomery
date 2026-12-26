@@ -330,6 +330,10 @@ pub struct Pager<S: Substrate> {
     /// later boot's comparison would ever look for it. `None` is refused by
     /// name instead.
     profiles_dir: Option<PathBuf>,
+    /// The GPU-swap gate this daemon serves behind, or `None` when no swap
+    /// can take the card from it. Kept here so whoever locks the pager to use
+    /// the GPU checks it (`swap_gate::lock_when_clear`).
+    swap_gate: Option<crate::swap_gate::SwapGateConfig>,
 }
 
 impl<S: Substrate> Pager<S> {
@@ -401,7 +405,16 @@ impl<S: Substrate> Pager<S> {
             exec_bounds: ExecBounds::default(),
             task_journal_path: PathBuf::new(),
             profiles_dir: None,
+            swap_gate: None,
         }
+    }
+
+    pub(crate) fn set_swap_gate(&mut self, gate: crate::swap_gate::SwapGateConfig) {
+        self.swap_gate = Some(gate);
+    }
+
+    pub(crate) fn swap_gate(&self) -> Option<&crate::swap_gate::SwapGateConfig> {
+        self.swap_gate.as_ref()
     }
 
     pub fn set_overhead_bytes(&mut self, bytes: u64) {

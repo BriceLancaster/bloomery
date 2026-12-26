@@ -239,6 +239,11 @@ agent_memory_lost` once, and the one after it starts empty. Suspended agents
 load back from their saved image, and chats without an agent header are not
 affected.
 
+A request looks at the lock again when its turn on the pager comes, since a
+swap may have begun while it queued. The boot probes and the start of a task
+wait the same way. A task that is already running does not: it keeps the
+pager between its steps, so a swap can begin under it.
+
 A daemon that runs llama.cpp models in its own process waits on the same
 lock, with the same settings. A request that waits longer than `hold_secs`
 answers `502` with the code `gpu_swap_timeout` (`basalt_unavailable` in

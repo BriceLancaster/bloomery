@@ -39,7 +39,7 @@ use super::scoring::{
     gate_decision, is_provisional, model_dir_name,
 };
 use super::{
-    abort, fixture_grant, lock_pager, materialize, ProbeAborted, ProbeContext,
+    abort, fixture_grant, lock_pager, lock_pager_for_gpu, materialize, ProbeAborted, ProbeContext,
     AGENT_REMOVED_REASON, CODEC_DEFAULT, CODEC_FROM_PROFILE, FIXTURE_BUDGET_TOKENS,
     FIXTURE_MAX_STEPS,
 };
@@ -202,7 +202,7 @@ fn run_one_fixture_mixed<S: Substrate + Send + 'static>(
     // back out of this same snapshot below.
     let initial_files = snapshot_dir(dir, fixture)?;
     let grant = fixture_grant(dir, fixture)?;
-    let mut guard = lock_pager(pager)?;
+    let mut guard = lock_pager_for_gpu(pager)?;
 
     let priority = guard.default_priority();
     let bounds = guard.exec_bounds();
