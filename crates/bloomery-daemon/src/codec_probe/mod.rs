@@ -108,6 +108,7 @@ use bloomery_substrate::Substrate;
 
 use crate::config::EnvelopeLens;
 use crate::pager::{CodecGateResult, Pager};
+use crate::swap_gate::lock_when_clear;
 use crate::task::registry::panic_message;
 use crate::task::{run_task, TaskSpec, TaskStatus};
 use fixtures::{Fixture, FixtureSet};
@@ -197,6 +198,16 @@ fn lock_pager<S: Substrate>(
     pager.lock().map_err(|_| {
         abort("pager state poisoned by a prior panic; codec probe abandoned (model unmeasured)")
     })
+}
+
+/// [`lock_pager`] for a fixture, which infers: it also waits out a GPU swap.
+/// Without that, a swap during boot aborted the probe and left the model
+/// unmeasured until the next restart.
+fn lock_pager_for_gpu<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+) -> Result<MutexGuard<'_, Pager<S>>, ProbeAborted> {
+    lock_when_clear(pager)
+        .map_err(|fault| abort(format!("{}; codec probe abandoned", fault.reason())))
 }
 
 /// Everything constant across one model's whole probe — read once, before
@@ -334,7 +345,7 @@ fn run_one_fixture<S: Substrate + Send + 'static>(
     initial: &[u8],
 ) -> Result<bool, ProbeAborted> {
     let grant = fixture_grant(dir, fixture)?;
-    let mut guard = lock_pager(pager)?;
+    let mut guard = lock_pager_for_gpu(pager)?;
 
     let priority = guard.default_priority();
     let bounds = guard.exec_bounds();

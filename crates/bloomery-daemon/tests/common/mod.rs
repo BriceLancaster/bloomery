@@ -30,7 +30,7 @@ use std::io::{Read, Write};
 /// response) and returns `(status, body)`.
 pub fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut buf = String::new();
     s.read_to_string(&mut buf).unwrap();
     let status: u16 = buf.split_whitespace().nth(1).unwrap().parse().unwrap();

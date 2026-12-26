@@ -13,12 +13,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// A port nothing listens on, from below the range the system picks ports
+/// from by itself. A port from that range can be taken by a parallel test's
+/// connection before this test gets to listen on it.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::AtomicU16;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Spread the test binaries that run at the same time.
+        let start = (std::process::id() % 200) as u16 * 100;
+        let port = 10_000 + start.wrapping_add(n) % 20_000;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn cfg(basalt_port: u16, lock_path: PathBuf) -> PassthroughConfig {
@@ -86,7 +95,7 @@ fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -182,7 +191,7 @@ fn streaming_sse_is_forwarded_incrementally() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -267,7 +276,7 @@ fn streaming_sse_finishes_when_basalt_finishes_without_closing() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -328,7 +337,7 @@ fn http10_sse_closes_http11_keepalive_client_after_done() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -677,7 +686,7 @@ fn http_timeout(
     s.set_write_timeout(Some(timeout)).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -855,4 +864,76 @@ fn passthrough_forwards_ollama_openai_chat() {
     assert_eq!(st, 200, "{body}");
     assert!(body.contains("from-ollama"), "{body}");
     handle.shutdown();
+}
+
+/// Connects to `to` from the given local port. The system may give two
+/// connections the same local port when they go to different places, and
+/// this makes it certain.
+fn connect_from(local_port: u16, to: u16) -> TcpStream {
+    use std::os::unix::io::FromRawFd;
+    let addr = |port: u16| libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0);
+        let on: libc::c_int = 1;
+        let on_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let on = (&on as *const libc::c_int).cast();
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, on, on_len);
+        let from = addr(local_port);
+        let rc = libc::bind(fd, (&from as *const libc::sockaddr_in).cast(), len);
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let to = addr(to);
+        let rc = libc::connect(fd, (&to as *const libc::sockaddr_in).cast(), len);
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        TcpStream::from_raw_fd(fd)
+    }
+}
+
+/// Finishing one forwarded reply closes that client's connection. It used to
+/// look for it by the client's address alone, and could close another
+/// server's connection to a client on the same port number: that client then
+/// got an empty reply. It failed these tests about once in a hundred runs.
+#[test]
+fn finishing_a_reply_closes_only_its_own_connection() {
+    let reply = |text: &'static str| move |_: &str, _: &str| (200, "application/json", text.into());
+    let (slow_basalt, quick_basalt) = (free_port(), free_port());
+    spawn_basalt(slow_basalt, reply("slow"));
+    spawn_basalt(quick_basalt, reply("quick"));
+    let lock = |tag: &str| {
+        std::env::temp_dir().join(format!("bloomery-pt-own-{tag}-{}", std::process::id()))
+    };
+    let held = bloomery_swap::lock::SwapLock::acquire(&lock("slow")).unwrap();
+    let (slow_port, slow) = serve_fake_with_passthrough(cfg(slow_basalt, lock("slow")));
+    let (quick_port, quick) = serve_fake_with_passthrough(cfg(quick_basalt, lock("quick")));
+
+    let body = r#"{"model":"Qwen4-35B-A3B","messages":[]}"#;
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let from = free_port();
+    let mut waiting = connect_from(from, slow_port);
+    waiting.write_all(request.as_bytes()).unwrap();
+    let mut other = connect_from(from, quick_port);
+    other.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    other.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("quick"), "{answer}");
+
+    // The daemon closes the connection just after its last byte.
+    thread::sleep(Duration::from_millis(100));
+    drop(held);
+    let mut answer = String::new();
+    waiting.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("slow"), "got {answer:?}");
+    slow.shutdown();
+    quick.shutdown();
 }

@@ -348,9 +348,18 @@ Limits after Phase 2a, all known and none hidden:
   longer fitting is rebuilt by re-prefilling those tokens instead of starting
   the agent cold, journaled as a `Degraded` that says so. Across a restart the
   log does not help yet, because agents themselves do not survive one.
-* **Localhost only, no auth, no read timeout.** It binds `127.0.0.1` and
-  nothing else, and a client that opens a socket and stops talking stalls the
-  worker that accepted it. Both are fine on loopback and unacceptable off it.
+* **Localhost only, no read timeout.** It binds `127.0.0.1` and nothing
+  else, and a client that opens a socket and stops talking stalls the worker
+  that accepted it. That is fine on loopback and unacceptable off it.
+* **Web pages are refused; other local users are not, unless you set a
+  token.** A browser on the same machine can reach a loopback port, so a
+  request whose `Host` is not a loopback name, or whose `Origin` is a web
+  page's, is answered `403`, and a request with a body must send
+  `Content-Type: application/json` (`415` without it; `curl -d` needs
+  `-H 'Content-Type: application/json'`). `[http]` can let more names and
+  pages in, or require a token from every program. The boot probe cannot send
+  a token, so `[http] token` and `[assay] enabled = true` are refused
+  together, and a swap candidate cannot be probed while a token is set.
 * **`vulkan` was the offload path used for the G2 run.** CUDA has one
   committed run, the Dec 22, 2026 admission check on an RTX 5080
   ([evidence](docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md)),
@@ -585,6 +594,13 @@ extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
 lock_path = "/tmp/bloomery-swap.lock"
 hold_secs = 900
 
+# All optional. Without this section only loopback names are answered, web
+# pages are refused, and no token is needed.
+[http]
+allowed_hosts = []                 # e.g. ["host.docker.internal"]
+allowed_origins = []               # e.g. ["https://ui.example"]
+# token = "..."                    # then send `Authorization: Bearer ...`
+
 [tier]
 name = "enthusiast-16gb"
 emulated = false                   # false = these numbers came off real hardware
@@ -602,8 +618,10 @@ cargo build --release --features basalt -p bloomery-daemon
 target/release/bloomery-daemon --config bloomery.toml
 
 curl -s localhost:8181/status
-curl -s localhost:8181/agents -d '{"model":"qwen2.5-coder:7b-instruct-q8_0","window_cap":2048}'
-curl -s localhost:8181/agents/a1/infer -d '{"prompt":"hello","max_tokens":32}'
+curl -s localhost:8181/agents -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5-coder:7b-instruct-q8_0","window_cap":2048}'
+curl -s localhost:8181/agents/a1/infer -H 'Content-Type: application/json' \
+  -d '{"prompt":"hello","max_tokens":32}'
 
 # Park an agent (keeps the id, saves a KV image for a later /resume):
 curl -s -X POST localhost:8181/agents/a1/suspend

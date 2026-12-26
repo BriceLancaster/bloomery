@@ -13,10 +13,14 @@ use bloomery_substrate::fake::FakeSubstrate;
 use bloomery_substrate::Reply;
 
 use crate::agents::ImageStore;
-use crate::http::{serve, serve_shared_with_memory, serve_shared_with_passthrough, ServerHandle};
+use crate::http::{
+    serve, serve_shared_with_http, serve_shared_with_memory, serve_shared_with_passthrough,
+    ServerHandle,
+};
 use crate::memory::MemoryContext;
 use crate::pager::Pager;
 use crate::passthrough::PassthroughConfig;
+use crate::request_guard::HttpConfig;
 
 /// Plenty for any test that infers a handful of times without running dry —
 /// draining the queue with none left is a hard error in `FakeSubstrate`,
@@ -157,6 +161,15 @@ pub fn serve_fake_with_passthrough(passthrough: PassthroughConfig) -> (u16, Serv
         0,
         passthrough,
     );
+    handle.set_scratch_dir(dir);
+    (port, handle)
+}
+
+/// [`serve_fake`] with the operator's `[http]` settings.
+pub fn serve_fake_with_http(http: HttpConfig) -> (u16, ServerHandle) {
+    let (dir, pager) = build_fake_pager();
+    let (port, mut handle) =
+        serve_shared_with_http(std::sync::Arc::new(std::sync::Mutex::new(pager)), 0, http);
     handle.set_scratch_dir(dir);
     (port, handle)
 }

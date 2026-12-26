@@ -28,6 +28,7 @@ use crate::api_v1::{self, V1Body, V1Result};
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, StatusBoard};
 use crate::passthrough::PassthroughConfig;
+use crate::request_guard::{self, HttpConfig};
 use crate::swap::SwapContext;
 use crate::swap_gate::{self, SwapGateConfig};
 use crate::task::TaskRegistry;
@@ -59,24 +60,37 @@ struct StatusLane {
 
 /// Counts a worker as waiting on the pager for as long as it lives, so a
 /// panicking dispatch cannot leave the count high.
-struct WaiterGuard<'a>(&'a AtomicUsize);
+struct WaiterGuard<'a> {
+    count: &'a AtomicUsize,
+    /// How many workers were waiting when this one joined, itself included.
+    /// Read in the same step that joins: workers that looked first and joined
+    /// after could all see a free worker, and all park.
+    place: usize,
+}
 
 impl<'a> WaiterGuard<'a> {
     fn enter(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        WaiterGuard(count)
+        let place = count.fetch_add(1, Ordering::SeqCst) + 1;
+        WaiterGuard { count, place }
+    }
+
+    /// Whether parking this worker too would leave none to take requests.
+    fn is_last_worker(&self) -> bool {
+        self.place >= WORKER_COUNT
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 #[derive(Clone)]
 struct PassthroughRuntime {
     cfg: PassthroughConfig,
+    /// The port this daemon listens on.
+    port: u16,
     gate: Arc<Mutex<()>>,
 }
 
@@ -151,8 +165,9 @@ impl ServerHandle {
 /// sharing `pager` behind an `Arc<Mutex<_>>`, and returns the bound port
 /// plus a handle to stop them.
 ///
-/// Binding to `127.0.0.1` only (never `0.0.0.0`) is Phase 1's whole
-/// perimeter: there is also no read timeout on a connection, so a client
+/// Binding to `127.0.0.1` only (never `0.0.0.0`) keeps other machines out,
+/// and [`request_guard`] keeps out web pages open on this one. There is no
+/// read timeout on a connection, so a client
 /// that opens a socket and never finishes sending its request line/headers
 /// can stall the worker that accepted it indefinitely. Accepted as a
 /// localhost-only limit for now rather than fixed — the moment this binds
@@ -172,7 +187,15 @@ pub fn serve_shared_with_memory<S: Substrate + Send + 'static>(
     port: u16,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, Some(memory), None, None)
+    serve_inner(
+        pager,
+        port,
+        None,
+        Some(memory),
+        None,
+        None,
+        HttpConfig::default(),
+    )
 }
 
 /// [`serve`] for a caller that needs to keep its own handle on the pager.
@@ -187,7 +210,7 @@ pub fn serve_shared<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None, None, None)
+    serve_inner(pager, port, None, None, None, None, HttpConfig::default())
 }
 
 /// [`serve_shared`] for a daemon that also serves the swap-candidate routes
@@ -203,7 +226,15 @@ pub fn serve_shared_with_swap<S: Substrate + Send + 'static>(
     port: u16,
     swap: Arc<SwapContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), None, None, None)
+    serve_inner(
+        pager,
+        port,
+        Some(swap),
+        None,
+        None,
+        None,
+        HttpConfig::default(),
+    )
 }
 
 /// [`serve_shared_with_swap`] for a daemon that also serves the memory
@@ -216,7 +247,15 @@ pub fn serve_shared_with_swap_and_memory<S: Substrate + Send + 'static>(
     swap: Arc<SwapContext>,
     memory: Arc<MemoryContext>,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, Some(swap), Some(memory), None, None)
+    serve_inner(
+        pager,
+        port,
+        Some(swap),
+        Some(memory),
+        None,
+        None,
+        HttpConfig::default(),
+    )
 }
 
 /// [`serve_shared_with_swap_and_memory`] plus an optional Basalt passthrough.
@@ -227,10 +266,19 @@ pub fn serve_daemon<S: Substrate + Send + 'static>(
     memory: Arc<MemoryContext>,
     passthrough: PassthroughConfig,
 ) -> (u16, ServerHandle) {
-    serve_daemon_with_gate(pager, port, swap, memory, passthrough, None)
+    serve_daemon_with_gate(
+        pager,
+        port,
+        swap,
+        memory,
+        passthrough,
+        None,
+        HttpConfig::default(),
+    )
 }
 
-/// [`serve_daemon`] plus a native `[models]` GPU-swap wait gate.
+/// [`serve_daemon`] plus a native `[models]` GPU-swap wait gate and the
+/// operator's `[http]` settings.
 pub fn serve_daemon_with_gate<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
@@ -238,6 +286,7 @@ pub fn serve_daemon_with_gate<S: Substrate + Send + 'static>(
     memory: Arc<MemoryContext>,
     passthrough: PassthroughConfig,
     native_gate: Option<SwapGateConfig>,
+    http: HttpConfig,
 ) -> (u16, ServerHandle) {
     let passthrough = if passthrough.enabled {
         Some(passthrough)
@@ -251,6 +300,7 @@ pub fn serve_daemon_with_gate<S: Substrate + Send + 'static>(
         Some(memory),
         passthrough,
         native_gate,
+        http,
     )
 }
 
@@ -260,7 +310,25 @@ pub fn serve_shared_with_swap_gate<S: Substrate + Send + 'static>(
     port: u16,
     gate: SwapGateConfig,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None, None, Some(gate))
+    serve_inner(
+        pager,
+        port,
+        None,
+        None,
+        None,
+        Some(gate),
+        HttpConfig::default(),
+    )
+}
+
+/// Serve with the operator's `[http]` settings. The other helpers use the
+/// defaults: loopback only, no token.
+pub fn serve_shared_with_http<S: Substrate + Send + 'static>(
+    pager: Arc<Mutex<Pager<S>>>,
+    port: u16,
+    http: HttpConfig,
+) -> (u16, ServerHandle) {
+    serve_inner(pager, port, None, None, None, None, http)
 }
 
 /// Serve with an optional Basalt passthrough. Existing serve helpers leave
@@ -270,7 +338,15 @@ pub fn serve_shared_with_passthrough<S: Substrate + Send + 'static>(
     port: u16,
     passthrough: PassthroughConfig,
 ) -> (u16, ServerHandle) {
-    serve_inner(pager, port, None, None, Some(passthrough), None)
+    serve_inner(
+        pager,
+        port,
+        None,
+        None,
+        Some(passthrough),
+        None,
+        HttpConfig::default(),
+    )
 }
 
 fn serve_inner<S: Substrate + Send + 'static>(
@@ -280,11 +356,9 @@ fn serve_inner<S: Substrate + Send + 'static>(
     memory: Option<Arc<MemoryContext>>,
     passthrough: Option<PassthroughConfig>,
     native_gate: Option<SwapGateConfig>,
+    http: HttpConfig,
 ) -> (u16, ServerHandle) {
-    let passthrough = passthrough.map(|cfg| PassthroughRuntime {
-        cfg,
-        gate: Arc::new(Mutex::new(())),
-    });
+    let http = Arc::new(http);
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("bloomery-daemon: failed to bind 127.0.0.1:{port}: {e}"));
     let bound_port = server
@@ -292,6 +366,12 @@ fn serve_inner<S: Substrate + Send + 'static>(
         .to_ip()
         .unwrap_or_else(|| panic!("bloomery-daemon only binds TCP sockets"))
         .port();
+
+    let passthrough = passthrough.map(|cfg| PassthroughRuntime {
+        cfg,
+        port: bound_port,
+        gate: Arc::new(Mutex::new(())),
+    });
 
     let server = Arc::new(server);
     // One registry shared by every worker, exactly like `pager` — Task 5's
@@ -342,7 +422,10 @@ fn serve_inner<S: Substrate + Send + 'static>(
 
     // Taken now, before any worker exists, so no request can hold the lock.
     let lane = StatusLane {
-        board: pager.lock().ok().map(|p| {
+        board: pager.lock().ok().map(|mut p| {
+            if let Some(gate) = &native_gate {
+                p.set_swap_gate(gate.clone());
+            }
             // Published once up front, so `/status` always has an answer.
             p.publish_status(None);
             p.status_board()
@@ -360,6 +443,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
             let memory = memory.clone();
             let passthrough = passthrough.clone();
             let native_gate = native_gate.clone();
+            let http = Arc::clone(&http);
             std::thread::spawn(move || {
                 worker_loop(
                     &server,
@@ -370,6 +454,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
                     memory.as_ref(),
                     passthrough.as_ref(),
                     native_gate.as_ref(),
+                    &http,
                 )
             })
         })
@@ -407,6 +492,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
     memory: Option<&Arc<MemoryContext>>,
     passthrough: Option<&PassthroughRuntime>,
     native_gate: Option<&SwapGateConfig>,
+    http: &HttpConfig,
 ) {
     loop {
         let mut request = match server.recv() {
@@ -420,6 +506,13 @@ fn worker_loop<S: Substrate + Send + 'static>(
                 return;
             }
         };
+        let path = request.url().split('?').next().unwrap_or("");
+        let is_v1 = path.trim_start_matches('/').starts_with("v1/");
+        let is_health = path.trim_matches('/') == "health";
+        if let Err(refusal) = request_guard::check_headers(http, &request, is_health) {
+            respond_json(request, refusal.status(), &refusal.body(is_v1));
+            continue;
+        }
         // Read before `read_request` consumes `request`'s body via a `&mut`
         // reader — `headers()` only needs `&self`, so this borrow is over
         // and done before that mutable one starts.
@@ -430,6 +523,10 @@ fn worker_loop<S: Substrate + Send + 'static>(
             .map(|h| h.value.as_str().to_string());
         match read_request(&mut request) {
             Ok((method, segments, body)) => {
+                if let Err(refusal) = request_guard::check_content_type(&request, &body) {
+                    respond_json(request, refusal.status(), &refusal.body(is_v1));
+                    continue;
+                }
                 if let Some(runtime) = passthrough {
                     // A named agent belongs to the pager. Basalt would answer
                     // without its conversation or its budget.
@@ -449,7 +546,9 @@ fn worker_loop<S: Substrate + Send + 'static>(
                             } else {
                                 None
                             };
-                            runtime.cfg.forward(request, &method, &path, &body);
+                            runtime
+                                .cfg
+                                .forward(request, runtime.port, &method, &path, &body);
                         });
                         continue;
                     }
@@ -472,13 +571,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                                 respond_json(
                                     request,
                                     502,
-                                    &serde_json::json!({
-                                        "error": {
-                                            "message": err,
-                                            "type": "server_error",
-                                            "code": gate.unavailable_code()
-                                        }
-                                    }),
+                                    &swap_gate::unavailable_body(&err, gate.unavailable_code()),
                                 );
                                 return;
                             }
@@ -501,7 +594,10 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     }
                 }
                 let is_status = method == "GET" && segments.as_slice() == ["status"];
-                if !is_status && lane.pager_waiters.load(Ordering::SeqCst) + 1 >= WORKER_COUNT {
+                // `/status` never waits on the pager, so it is not counted.
+                let waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
+                if waiting.as_ref().is_some_and(|w| w.is_last_worker()) {
+                    drop(waiting);
                     // Every other worker may already be parked on the pager:
                     // run this one off the pool so a worker stays free.
                     let pager = Arc::clone(pager);
@@ -527,8 +623,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     });
                     continue;
                 }
-                // `/status` never waits on the pager, so it is not counted.
-                let _waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
+                let _waiting = waiting;
                 dispatch_local(
                     request,
                     DispatchCtx {
@@ -719,4 +814,36 @@ fn respond_v1(req: Request, result: V1Result) {
         // practice, not a silent data loss risk.
     }
     let _ = req.respond(response);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Workers that arrive together must not all find a free worker. When
+    /// looking and joining were two steps, four could, and then nothing
+    /// answered `/status` until the pager was free again.
+    #[test]
+    fn workers_that_arrive_together_never_all_park() {
+        for _ in 0..200 {
+            let count = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(WORKER_COUNT);
+            let parked: usize = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..WORKER_COUNT)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            let guard = WaiterGuard::enter(&count);
+                            // Everyone has joined before anyone leaves.
+                            start.wait();
+                            usize::from(!guard.is_last_worker())
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).sum()
+            });
+            assert_eq!(parked, WORKER_COUNT - 1);
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        }
+    }
 }

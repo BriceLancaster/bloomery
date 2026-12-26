@@ -13,10 +13,10 @@ use bloomery_substrate::Substrate;
 use crate::drift::DriftError;
 use crate::pager::{BlessError, Pager, PagerError};
 
-use super::{lock_pager, map_error, ApiResult};
+use super::{lock_pager, lock_pager_for_gpu, map_error, ApiResult};
 
 pub(super) fn unload<S: Substrate>(pager: &Mutex<Pager<S>>, name: &str) -> ApiResult {
-    let mut p = match lock_pager(pager) {
+    let mut p = match lock_pager_for_gpu(pager) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };

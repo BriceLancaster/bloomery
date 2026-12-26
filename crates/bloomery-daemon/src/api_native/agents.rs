@@ -12,7 +12,9 @@ use bloomery_substrate::{KvCacheType, Substrate};
 
 use crate::pager::Pager;
 
-use super::{bad_request, bad_request_message, lock_pager, map_error, ApiResult};
+use super::{
+    bad_request, bad_request_message, lock_pager, lock_pager_for_gpu, map_error, ApiResult,
+};
 
 #[derive(serde::Deserialize)]
 struct CreateAgentReq {
@@ -76,7 +78,7 @@ pub(super) fn infer<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str, body: &str)
         Ok(r) => r,
         Err(e) => return bad_request(e),
     };
-    let mut p = match lock_pager(pager) {
+    let mut p = match lock_pager_for_gpu(pager) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -97,7 +99,7 @@ pub(super) fn infer<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str, body: &str)
 }
 
 pub(super) fn suspend<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager(pager) {
+    let mut p = match lock_pager_for_gpu(pager) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -108,7 +110,7 @@ pub(super) fn suspend<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiRes
 }
 
 pub(super) fn resume<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager(pager) {
+    let mut p = match lock_pager_for_gpu(pager) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -160,7 +162,7 @@ const OPERATOR_DELETE_REASON: &str = "operator requested removal via DELETE /age
 /// out of a wedged daemon. That blast radius is recorded in `CARRIED-DEBT.md`
 /// and belongs to its own slice, not to this route.
 pub(super) fn delete_agent<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager(pager) {
+    let mut p = match lock_pager_for_gpu(pager) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };

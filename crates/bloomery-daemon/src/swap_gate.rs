@@ -2,12 +2,20 @@
 //!
 //! Chat and other inference requests wait while `bloomery-swap` holds the
 //! lock. Read-only status, models, and health routes skip this gate.
+//!
+//! The gate is passed twice. The HTTP layer waits before it queues a request
+//! for the pager, and [`lock_when_clear`] looks again once the pager's lock
+//! is held, because a swap may have started while the request queued.
 
+use bloomery_substrate::Substrate;
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use crate::pager::Pager;
 
 /// Operator settings for the GPU-swap wait gate.
 #[derive(Debug, Clone)]
@@ -81,6 +89,11 @@ impl SwapGateConfig {
         }
     }
 
+    /// Whether a request may use the GPU right now, without waiting.
+    fn clear_now(&self) -> bool {
+        !swap_lock_held(&self.lock_path) && self.engine_ready()
+    }
+
     /// The error code of a request this gate gave up on. Without a Basalt
     /// origin only the swap itself can hold a request that long.
     pub fn unavailable_code(&self) -> &'static str {
@@ -96,6 +109,60 @@ impl SwapGateConfig {
             None => true,
         }
     }
+}
+
+/// Why [`lock_when_clear`] returned no pager.
+#[derive(Debug)]
+pub(crate) enum LockFault {
+    /// An earlier request panicked while it held the pager. Sticky: see
+    /// `api_native::lock_pager`.
+    Poisoned,
+    /// The gate gave up on the swap, or on Basalt.
+    Unavailable { message: String, code: &'static str },
+}
+
+impl LockFault {
+    /// One sentence for a caller that has no HTTP answer to shape.
+    pub(crate) fn reason(self) -> String {
+        match self {
+            LockFault::Poisoned => {
+                "pager state poisoned by a prior panic; restart the daemon".to_string()
+            }
+            LockFault::Unavailable { message, .. } => message,
+        }
+    }
+}
+
+/// Locks the pager for work that uses the GPU, at a moment when no swap has
+/// it. With no gate on the pager this is a plain lock.
+///
+/// The check comes *after* the lock, because the queue for it can be minutes
+/// long. When a swap has started meanwhile, the lock is let go before the
+/// wait, so `/status` and the swap's own request to save the agents are not
+/// kept out by a request that can do nothing.
+pub(crate) fn lock_when_clear<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+) -> Result<MutexGuard<'_, Pager<S>>, LockFault> {
+    loop {
+        let guard = pager.lock().map_err(|_| LockFault::Poisoned)?;
+        let gate = match guard.swap_gate() {
+            Some(gate) if !gate.clear_now() => gate.clone(),
+            _ => return Ok(guard),
+        };
+        drop(guard);
+        gate.wait_until_ready()
+            .map_err(|message| LockFault::Unavailable {
+                message,
+                code: gate.unavailable_code(),
+            })?;
+    }
+}
+
+/// The JSON of a request the gate gave up on, the same on every route.
+pub(crate) fn unavailable_body(message: &str, code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": {"message": message, "type": "server_error", "code": code}
+    })
 }
 
 /// True when another process currently holds the swap lock.
