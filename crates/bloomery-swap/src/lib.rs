@@ -14,6 +14,7 @@
 pub mod chats;
 pub mod comfy;
 pub mod config;
+pub mod daemon;
 pub mod error;
 pub mod host;
 pub mod http;

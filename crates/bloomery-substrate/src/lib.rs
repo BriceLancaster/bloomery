@@ -190,6 +190,13 @@ pub trait Substrate {
 
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError>;
 
+    /// Whether loaded weights sit in this process, so that only
+    /// [`Self::unload_model`] can give their GPU memory back. `false` for an
+    /// engine that is a process of its own, which a GPU swap stops itself.
+    fn weights_in_process(&self) -> bool {
+        true
+    }
+
     /// Whether the backend still holds context `c`. `false` only when it is
     /// certain that the context, and what it remembered, is gone.
     ///

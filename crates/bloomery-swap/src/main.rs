@@ -145,6 +145,8 @@ fn main() {
                     "restored_basalt": outcome.restored_basalt,
                     "restored_slots": outcome.restored_slots,
                     "slot_note": outcome.slot_note,
+                    "saved_agents": outcome.saved_agents,
+                    "agent_note": outcome.agent_note,
                 })
             );
         }

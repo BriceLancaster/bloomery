@@ -69,6 +69,10 @@ pub struct FakeSubstrate {
     /// When set, the next [`Substrate::load_state`] fails with this message
     /// (see [`Self::fail_next_load_state`]).
     fail_next_load: Option<String>,
+    /// See [`Self::fail_next_save_state`].
+    fail_next_save: Option<String>,
+    /// See [`Self::run_weights_elsewhere`].
+    weights_elsewhere: bool,
     /// See [`Self::fail_contexts_until_reload`]; `Some(curable)`.
     contexts_fail: Option<bool>,
     /// See [`Self::set_reload_recovers_contexts`].
@@ -100,6 +104,8 @@ impl FakeSubstrate {
             quantized_kv: false,
             token_log: false,
             fail_next_load: None,
+            fail_next_save: None,
+            weights_elsewhere: false,
             contexts_fail: None,
             reload_recovers: false,
             gone: HashSet::new(),
@@ -127,6 +133,17 @@ impl FakeSubstrate {
     /// carrying `STATE_SIZE_MISMATCH` to drive the invalidated-image path.
     pub fn fail_next_load_state(&mut self, msg: &str) {
         self.fail_next_load = Some(msg.to_string());
+    }
+
+    /// Makes the next `save_state` fail with `SubstrateError::State(msg)`.
+    /// The context itself stays as it was.
+    pub fn fail_next_save_state(&mut self, msg: &str) {
+        self.fail_next_save = Some(msg.to_string());
+    }
+
+    /// Makes [`Substrate::weights_in_process`] say no, the way Basalt does.
+    pub fn run_weights_elsewhere(&mut self) {
+        self.weights_elsewhere = true;
     }
 
     /// Makes every new context fail, the way a card left short of memory
@@ -325,6 +342,10 @@ impl Substrate for FakeSubstrate {
         Ok(())
     }
 
+    fn weights_in_process(&self) -> bool {
+        !self.weights_elsewhere
+    }
+
     fn context_alive(&mut self, c: CtxHandle) -> bool {
         self.check_gone(c).is_ok()
     }
@@ -390,6 +411,9 @@ impl Substrate for FakeSubstrate {
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         self.log(format!("save_state:c{c}"));
         self.check_gone(c).map_err(SubstrateError::State)?;
+        if let Some(msg) = self.fail_next_save.take() {
+            return Err(SubstrateError::State(msg));
+        }
         let history = self
             .history
             .get(&c)

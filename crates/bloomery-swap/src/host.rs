@@ -1,3 +1,4 @@
+use crate::daemon::DaemonRelease;
 use crate::error::SwapError;
 use crate::slots::SavedSlot;
 use std::path::PathBuf;
@@ -21,6 +22,13 @@ pub trait Host {
     /// connection. The default is idle so unit-test fakes stay simple.
     fn chats_in_flight(&mut self) -> bool {
         false
+    }
+
+    /// Ask bloomery-daemon to save its agents and give the GPU up
+    /// (`crate::daemon`). The default is no daemon, so unit-test fakes stay
+    /// simple.
+    fn release_daemon(&mut self) -> Result<DaemonRelease, SwapError> {
+        Ok(DaemonRelease::Off)
     }
 
     /// Record that this swap owes a Basalt restore if it dies. `started_comfy`

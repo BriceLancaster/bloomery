@@ -98,6 +98,33 @@ Environment overrides: `BLOOMERY_SWAP_CONFIG`, `BLOOMERY_SWAP_ENGINE`,
 `BLOOMERY_SWAP_OLLAMA_MODEL`, `BLOOMERY_SWAP_COMFY_PORT`,
 `BLOOMERY_SWAP_COMFY_DIR`, `BLOOMERY_SWAP_WORKFLOW`, `BLOOMERY_SWAP_LOCK`.
 
+## Keep agents across a swap
+
+An agent that is live in Basalt keeps its memory in the Basalt process, so
+stopping Basalt loses it. Name the daemon in `swap.toml`, and the swap has it
+save them first:
+
+```toml
+[daemon]
+address = "127.0.0.1:8181"
+# token = "..."   # only if the daemon's [http] token is set
+```
+
+Once the swap holds the lock, it calls the daemon's `POST /gpu/release`. The
+daemon waits for a running reply, writes every live agent to disk, and
+unloads any llama.cpp model it holds itself. Then direct chats drain and the
+engine stops. Each agent loads back on its next request after the swap.
+
+The wait for a running reply and for direct chats share `chat_wait_secs`. If
+an agent can't be saved, the image is still made: the output's `agent_note`
+(also in the MCP answer) names the agent and the reason, and that agent's
+next request gets `410 agent_memory_lost` once. `saved_agents` counts the
+ones on disk. A task that is running holds the pager until it ends, so its
+agent is not saved if the wait runs out first.
+
+Without `[daemon]` the swap works as it did before. Remove the section to go
+back.
+
 ## Select llama.cpp or Ollama
 
 Set `[engine] kind` in `swap.toml`, or set `BLOOMERY_SWAP_ENGINE`.

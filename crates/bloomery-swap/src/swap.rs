@@ -1,4 +1,5 @@
 use crate::config::SwapPolicy;
+use crate::daemon::DaemonRelease;
 use crate::error::SwapError;
 use crate::host::Host;
 use crate::slots::SavedSlot;
@@ -17,6 +18,19 @@ pub struct SwapOutcome {
     /// Why slots were not all kept, when they were not: a save or restore
     /// that failed. The swap itself still succeeded.
     pub slot_note: Option<String>,
+    /// bloomery agents saved to disk before the engine was stopped
+    /// (`crate::daemon`). 0 when no daemon is configured.
+    pub saved_agents: usize,
+    /// Why agents were not all kept, when they were not. The swap itself
+    /// still succeeded.
+    pub agent_note: Option<String>,
+}
+
+/// What asking the daemon to save its agents came to.
+#[derive(Default)]
+struct Agents {
+    saved: usize,
+    note: Option<String>,
 }
 
 /// What the slot save left for the restore to do.
@@ -39,6 +53,7 @@ pub fn run_swap(
     let basalt_was_running = host.basalt_running()?;
     let mut started_comfy = false;
     let mut slots = Slots::default();
+    let mut agents = Agents::default();
     let generate_result = generate_all(
         host,
         prompts,
@@ -46,6 +61,7 @@ pub fn run_swap(
         basalt_was_running,
         &mut started_comfy,
         &mut slots,
+        &mut agents,
     );
     let restore_result = restore(host, policy, basalt_was_running, started_comfy);
     let mut restored_slots = 0;
@@ -65,6 +81,8 @@ pub fn run_swap(
             restored_basalt: basalt_was_running,
             restored_slots,
             slot_note: slots.note,
+            saved_agents: agents.saved,
+            agent_note: agents.note,
         }),
         (Err(err), Ok(())) => Err(err),
         (Ok(images), Err(SwapError::ComfyConflict { .. })) => {
@@ -84,6 +102,7 @@ fn generate_all(
     basalt_was_running: bool,
     started_comfy: &mut bool,
     slots: &mut Slots,
+    agents: &mut Agents,
 ) -> Result<Vec<PathBuf>, SwapError> {
     if host.aborted() {
         return Err(SwapError::Interrupted);
@@ -93,8 +112,14 @@ fn generate_all(
     } else {
         None
     };
+    // One allowance covers the daemon's running reply and direct chats: both
+    // are finishing at the same time.
+    let deadline = Instant::now() + Duration::from_millis(policy.chat_wait_ms);
+    // Before the drain, while the engine that holds the agents still runs.
+    // Whether or not it runs: the daemon may hold a model of its own.
+    *agents = save_agents(host, policy, deadline)?;
     if basalt_was_running {
-        wait_for_chats(host, policy)?;
+        wait_for_chats(host, policy, deadline)?;
         if host.aborted() {
             return Err(SwapError::Interrupted);
         }
@@ -182,8 +207,47 @@ fn restore(
     }
 }
 
-fn wait_for_chats(host: &mut dyn Host, policy: &SwapPolicy) -> Result<(), SwapError> {
-    let deadline = Instant::now() + Duration::from_millis(policy.chat_wait_ms);
+/// Has the daemon save its agents, waiting for a running reply until
+/// `deadline`. A save that fails never blocks the swap: without it the
+/// agents were lost anyway, and each of them says so on its next request.
+fn save_agents(
+    host: &mut dyn Host,
+    policy: &SwapPolicy,
+    deadline: Instant,
+) -> Result<Agents, SwapError> {
+    loop {
+        if host.aborted() {
+            return Err(SwapError::Interrupted);
+        }
+        let agents = match host.release_daemon() {
+            Ok(DaemonRelease::Off) => Agents::default(),
+            Ok(DaemonRelease::Done { saved, note }) => Agents { saved, note },
+            Ok(DaemonRelease::Busy(_)) if Instant::now() < deadline => {
+                host.sleep_ms(policy.poll_ms);
+                continue;
+            }
+            Ok(DaemonRelease::Busy(with)) => Agents {
+                saved: 0,
+                note: Some(format!(
+                    "agents were not saved: bloomery-daemon was still busy{} after {} s",
+                    with.map_or(String::new(), |w| format!(" ({w})")),
+                    policy.chat_wait_ms / 1000
+                )),
+            },
+            Err(err) => Agents {
+                saved: 0,
+                note: Some(format!("agents were not saved: {err}")),
+            },
+        };
+        return Ok(agents);
+    }
+}
+
+fn wait_for_chats(
+    host: &mut dyn Host,
+    policy: &SwapPolicy,
+    deadline: Instant,
+) -> Result<(), SwapError> {
     loop {
         if host.aborted() {
             return Err(SwapError::Interrupted);
