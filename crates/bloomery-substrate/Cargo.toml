@@ -13,13 +13,15 @@ publish = false
 llama = ["dep:llama-cpp-2", "dep:self_cell"]
 # Vulkan offload for the llama backend. Forwards to the crate's own
 # `vulkan` feature (llama-cpp-2 0.1.154: `vulkan = ["llama-cpp-sys-2/vulkan"]`).
-vulkan = ["llama-cpp-2?/vulkan"]
+# It turns `llama` on: alone it used to compile no backend, so a test run with
+# only `vulkan` passed by running nothing.
+vulkan = ["llama", "llama-cpp-2/vulkan"]
 # CUDA offload for the llama backend, forwarded the same way
 # (llama-cpp-2 0.1.154: `cuda = ["llama-cpp-sys-2/cuda"]`). Needs the CUDA
 # toolkit at build time. The Dec 22, 2026 admission run
 # (docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md) used a
 # local copy of exactly this forward.
-cuda = ["llama-cpp-2?/cuda"]
+cuda = ["llama", "llama-cpp-2/cuda"]
 # Native Basalt HTTP substrate. Off by default so the workspace stays
 # GPU-free; the implementation talks to `/v1/native/*` and needs no CUDA.
 basalt = ["dep:serde", "dep:serde_json"]
