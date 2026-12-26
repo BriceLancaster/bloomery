@@ -3,10 +3,8 @@
 
 mod common;
 
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -19,6 +17,7 @@ use bloomery_daemon::pager::Pager;
 use bloomery_daemon::swap_gate::SwapGateConfig;
 use bloomery_substrate::fake::FakeSubstrate;
 use bloomery_substrate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use bloomery_swap::lock::SwapLock;
 use common::pager::{fresh_dir, meta, ok, pager_in, write_gguf};
 
 const CHAT: &str = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#;
@@ -38,16 +37,10 @@ fn serve(tag: &str, hold_secs: u64) -> (u16, ServerHandle, PathBuf) {
     (port, handle, lock_path)
 }
 
-fn hold_lock(path: &Path) -> File {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .unwrap();
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    assert_eq!(rc, 0);
-    file
+/// Takes the lock the way `bloomery-swap` does. A bare `flock` here could
+/// lose to a request that is looking at the lock at that moment.
+fn hold_lock(path: &Path) -> SwapLock {
+    SwapLock::acquire(path).unwrap()
 }
 
 fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
