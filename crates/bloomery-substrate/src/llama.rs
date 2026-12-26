@@ -699,8 +699,8 @@ fn generate_from(
     let needed = u64::try_from(pos).unwrap_or(0) + u64::from(prompt_tokens) + u64::from(max_tokens);
     if needed > u64::from(window) {
         return Err(SubstrateError::Infer(format!(
-            "refusing: {pos} cached + {prompt_tokens} prompt + {max_tokens} requested tokens \
-             {} of {window} tokens",
+            "refusing: {pos} cached + {prompt_tokens} prompt + {max_tokens} requested = \
+             {needed} tokens {} of {window} tokens",
             crate::WINDOW_EXCEEDED
         )));
     }

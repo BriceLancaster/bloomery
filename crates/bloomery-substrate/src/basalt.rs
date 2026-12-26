@@ -745,7 +745,19 @@ fn infer_error(status: u16, text: &str) -> SubstrateError {
         .iter()
         .any(|refusal| lower.contains(refusal));
     if too_large {
-        SubstrateError::Infer(format!("{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
+        // `prompt` is the whole conversation, cached tokens included.
+        let count = |key: &str| -> Option<u64> {
+            let (_, rest) = text.split_once(key)?;
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        };
+        let needed = count("prompt=")
+            .and_then(|prompt| Some(prompt.saturating_add(count("max_new=")?)))
+            .map(|needed| format!("{needed} tokens "))
+            .unwrap_or_default();
+        SubstrateError::Infer(format!("{needed}{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
     } else {
         SubstrateError::Infer(format!("HTTP {status}: {text}"))
     }

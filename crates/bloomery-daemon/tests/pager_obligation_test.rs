@@ -539,7 +539,7 @@ fn the_substrate_window_backstop_stays_a_refusal_across_the_boundary() {
     let dir = fresh_dir("bloomery-pager-backstop");
     let substrate = ScriptedSubstrate {
         infer_failure: Some(format!(
-            "refusing: 0 cached + 900 prompt + 16 requested tokens {} of 512 tokens",
+            "refusing: 3500 cached + 900 prompt + 16 requested = 4416 tokens {} of 4096 tokens",
             bloomery_substrate::WINDOW_EXCEEDED
         )),
         ..Default::default()
@@ -553,8 +553,8 @@ fn the_substrate_window_backstop_stays_a_refusal_across_the_boundary() {
             needed_tokens,
             window_tokens,
         }) => {
-            // provenance: the pager's own estimate and its own window
-            assert_eq!(needed_tokens, 17);
+            // The engine's count, not the floor of 17 that would have fit.
+            assert_eq!(needed_tokens, 4416);
             assert_eq!(window_tokens, 4096);
         }
         other => panic!("expected PromptTooLarge, got {other:?}"),
