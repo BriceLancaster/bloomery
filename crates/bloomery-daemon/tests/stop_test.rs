@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +48,9 @@ impl Drop for KilledOnDrop {
 #[cfg(not(feature = "llama"))]
 #[test]
 fn a_reply_under_way_is_finished_before_the_daemon_ends() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
     let basalt = TcpListener::bind("127.0.0.1:0").unwrap();
     let basalt_port = basalt.local_addr().unwrap().port();
     let (asked, was_asked) = std::sync::mpsc::channel();
