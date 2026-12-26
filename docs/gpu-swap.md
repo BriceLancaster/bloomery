@@ -294,6 +294,30 @@ Start:
 bloomery-daemon --config ~/.config/bloomery/daemon.toml
 ```
 
+### Tools beside a native model
+
+Native `/v1` does not implement tool calling and refuses such requests with
+400. Hermes sends its tools on every turn, so a native daemon refuses all of
+them. To serve both, keep `[models]` and add:
+
+```toml
+[passthrough]
+enabled = true
+tools_only = true
+base_url = "http://127.0.0.1:8081/v1"
+model = "Qwen4-35B-A3B"   # the native model's name
+```
+
+Only chats for `model` that use tools are then forwarded: `tools`,
+`functions`, a tool choice, or tool calls and results in the history. They
+wait for a GPU swap as other forwarded chats do. All other requests stay on
+the pager. A forwarded chat is not journaled, budgeted, or limited to the
+pager's window. A request with an `X-Bloomery-Agent` header is never
+forwarded, so its tools are still refused.
+
+The boot probe's tool-calling tasks are forwarded too, so the profile then
+records what Basalt does with tools.
+
 ## Hermes profile
 
 In `/home/brice/.hermes/profiles/basalt/config.yaml`, point the profile at

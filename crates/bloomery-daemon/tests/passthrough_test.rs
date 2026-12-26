@@ -28,6 +28,7 @@ fn cfg(basalt_port: u16, lock_path: PathBuf) -> PassthroughConfig {
         model: "Qwen4-35B-A3B".into(),
         lock_path,
         hold_secs: 8,
+        tools_only: false,
     }
 }
 
