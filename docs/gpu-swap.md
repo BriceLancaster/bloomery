@@ -119,8 +119,11 @@ The wait for a running reply and for direct chats share `chat_wait_secs`. If
 an agent can't be saved, the image is still made: the output's `agent_note`
 (also in the MCP answer) names the agent and the reason, and that agent's
 next request gets `410 agent_memory_lost` once. `saved_agents` counts the
-ones on disk. A task that is running holds the pager until it ends, so its
-agent is not saved if the wait runs out first.
+agents that were live in the engine and that this swap saved. An agent that
+was paged out before is not counted: the daemon holds its image already, and
+it survives the swap too. With one Basalt slot the count is therefore never
+above 1. A task that is running holds the pager until it ends, so its agent
+is not saved if the wait runs out first.
 
 Without `[daemon]` the swap works as it did before. Remove the section to go
 back.

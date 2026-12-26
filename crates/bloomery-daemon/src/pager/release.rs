@@ -21,7 +21,9 @@ use crate::agents::AgentState;
 /// What [`Pager::release_gpu`] did.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GpuRelease {
-    /// Agents whose image is saved. They load back on their next request.
+    /// Agents that were resident and whose image is now saved. They load back
+    /// on their next request, as do those paged out earlier, which are not
+    /// listed: this call changed nothing about them.
     pub saved: Vec<AgentId>,
     /// Agents that lose their memory if the engine is stopped now.
     pub failed: Vec<Failed>,
