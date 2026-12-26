@@ -577,6 +577,9 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     let (name, spec) = config.models.iter().next().expect("one model");
     let path = spec.path();
 
+    if config.basalt.reply_timeout_secs == 0 {
+        fail("config: [basalt] reply_timeout_secs must be at least 1");
+    }
     let substrate_cfg = BasaltConfig {
         base_url: config.basalt.base_url.clone(),
         bin: spec
@@ -594,6 +597,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
             .conversation_cache_mib()
             .unwrap_or(config.basalt.conversation_cache_mib),
         ready_wait: Duration::from_secs(180),
+        reply_wait: Duration::from_secs(config.basalt.reply_timeout_secs),
         model: name.clone(),
         ple_io: config.basalt.ple_io.clone(),
         max_running: config.basalt.max_running,

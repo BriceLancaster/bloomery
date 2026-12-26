@@ -54,6 +54,12 @@ pub enum Event {
         completion_tokens: u32,
         duration_ms: u64,
     },
+    /// A reply that was started and never came: the backend's own words,
+    /// cut to a line's worth. A prompt that did not fit is a `Refusal`.
+    InferFailed {
+        id: AgentId,
+        error: String,
+    },
     ContractViolation {
         id: AgentId,
         kind: String,

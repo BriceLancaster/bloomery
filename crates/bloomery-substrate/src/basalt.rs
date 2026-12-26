@@ -43,6 +43,9 @@ pub struct BasaltConfig {
     pub max_context: u32,
     pub conversation_cache_mib: u64,
     pub ready_wait: Duration,
+    /// How long one reply, save or load may take. Basalt answers a native
+    /// reply whole, so this bounds the longest reply an agent can get.
+    pub reply_wait: Duration,
     /// Name sent to `/v1/native/geometry` and session create. Empty uses the pack stem.
     pub model: String,
     /// `--ple-io` mode, for example `direct`. Omitted when unset.
@@ -64,6 +67,7 @@ impl Default for BasaltConfig {
             max_context: 8192,
             conversation_cache_mib: 0,
             ready_wait: Duration::from_secs(180),
+            reply_wait: Duration::from_secs(900),
             model: String::new(),
             ple_io: None,
             max_running: None,
@@ -361,14 +365,19 @@ impl BasaltSubstrate {
         content_type: Option<&str>,
     ) -> Result<(u16, Vec<u8>), SessionFault> {
         let path = format!("/v1/native/sessions/{session_id}{suffix}");
-        let (status, bytes) = http_bytes(method, &self.origin(), &path, body, content_type)
+        let wait = if suffix.is_empty() {
+            CONTROL_WAIT
+        } else {
+            self.cfg.reply_wait
+        };
+        let (status, bytes) = http_bytes(method, &self.origin(), &path, body, content_type, wait)
             .map_err(|e| {
-                if e.contains(NOT_LISTENING) {
-                    SessionFault::Gone(e)
-                } else {
-                    SessionFault::Io(e)
-                }
-            })?;
+            if e.contains(NOT_LISTENING) {
+                SessionFault::Gone(e)
+            } else {
+                SessionFault::Io(e)
+            }
+        })?;
         // The success path of a save is an image of up to gigabytes: only
         // the answer to a refused call is text.
         if status != 200 && status != 204 {
@@ -736,7 +745,19 @@ fn infer_error(status: u16, text: &str) -> SubstrateError {
         .iter()
         .any(|refusal| lower.contains(refusal));
     if too_large {
-        SubstrateError::Infer(format!("{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
+        // `prompt` is the whole conversation, cached tokens included.
+        let count = |key: &str| -> Option<u64> {
+            let (_, rest) = text.split_once(key)?;
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        };
+        let needed = count("prompt=")
+            .and_then(|prompt| Some(prompt.saturating_add(count("max_new=")?)))
+            .map(|needed| format!("{needed} tokens "))
+            .unwrap_or_default();
+        SubstrateError::Infer(format!("{needed}{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
     } else {
         SubstrateError::Infer(format!("HTTP {status}: {text}"))
     }
@@ -779,6 +800,10 @@ fn parse_origin(origin: &str) -> Result<(String, u16), String> {
     Ok((host.to_string(), port))
 }
 
+/// How long a call that generates nothing may take. It can still wait behind
+/// a chat that Basalt is answering.
+const CONTROL_WAIT: Duration = Duration::from_secs(120);
+
 fn http_json(
     method: &str,
     origin: &str,
@@ -791,6 +816,7 @@ fn http_json(
         path,
         body.map(|s| s.as_bytes()),
         body.map(|_| "application/json"),
+        CONTROL_WAIT,
     )?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
@@ -801,13 +827,14 @@ fn http_bytes(
     path: &str,
     body: Option<&[u8]>,
     content_type: Option<&str>,
+    wait: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
     let (host, port) = parse_origin(origin)?;
     let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|e| match e.kind() {
         ErrorKind::ConnectionRefused => format!("connect {host}:{port}: {NOT_LISTENING}"),
         _ => format!("connect {host}:{port}: {e}"),
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    stream.set_read_timeout(Some(wait)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let payload = body.unwrap_or(&[]);
     let mut req = format!(
@@ -827,9 +854,12 @@ fn http_bytes(
             .map_err(|e| format!("write body: {e}"))?;
     }
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
+    stream.read_to_end(&mut raw).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+            format!("no answer from Basalt within {} seconds", wait.as_secs())
+        }
+        _ => format!("read response: {e}"),
+    })?;
     split_http(&raw)
 }
 

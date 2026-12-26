@@ -53,14 +53,12 @@ struct PassthroughRuntime {
     gate: Arc<Mutex<()>>,
 }
 
-/// Cap on a request body's size. 1 MiB is generous for this API (the
-/// largest legitimate body is an `infer` prompt, and the pager's own
-/// prompt-size gate refuses anything that wouldn't fit a context window
-/// long before a client could usefully send megabytes of prompt). Without
-/// this, `Content-Length` is entirely client-controlled: a request
-/// declaring a multi-gigabyte body would grow `read_request`'s `String`
-/// unbounded before any route-level validation ever ran.
-const MAX_BODY_BYTES: u64 = 1_048_576;
+/// Cap on a request body's size. A long agent chat is a megabyte or two of
+/// JSON, and one with pictures in it ten or more. Without a cap,
+/// `Content-Length` is entirely client-controlled: a request declaring a
+/// multi-gigabyte body would grow `read_request`'s `String` unbounded
+/// before any route-level validation ever ran.
+const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A running HTTP server. Dropping this without calling [`shutdown`] leaks
 /// the worker threads (each stays blocked in `Server::recv()` until the
@@ -624,14 +622,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     agent_header.as_deref(),
                 );
             }
-            Err(BodyTooLarge) => respond_json(
-                request,
-                413,
-                &serde_json::json!({
-                    "error": "body_too_large",
-                    "max_bytes": MAX_BODY_BYTES,
-                }),
-            ),
+            Err(BodyTooLarge) => respond_json(request, 413, &body_too_large(is_v1)),
         }
     }
 }
@@ -710,6 +701,23 @@ fn is_shutdown_signal(e: &std::io::Error) -> bool {
 
 /// The request's declared or actual body exceeded [`MAX_BODY_BYTES`].
 struct BodyTooLarge;
+
+/// The refusal in the shape of the surface it was asked on: OpenAI clients
+/// show `error.message` and nothing else.
+fn body_too_large(is_v1: bool) -> serde_json::Value {
+    if is_v1 {
+        serde_json::json!({"error": {
+            "message": format!(
+                "the request is larger than {} MiB",
+                MAX_BODY_BYTES / (1024 * 1024)
+            ),
+            "type": "invalid_request_error",
+            "code": "request_too_large",
+        }})
+    } else {
+        serde_json::json!({"error": "body_too_large", "max_bytes": MAX_BODY_BYTES})
+    }
+}
 
 /// Method name, `/`-split non-empty path segments (query string dropped),
 /// and body — read off `req` without consuming it, since routing happens
