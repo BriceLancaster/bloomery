@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 use bloomery_substrate::{
-    ChatTurn, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+    exceeding_tokens, ChatTurn, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
+    WINDOW_EXCEEDED,
 };
 
 /// What live Basalt answers for a session its engine does not have.
@@ -358,17 +359,20 @@ fn with_context(server: &FakeBasalt) -> (BasaltSubstrate, u64, u64) {
 
 #[test]
 fn infer_window_overflow_is_marked() {
-    for answer in [
-        (413, r#"{"error":"prompt would exceed the window"}"#),
-        (400, LIVE_OVERFLOW),
+    for (answer, count) in [
+        ((413, r#"{"error":"prompt would exceed the window"}"#), None),
+        ((400, LIVE_OVERFLOW), Some(908)),
         // The same refusal as Basalt answered it on Dec 26, 2026.
-        (500, LIVE_OVERFLOW),
+        ((500, LIVE_OVERFLOW), Some(908)),
     ] {
         let server = FakeBasalt::start();
         let (mut s, _, ctx) = with_context(&server);
         server.state.lock().unwrap().infer_answer = Some(answer);
         match s.infer(ctx, "too big", 8, None) {
-            Err(SubstrateError::Infer(msg)) => assert!(msg.contains(WINDOW_EXCEEDED), "{msg}"),
+            Err(SubstrateError::Infer(msg)) => {
+                assert!(msg.contains(WINDOW_EXCEEDED), "{msg}");
+                assert_eq!(exceeding_tokens(&msg), count, "{msg}");
+            }
             other => panic!("expected window refusal, got {other:?}"),
         }
     }

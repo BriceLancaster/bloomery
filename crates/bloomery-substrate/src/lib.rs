@@ -57,7 +57,18 @@ pub const STATE_SIZE_MISMATCH: &str = "size mismatch";
 /// trait boundary as one instead of decaying into a generic infer failure —
 /// the pager matches on this marker to keep it classified as
 /// "too large for the window", never "the model broke".
+///
+/// `N tokens` before it says how many the engine counted
+/// ([`exceeding_tokens`]).
 pub const WINDOW_EXCEEDED: &str = "exceed the window";
+
+/// The count in a refusal that carries [`WINDOW_EXCEEDED`]: the prompt, what
+/// was cached and the reply asked for. `None` when the engine gave none.
+pub fn exceeding_tokens(refusal: &str) -> Option<u64> {
+    let (before, _) = refusal.split_once(WINDOW_EXCEEDED)?;
+    let count = before.trim_end().strip_suffix("tokens")?.trim_end();
+    count.rsplit(' ').next()?.parse().ok()
+}
 
 /// The substring a native Basalt substrate uses when the session behind a
 /// context is gone: the engine that held it crashed, or a GPU swap stopped it.

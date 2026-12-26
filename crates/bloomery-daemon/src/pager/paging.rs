@@ -14,8 +14,8 @@ use bloomery_core::geometry::max_placeable_window;
 use bloomery_core::journal::{AgentId, PagerOpKind};
 use bloomery_core::scheduler::{plan_residency, Placement, ResidencyRequest, Resident};
 use bloomery_substrate::{
-    CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    exceeding_tokens, CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
 use crate::agents::{AgentState, ImageFetch};
@@ -875,14 +875,12 @@ impl<S: Substrate> Pager<S> {
     /// sees `Substrate` goes looking for a broken backend, when the honest
     /// answer is "the prompt did not fit".
     ///
-    /// Field provenance: `needed_tokens` is the **pager's** conservative
-    /// estimate (`prompt.len()/3 + max_tokens`) and `window_tokens` is the
-    /// window the pager computed and asked for — deliberately *not* the
-    /// substrate's exact token count or its padded window, which it reports
-    /// only inside its message. That message is journaled verbatim in the
-    /// `Refusal`'s `detail`, so the exact numbers are recoverable while the
-    /// typed fields stay in the same units the caller was quoted at
-    /// `create_agent` time.
+    /// Field provenance: `needed_tokens` is the substrate's own count, since
+    /// the pager's floor let the prompt through and so names a number that
+    /// would fit; the floor stands in only when the substrate gave no count.
+    /// `window_tokens` is the window the caller was quoted at `create_agent`
+    /// time, not the substrate's padded one. Its message is journaled
+    /// verbatim in the `Refusal`'s `detail`.
     ///
     /// The outer `Err` is reserved for a failed journal write; the classified
     /// refusal comes back as `Ok`.
@@ -898,6 +896,7 @@ impl<S: Substrate> Pager<S> {
             jrnl::infer_failed(&mut self.journal, id, &detail)?;
             return Ok(PagerError::Substrate(detail));
         }
+        let needed_tokens = exceeding_tokens(&detail).unwrap_or(needed_tokens);
         jrnl::refusal(
             &mut self.journal,
             id,
