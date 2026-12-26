@@ -60,18 +60,29 @@ struct StatusLane {
 
 /// Counts a worker as waiting on the pager for as long as it lives, so a
 /// panicking dispatch cannot leave the count high.
-struct WaiterGuard<'a>(&'a AtomicUsize);
+struct WaiterGuard<'a> {
+    count: &'a AtomicUsize,
+    /// How many workers were waiting when this one joined, itself included.
+    /// Read in the same step that joins: workers that looked first and joined
+    /// after could all see a free worker, and all park.
+    place: usize,
+}
 
 impl<'a> WaiterGuard<'a> {
     fn enter(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        WaiterGuard(count)
+        let place = count.fetch_add(1, Ordering::SeqCst) + 1;
+        WaiterGuard { count, place }
+    }
+
+    /// Whether parking this worker too would leave none to take requests.
+    fn is_last_worker(&self) -> bool {
+        self.place >= WORKER_COUNT
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -577,7 +588,10 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     }
                 }
                 let is_status = method == "GET" && segments.as_slice() == ["status"];
-                if !is_status && lane.pager_waiters.load(Ordering::SeqCst) + 1 >= WORKER_COUNT {
+                // `/status` never waits on the pager, so it is not counted.
+                let waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
+                if waiting.as_ref().is_some_and(|w| w.is_last_worker()) {
+                    drop(waiting);
                     // Every other worker may already be parked on the pager:
                     // run this one off the pool so a worker stays free.
                     let pager = Arc::clone(pager);
@@ -603,8 +617,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     });
                     continue;
                 }
-                // `/status` never waits on the pager, so it is not counted.
-                let _waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
+                let _waiting = waiting;
                 dispatch_local(
                     request,
                     DispatchCtx {
@@ -795,4 +808,36 @@ fn respond_v1(req: Request, result: V1Result) {
         // practice, not a silent data loss risk.
     }
     let _ = req.respond(response);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Workers that arrive together must not all find a free worker. When
+    /// looking and joining were two steps, four could, and then nothing
+    /// answered `/status` until the pager was free again.
+    #[test]
+    fn workers_that_arrive_together_never_all_park() {
+        for _ in 0..200 {
+            let count = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(WORKER_COUNT);
+            let parked: usize = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..WORKER_COUNT)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            let guard = WaiterGuard::enter(&count);
+                            // Everyone has joined before anyone leaves.
+                            start.wait();
+                            usize::from(!guard.is_last_worker())
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).sum()
+            });
+            assert_eq!(parked, WORKER_COUNT - 1);
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        }
+    }
 }

@@ -611,9 +611,9 @@ python = "python3"
 ```
 
 ```bash
-cargo build --release --features llama,vulkan -p bloomery-daemon
+cargo build --release --features vulkan -p bloomery-daemon
 # or, on NVIDIA with the CUDA toolkit installed:
-cargo build --release --features llama,cuda -p bloomery-daemon
+cargo build --release --features cuda -p bloomery-daemon
 cargo build --release --features basalt -p bloomery-daemon
 target/release/bloomery-daemon --config bloomery.toml
 
