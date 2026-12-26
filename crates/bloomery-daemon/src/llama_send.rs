@@ -108,6 +108,10 @@ impl Substrate for SendLlama {
         self.0.supports_kv_cache_type(kv)
     }
 
+    fn reload_recovers_contexts(&self) -> bool {
+        self.0.reload_recovers_contexts()
+    }
+
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         self.0.destroy_context(c)
     }

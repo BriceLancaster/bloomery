@@ -726,16 +726,12 @@ impl<S: Substrate> Pager<S> {
     /// Creates `id`'s context and restores its image if one is still valid.
     fn open_context(&mut self, id: &str) -> Result<CtxHandle, PagerError> {
         let (model, n_ctx, kv) = self.agent_model_and_window(id)?;
-        let handle = self.model_handle(&model)?;
+        let ctx = self.create_context_or_reload(&model, n_ctx, kv)?;
         let digest = self
             .models
             .get(&model)
             .map(|m| m.digest.clone())
             .ok_or(PagerError::UnknownModel(model))?;
-        let ctx = self
-            .substrate
-            .create_context_with(handle, n_ctx, kv)
-            .map_err(sub)?;
         self.record_context_measurement(id, ctx)?;
 
         // Taken before the image: a stale-digest image's log is dropped with

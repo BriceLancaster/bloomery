@@ -1545,6 +1545,13 @@ requested context window; still unaddressed, unchanged by this turn.
    lazy-residency contract and belong to their own slice; neither is
    scheduled.
 
+   **Amended 2026-12-25: closed for anonymous `/v1` calls, for weights only.**
+   Their agent is placed in the same call that creates it and removed after,
+   so the reading is valid when it is used, and weights are never evicted, so
+   neither objection above applies (`pager/call_agent.rs`). Found live: a
+   second model on `/v1` was refused on every call. Agents from
+   `POST /agents`, and residents' reservations, are as before.
+
 9. **Recorded scoring edges (protocol §3), item (b) of the 2026-08-15
    batch.** Two landing-score edge cases are pinned by test, not by
    accident: an identity patch (search matches, replace is byte-identical

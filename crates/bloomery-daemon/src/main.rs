@@ -356,7 +356,9 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         swap,
         memory,
         resolved_passthrough(&config),
-        None,
+        // llama.cpp shares this process: there is no engine to wait for
+        // once the swap has given the GPU back.
+        Some(config.swap_gate(None)),
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (data_dir={}; models: {}; tier: {} \

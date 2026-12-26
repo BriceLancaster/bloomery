@@ -67,6 +67,10 @@ pub struct FakeSubstrate {
     /// When set, the next [`Substrate::load_state`] fails with this message
     /// (see [`Self::fail_next_load_state`]).
     fail_next_load: Option<String>,
+    /// See [`Self::fail_contexts_until_reload`]; `Some(curable)`.
+    contexts_fail: Option<bool>,
+    /// See [`Self::set_reload_recovers_contexts`].
+    reload_recovers: bool,
 }
 
 impl FakeSubstrate {
@@ -92,6 +96,8 @@ impl FakeSubstrate {
             quantized_kv: false,
             token_log: false,
             fail_next_load: None,
+            contexts_fail: None,
+            reload_recovers: false,
         }
     }
 
@@ -100,6 +106,17 @@ impl FakeSubstrate {
     /// carrying `STATE_SIZE_MISMATCH` to drive the invalidated-image path.
     pub fn fail_next_load_state(&mut self, msg: &str) {
         self.fail_next_load = Some(msg.to_string());
+    }
+
+    /// Makes every new context fail, the way a card left short of memory
+    /// does. With `curable`, loading a model ends it; without, nothing does.
+    pub fn fail_contexts_until_reload(&mut self, curable: bool) {
+        self.contexts_fail = Some(curable);
+    }
+
+    /// What [`Substrate::reload_recovers_contexts`] answers.
+    pub fn set_reload_recovers_contexts(&mut self, recovers: bool) {
+        self.reload_recovers = recovers;
     }
 
     /// Makes this fake keep a token log, the way the llama backend does: a
@@ -213,6 +230,9 @@ impl Substrate for FakeSubstrate {
     ) -> Result<ModelHandle, SubstrateError> {
         self.log("load_model");
         self.load_n_gpu_layers.push(n_gpu_layers);
+        if self.contexts_fail == Some(true) {
+            self.contexts_fail = None;
+        }
         self.next_model_handle += 1;
         let handle = self.next_model_handle;
         self.models.insert(handle);
@@ -237,6 +257,10 @@ impl Substrate for FakeSubstrate {
         kv == KvCacheType::F16 || self.quantized_kv
     }
 
+    fn reload_recovers_contexts(&self) -> bool {
+        self.reload_recovers
+    }
+
     fn create_context_with(
         &mut self,
         m: ModelHandle,
@@ -251,6 +275,9 @@ impl Substrate for FakeSubstrate {
         }
         if !self.models.contains(&m) {
             return Err(SubstrateError::Context(format!("unknown model handle {m}")));
+        }
+        if self.contexts_fail.is_some() {
+            return Err(SubstrateError::Context("out of device memory".to_string()));
         }
         self.next_ctx_handle += 1;
         let handle = self.next_ctx_handle;

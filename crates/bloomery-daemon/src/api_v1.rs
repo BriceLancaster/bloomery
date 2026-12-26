@@ -394,11 +394,11 @@ fn chat_completions<S: Substrate>(
     let (agent_id, ephemeral) = match agent_header {
         Some(id) => (id.to_string(), false),
         None => {
-            // Read the defaults out before the `&mut` borrow `create_agent`
+            // Read the defaults out before the `&mut` borrow the call
             // needs; they are the pager's (config-wired), never this
             // layer's own constants.
             let (priority, budget) = (p.default_priority(), p.default_budget_tokens());
-            match p.create_agent(&req.model, priority, None, budget) {
+            match p.create_call_agent(&req.model, priority, budget) {
                 Ok(info) => {
                     p.take_up_anonymous_wait(&info.id, &req.model);
                     (info.id, true)
