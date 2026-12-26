@@ -23,6 +23,7 @@
 //! exercised GPU-free against `FakeSubstrate`.
 
 mod anonymous_wait;
+mod call_agent;
 mod codec_gate;
 mod context_reload;
 mod drift_watch;
@@ -705,6 +706,21 @@ impl<S: Substrate> Pager<S> {
         budget_tokens: u64,
         kv_cache: Option<KvCacheType>,
     ) -> Result<AgentInfo, PagerError> {
+        self.create_agent_beside(model, priority, window_cap, budget_tokens, kv_cache, 0)
+    }
+
+    /// [`Pager::create_agent_with_kv`] with a window that also leaves
+    /// `other_weights_bytes` of the card alone (`pager::call_agent`), unless
+    /// that leaves no window.
+    fn create_agent_beside(
+        &mut self,
+        model: &str,
+        priority: u8,
+        window_cap: Option<u32>,
+        budget_tokens: u64,
+        kv_cache: Option<KvCacheType>,
+        other_weights_bytes: u64,
+    ) -> Result<AgentInfo, PagerError> {
         let kv = {
             let entry = self
                 .models
@@ -761,16 +777,23 @@ impl<S: Substrate> Pager<S> {
             .flatten()
             .min()
             .unwrap_or(training_ctx);
-        let window = usable_window(&GeometryInput {
+        let geometry = GeometryInput {
             training_ctx,
             kv_per_token,
-            weights_bytes,
+            weights_bytes: weights_bytes.saturating_add(other_weights_bytes),
             free_vram_bytes,
             overhead_bytes: self.overhead_bytes,
             ctx_overhead_bytes: self.ctx_extra_bytes(model, kv, largest_window),
             user_cap: window_cap,
             measured_ceiling,
-        });
+        };
+        let window = match usable_window(&geometry) {
+            w if w.tokens == 0 && other_weights_bytes > 0 => usable_window(&GeometryInput {
+                weights_bytes,
+                ..geometry
+            }),
+            w => w,
+        };
 
         self.next_agent_seq += 1;
         let id = format!("a{}", self.next_agent_seq);
