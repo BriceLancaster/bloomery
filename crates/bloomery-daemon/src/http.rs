@@ -473,7 +473,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                                         "error": {
                                             "message": err,
                                             "type": "server_error",
-                                            "code": "basalt_unavailable"
+                                            "code": gate.unavailable_code()
                                         }
                                     }),
                                 );

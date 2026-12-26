@@ -81,6 +81,15 @@ impl SwapGateConfig {
         }
     }
 
+    /// The error code of a request this gate gave up on. Without a Basalt
+    /// origin only the swap itself can hold a request that long.
+    pub fn unavailable_code(&self) -> &'static str {
+        match self.health_origin {
+            Some(_) => "basalt_unavailable",
+            None => "gpu_swap_timeout",
+        }
+    }
+
     fn engine_ready(&self) -> bool {
         match &self.health_origin {
             Some(origin) => basalt_healthy(origin),

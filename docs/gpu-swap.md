@@ -236,6 +236,11 @@ and `hold_secs`. `GET /status`, `GET /v1/models`, and `GET /health` stay
 responsive during a swap. After Basalt restarts, a vanished native session
 is recreated so the next infer or restore can continue.
 
+A daemon that runs llama.cpp models in its own process waits on the same
+lock, with the same settings. A request that waits longer than `hold_secs`
+answers `502` with the code `gpu_swap_timeout` (`basalt_unavailable` in
+native Basalt mode).
+
 ## Daemon passthrough
 
 Sample daemon config for a passthrough-only boot:
