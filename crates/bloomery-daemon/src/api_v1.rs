@@ -154,21 +154,8 @@ fn unsupported(param: &'static str, detail: &str) -> V1Result {
     )
 }
 
-/// Refuse any field whose meaning this shim would otherwise discard.
-///
-/// Found live on 2026-08-30: a hermes request carrying 37 tool definitions
-/// was accepted, its `tools` array silently dropped (this struct has no
-/// `deny_unknown_fields`), and answered `200` with empty content and
-/// `finish_reason: "stop"` — a success envelope asserting normal completion
-/// for a request whose meaning never reached the model. That is precisely
-/// the silent-truncation failure the README's opening paragraph condemns.
-///
-/// The rule is *accept the no-op value, refuse the meaningful one*: a field
-/// whose value happens to describe what bloomery already does is honest to
-/// accept (an empty `tools` array asks for nothing), while any value that
-/// would change the reply is refused by name rather than ignored.
-fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
-    // --- tool calling: not implemented at all.
+/// The refusals of [`reject_unsupported`] that are about tool calling.
+fn refuse_tools(req: &ChatCompletionReq) -> Option<V1Result> {
     if req.tools.as_ref().is_some_and(|t| !t.is_empty()) {
         return Some(unsupported(
             "tools",
@@ -193,6 +180,48 @@ fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
             "function_call",
             "the legacy function-calling API is not implemented",
         ));
+    }
+    for m in &req.messages {
+        if m.role == "tool" {
+            return Some(unsupported(
+                "messages[].role",
+                "tool-result messages cannot be rendered: this endpoint does not implement \
+                 tool calling",
+            ));
+        }
+        if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Some(unsupported(
+                "messages[].tool_calls",
+                "an assistant turn carrying tool calls cannot be rendered: this endpoint \
+                 does not implement tool calling",
+            ));
+        }
+    }
+    None
+}
+
+/// Whether this shim refuses `body` for using tools, which is what
+/// `[passthrough] tools_only` forwards instead.
+pub(crate) fn needs_tools(body: &str) -> bool {
+    serde_json::from_str::<ChatCompletionReq>(body).is_ok_and(|req| refuse_tools(&req).is_some())
+}
+
+/// Refuse any field whose meaning this shim would otherwise discard.
+///
+/// Found live on 2026-08-30: a hermes request carrying 37 tool definitions
+/// was accepted, its `tools` array silently dropped (this struct has no
+/// `deny_unknown_fields`), and answered `200` with empty content and
+/// `finish_reason: "stop"` — a success envelope asserting normal completion
+/// for a request whose meaning never reached the model. That is precisely
+/// the silent-truncation failure the README's opening paragraph condemns.
+///
+/// The rule is *accept the no-op value, refuse the meaningful one*: a field
+/// whose value happens to describe what bloomery already does is honest to
+/// accept (an empty `tools` array asks for nothing), while any value that
+/// would change the reply is refused by name rather than ignored.
+fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
+    if let Some(refusal) = refuse_tools(req) {
+        return Some(refusal);
     }
 
     // --- sampling: every substrate behind this shim decodes greedily
@@ -250,20 +279,6 @@ fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
 
     // --- message shapes this shim cannot render.
     for m in &req.messages {
-        if m.role == "tool" {
-            return Some(unsupported(
-                "messages[].role",
-                "tool-result messages cannot be rendered: this endpoint does not implement \
-                 tool calling",
-            ));
-        }
-        if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Some(unsupported(
-                "messages[].tool_calls",
-                "an assistant turn carrying tool calls cannot be rendered: this endpoint \
-                 does not implement tool calling",
-            ));
-        }
         if m.content.as_ref().and_then(Value::as_str).is_none() {
             return Some(unsupported(
                 "messages[].content",

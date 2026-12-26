@@ -24,6 +24,10 @@ pub struct PassthroughConfig {
     pub lock_path: PathBuf,
     #[serde(default = "default_hold_secs")]
     pub hold_secs: u64,
+    /// Forward only the chats native `/v1` refuses for using tools, and
+    /// keep every other request native.
+    #[serde(default)]
+    pub tools_only: bool,
 }
 
 impl Default for PassthroughConfig {
@@ -34,6 +38,7 @@ impl Default for PassthroughConfig {
             model: default_model(),
             lock_path: default_lock_path(),
             hold_secs: default_hold_secs(),
+            tools_only: false,
         }
     }
 }
@@ -55,6 +60,10 @@ impl PassthroughConfig {
     pub fn should_forward(&self, method: &str, segments: &[String], body: &str) -> bool {
         if !self.enabled {
             return false;
+        }
+        if self.tools_only {
+            return self.is_chat_forward(method, segments, body)
+                && crate::api_v1::needs_tools(body);
         }
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         match (method, parts.as_slice()) {
