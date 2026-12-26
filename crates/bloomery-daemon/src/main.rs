@@ -359,6 +359,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         // llama.cpp shares this process: there is no engine to wait for
         // once the swap has given the GPU back.
         Some(config.swap_gate(None)),
+        config.http.clone(),
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (data_dir={}; models: {}; tier: {} \
@@ -542,6 +543,7 @@ fn run_passthrough(config: Config, journal: Journal) -> ! {
         memory,
         resolved_passthrough(&config),
         None,
+        config.http.clone(),
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (passthrough to {}; model: {})",
@@ -742,6 +744,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         memory,
         resolved_passthrough(&config),
         Some(config.swap_gate(Some(health_origin))),
+        config.http.clone(),
     );
     println!(
         "bloomery-daemon serving on 127.0.0.1:{bound_port} (native Basalt model {name}; data_dir={})",

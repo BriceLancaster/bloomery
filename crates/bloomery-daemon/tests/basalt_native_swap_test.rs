@@ -232,7 +232,7 @@ fn send(addr: &str, head: &str, body: &str, timeout: Duration) -> (u16, String) 
     stream.set_write_timeout(Some(timeout)).ok();
     write!(
         stream,
-        "{head}\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{head}\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

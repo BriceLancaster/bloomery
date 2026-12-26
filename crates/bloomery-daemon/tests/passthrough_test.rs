@@ -86,7 +86,7 @@ fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -182,7 +182,7 @@ fn streaming_sse_is_forwarded_incrementally() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -267,7 +267,7 @@ fn streaming_sse_finishes_when_basalt_finishes_without_closing() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -328,7 +328,7 @@ fn http10_sse_closes_http11_keepalive_client_after_done() {
         r#"{"model":"Qwen4-35B-A3B","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         client,
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}",
         req.len()
     )
     .unwrap();
@@ -677,7 +677,7 @@ fn http_timeout(
     s.set_write_timeout(Some(timeout)).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
