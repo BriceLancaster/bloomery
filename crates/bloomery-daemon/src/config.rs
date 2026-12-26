@@ -476,6 +476,9 @@ pub struct BasaltDaemonConfig {
     /// Extra flags appended to the spawned `basalt serve` command.
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// How long one agent reply may take before the request fails.
+    #[serde(default = "default_basalt_reply_timeout_secs")]
+    pub reply_timeout_secs: u64,
 }
 
 impl Default for BasaltDaemonConfig {
@@ -491,8 +494,13 @@ impl Default for BasaltDaemonConfig {
             ple_io: None,
             max_running: None,
             extra_args: Vec::new(),
+            reply_timeout_secs: default_basalt_reply_timeout_secs(),
         }
     }
+}
+
+fn default_basalt_reply_timeout_secs() -> u64 {
+    900
 }
 
 fn default_basalt_bin() -> PathBuf {

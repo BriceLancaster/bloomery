@@ -229,22 +229,32 @@ fn malformed_json_body_returns_400() {
     handle.shutdown();
 }
 
-/// 413: a body over `http::MAX_BODY_BYTES` (1 MiB) is refused before it
+/// 413: a body over `http::MAX_BODY_BYTES` (32 MiB) is refused before it
 /// ever reaches route handling, regardless of what `Content-Length`
 /// claimed.
 #[test]
 fn oversized_body_returns_413() {
     let (port, handle) = bloomery_daemon::test_support::serve_fake();
     let addr = format!("127.0.0.1:{port}");
-    let huge = format!(
-        r#"{{"model":"qwen","padding":"{}"}}"#,
-        "x".repeat(2 * 1024 * 1024)
-    );
-    let (st, body) = http(&addr, "POST", "/agents", &huge);
+    let body_of = |mib: usize| {
+        let padding = "x".repeat(mib * 1024 * 1024);
+        format!(r#"{{"model":"qwen","padding":"{padding}"}}"#)
+    };
+    // A long agent chat is this big, and is read like any other.
+    let (st, body) = http(&addr, "POST", "/agents", &body_of(2));
+    assert_eq!(st, 201, "{body}");
+
+    let (st, body) = http(&addr, "POST", "/v1/chat/completions", &body_of(33));
+    assert_eq!(st, 413, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], "request_too_large");
+    assert!(v["error"]["message"].as_str().unwrap().contains("32 MiB"));
+
+    let (st, body) = http(&addr, "POST", "/agents", &body_of(33));
     assert_eq!(st, 413, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["error"], "body_too_large");
-    assert_eq!(v["max_bytes"], 1_048_576);
+    assert_eq!(v["max_bytes"], 32 * 1024 * 1024);
     handle.shutdown();
 }
 

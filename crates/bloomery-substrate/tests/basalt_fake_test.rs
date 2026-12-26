@@ -34,6 +34,8 @@ struct FakeState {
     cut_state_at: Option<usize>,
     /// Status and body every infer answers instead of running.
     infer_answer: Option<(u16, &'static str)>,
+    /// How long every infer takes.
+    infer_takes: Duration,
     /// The same for every session drop.
     drop_answer: Option<(u16, &'static str)>,
     last_infer: Option<serde_json::Value>,
@@ -214,6 +216,8 @@ fn route(
             return (204, "text/plain", Vec::new());
         }
         if let Some(id) = rest.strip_suffix("/infer") {
+            let takes = state.lock().unwrap().infer_takes;
+            thread::sleep(takes);
             let mut st = state.lock().unwrap();
             if let Some((status, text)) = st.infer_answer {
                 return (status, "application/json", text.as_bytes().to_vec());
@@ -680,4 +684,26 @@ fn closing_gives_every_slot_back() {
     assert!(server.state.lock().unwrap().sessions.is_empty());
     server.stop();
     sub.close();
+}
+
+#[test]
+fn a_reply_gets_the_time_the_operator_gave_it() {
+    let server = FakeBasalt::start();
+    server.state.lock().unwrap().infer_takes = Duration::from_millis(1_500);
+    let ask = |reply_wait| {
+        let mut sub = BasaltSubstrate::new(BasaltConfig {
+            base_url: Some(server.url()),
+            reply_wait,
+            ..BasaltConfig::default()
+        });
+        let model = sub.load_model(std::path::Path::new("m.basalt"), 0).unwrap();
+        let ctx = sub.create_context(model, 128).unwrap();
+        sub.infer(ctx, "hi", 8, None)
+    };
+    assert!(ask(Duration::from_secs(10)).is_ok());
+    let late = ask(Duration::from_secs(1)).unwrap_err();
+    assert!(
+        format!("{late:?}").contains("no answer from Basalt within 1 seconds"),
+        "{late:?}"
+    );
 }

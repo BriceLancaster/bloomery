@@ -895,6 +895,7 @@ impl<S: Substrate> Pager<S> {
     ) -> Result<PagerError, PagerError> {
         let detail = substrate_msg(&e);
         if !detail.contains(WINDOW_EXCEEDED) {
+            jrnl::infer_failed(&mut self.journal, id, &detail)?;
             return Ok(PagerError::Substrate(detail));
         }
         jrnl::refusal(

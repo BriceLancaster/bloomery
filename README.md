@@ -591,6 +591,7 @@ conversation_cache_mib = 0
 ple_io = "direct"                  # `--ple-io direct`: keep the n-gram table off RAM
 max_running = 1                    # `--max-running 1`
 extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
+reply_timeout_secs = 900           # longest one agent reply may take
 
 [gpu_swap]
 lock_path = "/tmp/bloomery-swap.lock"

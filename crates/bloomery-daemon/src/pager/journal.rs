@@ -134,6 +134,19 @@ pub(crate) fn infer_completed(
     )
 }
 
+/// Enough of a backend's error to act on. Some answer with a whole page.
+const ERROR_CHARS: usize = 500;
+
+pub(crate) fn infer_failed(j: &mut Journal, id: &str, error: &str) -> Result<(), PagerError> {
+    append(
+        j,
+        &Event::InferFailed {
+            id: id.to_string(),
+            error: error.chars().take(ERROR_CHARS).collect(),
+        },
+    )
+}
+
 pub(crate) fn contract_violation(j: &mut Journal, id: &str, kind: &str) -> Result<(), PagerError> {
     append(
         j,

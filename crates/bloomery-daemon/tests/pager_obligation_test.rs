@@ -641,3 +641,33 @@ fn a_model_with_no_admission_block_renders_none() {
     let model = status.models.iter().find(|m| m.name == "m").unwrap();
     assert!(model.admission_block.is_none());
 }
+
+/// Without its own line, a reply that never came is an `InferStarted` with
+/// nothing after it, which a daemon killed mid-reply leaves too.
+#[test]
+fn a_reply_that_fails_is_journaled_with_the_backends_words() {
+    let dir = fresh_dir("bloomery-pager-infer-failed");
+    let page = "<html>".repeat(1_000);
+    let substrate = ScriptedSubstrate {
+        infer_failure: Some(format!("no answer within 900 seconds {page}")),
+        ..Default::default()
+    };
+    let (mut p, jpath) = scripted_pager(&dir, substrate, 10u64.pow(9));
+    let a = p.create_agent("qwen", 50, None, 10_000).unwrap();
+    p.infer(&a.id, "one", 16, None).unwrap_err();
+
+    let failed: Vec<_> = replay(&jpath)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::InferFailed { id, error } => Some((id, error)),
+            _ => None,
+        })
+        .collect();
+    let [(id, error)] = failed.as_slice() else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(id, &a.id);
+    assert!(error.starts_with("no answer within 900 seconds"), "{error}");
+    assert_eq!(error.chars().count(), 500);
+}
