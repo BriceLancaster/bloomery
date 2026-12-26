@@ -65,8 +65,9 @@ impl Client {
             .map_err(|e| format!("set read timeout: {e}"))?;
         write!(
             stream,
-            "{method} {path} HTTP/1.1\r\nHost: bloomery\r\nContent-Type: application/json\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.addr,
             body.len()
         )
         .map_err(|e| format!("write {method} {path}: {e}"))?;

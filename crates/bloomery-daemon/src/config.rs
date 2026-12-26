@@ -733,6 +733,10 @@ pub struct Config {
     /// `[passthrough] lock_path` and `hold_secs`.
     #[serde(default)]
     pub gpu_swap: crate::swap_gate::GpuSwapConfig,
+    /// Which requests are answered at all (`request_guard`): extra allowed
+    /// `Host` and `Origin` values, and an optional token.
+    #[serde(default)]
+    pub http: crate::request_guard::HttpConfig,
 }
 
 impl Config {
@@ -806,6 +810,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         spec.kv_cache_type()
             .map_err(|e| format!("model {name}: {e}"))?;
     }
+    config.http.validate(config.assay.enabled)?;
     Ok(config)
 }
 
