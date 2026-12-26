@@ -511,9 +511,7 @@ fn worker_loop<S: Substrate + Send + 'static>(
                     continue;
                 }
                 if let Some(runtime) = passthrough {
-                    // A named agent belongs to the pager. Basalt would answer
-                    // without its conversation or its budget.
-                    let is_pagers = runtime.cfg.tools_only && agent_header.is_some();
+                    let is_pagers = runtime.cfg.keeps_agents() && agent_header.is_some();
                     if !is_pagers && runtime.cfg.should_forward(&method, &segments, &body) {
                         let path = format!("/{}", segments.join("/"));
                         let serialize_chat = runtime.cfg.is_chat_forward(&method, &segments, &body);

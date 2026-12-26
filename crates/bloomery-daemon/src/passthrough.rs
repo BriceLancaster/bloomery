@@ -11,6 +11,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tiny_http::Request;
 
+mod summary;
+
+use self::summary::ChatSummary;
+
 /// Operator config for the Basalt passthrough. Dark by default.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PassthroughConfig {
@@ -28,6 +32,14 @@ pub struct PassthroughConfig {
     /// keep every other request native.
     #[serde(default)]
     pub tools_only: bool,
+    /// Forward every chat that names no agent, and keep every other request
+    /// native. Covers what `tools_only` does.
+    #[serde(default)]
+    pub chats_only: bool,
+    /// Where forwarded chats leave their row. The daemon sets it; without
+    /// one they leave none.
+    #[serde(skip)]
+    pub journal: Option<PathBuf>,
 }
 
 impl Default for PassthroughConfig {
@@ -39,6 +51,8 @@ impl Default for PassthroughConfig {
             lock_path: default_lock_path(),
             hold_secs: default_hold_secs(),
             tools_only: false,
+            chats_only: false,
+            journal: None,
         }
     }
 }
@@ -61,6 +75,9 @@ impl PassthroughConfig {
         if !self.enabled {
             return false;
         }
+        if self.chats_only {
+            return self.is_chat_forward(method, segments, body);
+        }
         if self.tools_only {
             return self.is_chat_forward(method, segments, body)
                 && crate::api_v1::needs_tools(body);
@@ -79,6 +96,12 @@ impl PassthroughConfig {
         }
     }
 
+    /// Whether a request that names an agent is the pager's, whatever it
+    /// asks. Basalt would answer without the agent's conversation or budget.
+    pub fn keeps_agents(&self) -> bool {
+        self.tools_only || self.chats_only
+    }
+
     /// Chat forwards wait for a swap and share one upstream slot. Basalt
     /// read endpoints skip both so they can answer while a chat is held
     /// or in flight.
@@ -93,19 +116,24 @@ impl PassthroughConfig {
     /// `port` is the port `request` arrived on, which with the client's
     /// address names its connection (see [`close_client_connection`]).
     pub fn forward(&self, request: Request, port: u16, method: &str, path: &str, body: &str) {
-        if is_read_path(path) {
-            if let Err(err) = self.probe_upstream() {
-                eprintln!("bloomery-daemon: passthrough failed: {err}");
+        let mut summary = ChatSummary::new(request_model(body).unwrap_or_default());
+        let reachable = if is_read_path(path) {
+            self.probe_upstream()
+        } else {
+            self.wait_for_upstream()
+        };
+        let done = match reachable {
+            Ok(()) => self.forward_inner(request, port, method, path, body, &mut summary),
+            Err(err) => {
                 write_error(request, port, 502, &err);
-                return;
+                Err(err)
             }
-        } else if let Err(err) = self.wait_for_upstream() {
+        };
+        if let Err(err) = &done {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
-            write_error(request, port, 502, &err);
-            return;
         }
-        if let Err(err) = self.forward_inner(request, port, method, path, body) {
-            eprintln!("bloomery-daemon: passthrough failed: {err}");
+        if let (Some(journal), "POST") = (&self.journal, method) {
+            summary.write(journal, done.err());
         }
     }
 
@@ -123,6 +151,7 @@ impl PassthroughConfig {
         method: &str,
         path: &str,
         body: &str,
+        summary: &mut ChatSummary,
     ) -> Result<(), String> {
         let (host, port, prefix) = parse_base_url(&self.base_url)?;
         let upstream_path = join_path(&prefix, path);
@@ -141,7 +170,7 @@ impl PassthroughConfig {
 
         let client = request.remote_addr().copied();
         let mut writer = request.into_writer();
-        let copied = copy_stream(&mut upstream, &mut writer);
+        let copied = copy_stream(&mut upstream, &mut writer, summary);
         writer.flush().ok();
         drop(writer);
         close_client_connection(client, arrived_on);
@@ -320,7 +349,11 @@ fn fd_addr(fd: i32, name_of: NameOf) -> Option<SocketAddr> {
     }
 }
 
-fn copy_stream(upstream: &mut TcpStream, writer: &mut dyn Write) -> Result<(), String> {
+fn copy_stream(
+    upstream: &mut TcpStream,
+    writer: &mut dyn Write,
+    summary: &mut ChatSummary,
+) -> Result<(), String> {
     let mut progress = ResponseProgress::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -333,6 +366,7 @@ fn copy_stream(upstream: &mut TcpStream, writer: &mut dyn Write) -> Result<(), S
         if n == 0 {
             break;
         }
+        summary.see(&buf[..n]);
         writer
             .write_all(&buf[..n])
             .map_err(|e| format!("write client: {e}"))?;

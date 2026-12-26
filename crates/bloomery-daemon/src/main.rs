@@ -67,6 +67,7 @@ fn resolved_passthrough(config: &Config) -> bloomery_daemon::passthrough::Passth
     let gate = config.swap_gate(None);
     passthrough.lock_path = gate.lock_path;
     passthrough.hold_secs = gate.hold_secs;
+    passthrough.journal = Some(config.data_dir.join("journal").join("forwarded.jsonl"));
     passthrough
 }
 

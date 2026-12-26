@@ -1,5 +1,6 @@
 //! `[passthrough] tools_only`: chats that use tools go to Basalt, which
 //! implements them, and everything else stays on the native pager.
+//! `chats_only`: every chat that names no agent goes there.
 //!
 //! Without it a native daemon refused every Hermes request, because Hermes
 //! sends its tools each turn (Dec 25, 2026).
@@ -55,6 +56,10 @@ fn read_request(stream: &TcpStream) -> Option<(String, String)> {
 }
 
 fn rig(tag: &str) -> Rig {
+    rig_with(tag, |cfg| cfg.tools_only = true)
+}
+
+fn rig_with(tag: &str, choose: impl FnOnce(&mut PassthroughConfig)) -> Rig {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let basalt = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -74,14 +79,16 @@ fn rig(tag: &str) -> Rig {
         }
     });
     let lock_path = std::env::temp_dir().join(format!("bloomery-{tag}-{}", std::process::id()));
-    let (port, handle) = serve_fake_with_passthrough(PassthroughConfig {
+    let mut cfg = PassthroughConfig {
         enabled: true,
         base_url: format!("http://127.0.0.1:{basalt}/v1"),
         model: MODEL.into(),
         lock_path: lock_path.clone(),
         hold_secs: 8,
-        tools_only: true,
-    });
+        ..PassthroughConfig::default()
+    };
+    choose(&mut cfg);
+    let (port, handle) = serve_fake_with_passthrough(cfg);
     Rig {
         port,
         handle,
@@ -203,4 +210,51 @@ fn a_tool_chat_waits_out_a_gpu_swap() {
     assert_eq!(held.join().unwrap(), (200, UPSTREAM.to_string()));
     let _ = std::fs::remove_file(&r.lock_path);
     r.handle.shutdown();
+}
+
+#[test]
+fn chats_only_forwards_every_chat_without_an_agent_and_nothing_else() {
+    let journal = std::env::temp_dir().join(format!("bloomery-chats-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&journal);
+    let row = journal.clone();
+    let r = rig_with("chats-only", |cfg| {
+        cfg.chats_only = true;
+        cfg.journal = Some(row);
+    });
+    let bodies = [
+        chat(HI, ""),
+        chat(HI, &format!(r#",{TOOLS},"stream":true"#)),
+        // Native `/v1` refuses this one; Basalt can say for itself.
+        chat(HI, r#","n":2"#),
+    ];
+    for body in &bodies {
+        let got = http(r.port, "POST", "/v1/chat/completions", "", body);
+        assert_eq!(got, (200, UPSTREAM.to_string()), "{body}");
+    }
+
+    // An agent, another model and every other route stay with the daemon.
+    let created = http(r.port, "POST", "/agents", "", r#"{"model":"qwen"}"#).1;
+    let created: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let agent = format!("X-Bloomery-Agent: {}\r\n", created["id"].as_str().unwrap());
+    let reply = http(r.port, "POST", "/v1/chat/completions", &agent, &bodies[0]);
+    assert_eq!(reply.0, 200, "{}", reply.1);
+    let other = bodies[0].replace(MODEL, "other");
+    assert_ne!(
+        http(r.port, "POST", "/v1/chat/completions", "", &other).1,
+        UPSTREAM
+    );
+    for path in ["/v1/models", "/health", "/status"] {
+        assert_eq!(http(r.port, "GET", path, "", "").0, 200, "{path}");
+    }
+    assert_eq!(r.seen.lock().unwrap().len(), bodies.len());
+    r.handle.shutdown();
+
+    let rows = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(rows.lines().count(), bodies.len(), "{rows}");
+    assert!(
+        rows.lines().all(|row| row.contains(r#""status":200"#)),
+        "{rows}"
+    );
+    assert!(!rows.contains("hi"), "{rows}");
+    let _ = std::fs::remove_file(&journal);
 }
