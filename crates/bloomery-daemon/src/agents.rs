@@ -167,6 +167,10 @@ pub struct ImageStore {
     /// under another model's weights is a different tokenizer's tokens.
     token_logs: HashMap<String, TokenLog>,
     spill_dir: PathBuf,
+    /// A lock on `spill_dir`, held while this store is open, so that another
+    /// daemon started on it leaves its files alone. `None` when that other
+    /// one has it.
+    _lock: Option<std::fs::File>,
 }
 
 /// The result of [`ImageStore::take`].
@@ -187,14 +191,22 @@ pub enum ImageFetch {
 }
 
 impl ImageStore {
-    /// Opens (creating if necessary) `spill_dir` as the NVMe tier.
+    /// Opens (creating if necessary) `spill_dir` as the NVMe tier, and
+    /// clears what an earlier daemon left there: agents end with their
+    /// daemon, so nothing can ask for those files again.
     pub fn new(spill_dir: &Path) -> std::io::Result<ImageStore> {
         std::fs::create_dir_all(spill_dir)?;
+        let lock = std::fs::File::open(spill_dir)?;
+        let lock = lock.try_lock().is_ok().then_some(lock);
+        if lock.is_some() {
+            sweep(spill_dir);
+        }
         Ok(ImageStore {
             ram: HashMap::new(),
             spilled: HashMap::new(),
             token_logs: HashMap::new(),
             spill_dir: spill_dir.to_path_buf(),
+            _lock: lock,
         })
     }
 
@@ -227,13 +239,10 @@ impl ImageStore {
     /// under another digest is dropped, like a stale image.
     pub fn take_tokens(&mut self, id: &str, expect_digest: &str) -> Option<Vec<i32>> {
         let log = self.token_logs.remove(id)?;
-        if log.digest != expect_digest {
-            if let Some(path) = log.path {
-                let _ = std::fs::remove_file(path);
-            }
-            return None;
+        if let Some(path) = log.path {
+            let _ = std::fs::remove_file(path);
         }
-        Some(log.tokens)
+        (log.digest == expect_digest).then_some(log.tokens)
     }
 
     /// Writes `id`'s token log beside its spilled image, as
@@ -340,6 +349,9 @@ impl ImageStore {
     /// the length recorded at [`ImageStore::spill`] time; a mismatch
     /// returns [`ImageFetch::Corrupt`] instead of handing back a
     /// truncated or padded image.
+    ///
+    /// The file goes with its entry whatever the outcome: nothing refers to
+    /// it afterwards, and each is gigabytes at a large window.
     pub fn take(&mut self, id: &str, expect_digest: &str) -> ImageFetch {
         if let Some(entry) = self.ram.remove(id) {
             if entry.digest != expect_digest {
@@ -349,18 +361,35 @@ impl ImageStore {
         }
 
         if let Some(spilled) = self.spilled.remove(id) {
-            if spilled.digest != expect_digest {
-                let _ = std::fs::remove_file(&spilled.path);
-                return ImageFetch::StaleDigest;
-            }
-            return match std::fs::read(&spilled.path) {
-                Ok(bytes) if bytes.len() as u64 == spilled.len => ImageFetch::Nvme(bytes),
-                Ok(_) => ImageFetch::Corrupt,
-                Err(_) => ImageFetch::Missing,
+            let fetched = if spilled.digest != expect_digest {
+                ImageFetch::StaleDigest
+            } else {
+                match std::fs::read(&spilled.path) {
+                    Ok(bytes) if bytes.len() as u64 == spilled.len => ImageFetch::Nvme(bytes),
+                    Ok(_) => ImageFetch::Corrupt,
+                    Err(_) => ImageFetch::Missing,
+                }
             };
+            let _ = std::fs::remove_file(&spilled.path);
+            return fetched;
         }
 
         ImageFetch::Missing
+    }
+}
+
+/// Best-effort removes the images and token logs in `dir`, and nothing else.
+fn sweep(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "kvimg" || ext == "toklog")
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
