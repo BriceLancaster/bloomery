@@ -22,6 +22,7 @@
 //! | [`agents`] | `POST /agents`, `infer`, `suspend`, `resume`, `DELETE /agents/{id}` |
 //! | [`models`] | `unload`, `bless`, `unblock` |
 //! | [`candidate`] | `POST`/`GET /models/{m}/swap-candidate` |
+//! | [`gpu`] | `POST /gpu/release` |
 //!
 //! What stays here is the spine every one of them goes through: [`dispatch`],
 //! [`lock_pager`], [`bad_request`] and [`map_error`] -- so the error-code
@@ -30,6 +31,7 @@
 
 mod agents;
 mod candidate;
+mod gpu;
 mod models;
 
 use agents::{create_agent, delete_agent, infer, resume, suspend};
@@ -94,6 +96,7 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
         ("POST", ["models", name, "unblock"]) => unblock(pager, name),
         ("POST", ["models", name, "swap-candidate"]) => swap_candidate(pager, swap, name, body),
         ("GET", ["models", name, "swap-candidate"]) => swap_candidate_status(swap, name),
+        ("POST", ["gpu", "release"]) => gpu::release(pager, board, body),
         ("GET", ["status"]) => status(pager, board, memory.map(Arc::as_ref)),
         _ => (404, Some(json!({"error": "not_found"}))),
     }

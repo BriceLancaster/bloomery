@@ -37,6 +37,7 @@ mod memory_loss;
 mod paging;
 mod priority_hold;
 mod probing;
+mod release;
 mod status;
 mod status_board;
 mod task_config;
@@ -65,6 +66,7 @@ use status::bound_by_str;
 pub use codec_gate::{CodecGateResult, RefusalGateResult};
 pub use drift_watch::BlessError;
 pub use error::PagerError;
+pub use release::GpuRelease;
 pub use status::{
     AgentInfo, AgentStatus, CodecGateStatus, ModelStatus, RefusalGateStatus, StatusReport,
     TierStatus,

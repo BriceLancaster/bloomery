@@ -216,7 +216,10 @@ fn call_tool(
     stop_watch.store(true, Ordering::SeqCst);
     let _ = watcher.join();
     match outcome {
-        Ok(outcome) => Ok(success_result(&outcome.images)),
+        Ok(outcome) => Ok(success_result(
+            &outcome.images,
+            outcome.agent_note.as_deref(),
+        )),
         Err(err) => Ok(error_result(&err)),
     }
 }
@@ -225,11 +228,17 @@ fn image_strings(images: &[std::path::PathBuf]) -> Vec<String> {
     images.iter().map(|p| p.display().to_string()).collect()
 }
 
-fn success_result(images: &[std::path::PathBuf]) -> Value {
+/// The images, plus what a caller cannot see otherwise: an agent that will
+/// have forgotten everything after this swap.
+fn success_result(images: &[std::path::PathBuf], agent_note: Option<&str>) -> Value {
+    let mut answer = json!({ "images": image_strings(images) });
+    if let Some(note) = agent_note {
+        answer["agent_note"] = json!(note);
+    }
     json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string(&json!({ "images": image_strings(images) })).unwrap_or_default()
+            "text": serde_json::to_string(&answer).unwrap_or_default()
         }]
     })
 }

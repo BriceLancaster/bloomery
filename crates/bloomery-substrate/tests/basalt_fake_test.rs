@@ -26,6 +26,9 @@ struct FakeState {
     sessions: HashMap<String, Vec<u8>>,
     reject_restore: bool,
     stopped: bool,
+    /// Ends the connection after this many bytes of a saved image, the way
+    /// stopping Basalt in the middle of a save does.
+    cut_state_at: Option<usize>,
     /// Status and body every infer answers instead of running.
     infer_answer: Option<(u16, &'static str)>,
     /// The same for every session drop.
@@ -104,7 +107,12 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<FakeState>>) -> std::io::Resu
         resp.len()
     );
     stream.write_all(reply.as_bytes())?;
-    stream.write_all(&resp)?;
+    let cut = state.lock().unwrap().cut_state_at;
+    let sent = match cut.filter(|_| method == "GET" && path.ends_with("/state")) {
+        Some(at) => &resp[..at.min(resp.len())],
+        None => &resp[..],
+    };
+    stream.write_all(sent)?;
     Ok(())
 }
 
@@ -260,6 +268,23 @@ fn load_infer_save_destroy_restore_round_trip() {
     s.load_state(ctx2, &image).expect("restore");
     let again = s.save_state(ctx2).expect("save restored");
     assert_eq!(again, image);
+}
+
+/// Half an image must not be stored as a whole one: it would restore as a
+/// different conversation, or not at all, long after the original is gone.
+#[test]
+fn an_image_cut_short_is_an_error() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    server.state.lock().unwrap().cut_state_at = Some(3);
+    let err = s.save_state(ctx).unwrap_err();
+    let SubstrateError::State(text) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(text.contains("cut short: 3 of"), "{text}");
+    assert!(!text.contains(SESSION_GONE), "{text}");
+    server.state.lock().unwrap().cut_state_at = None;
+    assert!(s.save_state(ctx).unwrap().len() > 3);
 }
 
 #[test]

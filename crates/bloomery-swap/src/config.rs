@@ -1,3 +1,4 @@
+use crate::daemon::DaemonAddress;
 use crate::error::SwapError;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -78,6 +79,9 @@ pub struct SwapConfig {
     pub comfy_workflow: PathBuf,
     pub comfy_output_dir: PathBuf,
     pub prompt_node_id: u32,
+    /// bloomery-daemon, asked to save its agents before the engine stops
+    /// (`crate::daemon`). `None` leaves them to lose their memory.
+    pub daemon: Option<DaemonAddress>,
     pub lock_path: PathBuf,
     pub idle_vram_mib: u64,
     pub vram_wait_secs: u64,
@@ -118,6 +122,7 @@ impl Default for SwapConfig {
             ),
             comfy_output_dir: PathBuf::from("/home/brice/AI/ComfyUI/output"),
             prompt_node_id: 5,
+            daemon: None,
             lock_path: PathBuf::from("/tmp/bloomery-swap.lock"),
             idle_vram_mib: 4096,
             vram_wait_secs: 90,
@@ -279,6 +284,9 @@ impl SwapConfig {
         if let Some(v) = file.comfy.prompt_node_id {
             self.prompt_node_id = v;
         }
+        if let Some(address) = file.daemon.address {
+            self.daemon = Some(DaemonAddress::parse(&address, file.daemon.token)?);
+        }
         if let Some(v) = file.swap.lock_path {
             self.lock_path = v;
         }
@@ -381,7 +389,15 @@ struct FileConfig {
     #[serde(default)]
     comfy: ComfySection,
     #[serde(default)]
+    daemon: DaemonSection,
+    #[serde(default)]
     swap: SwapSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DaemonSection {
+    address: Option<String>,
+    token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

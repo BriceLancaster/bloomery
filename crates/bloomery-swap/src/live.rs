@@ -1,6 +1,7 @@
 use crate::chats;
 use crate::comfy;
 use crate::config::{EngineKind, SwapConfig};
+use crate::daemon::{self, DaemonRelease};
 use crate::error::SwapError;
 use crate::host::Host;
 use crate::http;
@@ -184,6 +185,13 @@ impl Host for LiveHost {
 
     fn chats_in_flight(&mut self) -> bool {
         chats::established_on_port(self.cfg.engine_port()) > 0
+    }
+
+    fn release_daemon(&mut self) -> Result<DaemonRelease, SwapError> {
+        match &self.cfg.daemon {
+            Some(address) => daemon::release(address),
+            None => Ok(DaemonRelease::Off),
+        }
     }
 
     fn note_restore_needed(&mut self, started_comfy: bool) -> Result<(), SwapError> {

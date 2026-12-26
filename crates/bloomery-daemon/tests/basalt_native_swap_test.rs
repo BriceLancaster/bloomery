@@ -287,6 +287,60 @@ fn native_chat_waits_while_swap_lock_is_held_then_succeeds() {
     handle.shutdown();
 }
 
+/// The point of the whole exchange: the swap holds the lock, has the daemon
+/// save its agents, and stops Basalt. The agent then goes on where it was.
+#[test]
+fn an_agent_released_before_a_swap_remembers_after_it() {
+    let (basalt_port, state) = start_fake();
+    let lock_path = scratch_dir("release").join("swap.lock");
+    let (port, handle, _) = serve_native("release", lock_path.clone(), basalt_port);
+    let addr = format!("127.0.0.1:{port}");
+    let (st, body) = http(&addr, "POST", "/agents", r#"{"model":"qwen4"}"#);
+    assert_eq!(st, 201, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let infer = format!("/agents/{id}/infer");
+    let (st, body) = http(
+        &addr,
+        "POST",
+        &infer,
+        r#"{"prompt":"HERON","max_tokens":4}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+
+    let lock_file = hold_lock(&lock_path);
+    let started = Instant::now();
+    let (st, body) = http(&addr, "POST", "/gpu/release", r#"{"wait_ms":1000}"#);
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the release waited for the swap that asked for it"
+    );
+    let done: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(done["saved"], serde_json::json!([id]));
+    assert_eq!(
+        done["unloaded"],
+        serde_json::json!([]),
+        "the swap stops Basalt, not the daemon"
+    );
+    assert!(state.lock().unwrap().sessions.is_empty());
+
+    // Basalt comes back with no sessions, and the swap lets go.
+    drop(lock_file);
+    let (st, body) = http(
+        &addr,
+        "POST",
+        &infer,
+        r#"{"prompt":"+more","max_tokens":4}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    let sessions: Vec<Vec<u8>> = state.lock().unwrap().sessions.values().cloned().collect();
+    assert_eq!(sessions, [b"freshHERON+more".to_vec()]);
+    handle.shutdown();
+}
+
 #[test]
 fn native_status_models_and_health_stay_up_while_swap_lock_is_held() {
     let (basalt_port, _) = start_fake();

@@ -16,6 +16,19 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<HttpResponse, SwapError> {
+    request_with_token(host, port, method, path, body, None, timeout)
+}
+
+/// [`request`] with an `Authorization: Bearer` header when `token` is set.
+pub fn request_with_token(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpResponse, SwapError> {
     let mut stream = TcpStream::connect((host, port))
         .map_err(|e| SwapError::Host(format!("connect {host}:{port}: {e}")))?;
     stream
@@ -25,8 +38,9 @@ pub fn request(
         .set_write_timeout(Some(timeout))
         .map_err(|e| SwapError::Io(e.to_string()))?;
     let payload = body.unwrap_or("");
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream

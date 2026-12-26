@@ -427,6 +427,10 @@ impl Substrate for BasaltSubstrate {
         Ok(handle)
     }
 
+    fn weights_in_process(&self) -> bool {
+        false
+    }
+
     fn unload_model(&mut self, m: ModelHandle) -> Result<(), SubstrateError> {
         if self.models.remove(&m).is_none() {
             return Err(SubstrateError::ModelLoad(format!(
@@ -789,5 +793,19 @@ fn split_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("HTTP status missing: {header}"))?;
-    Ok((status, raw[split + 4..].to_vec()))
+    let body = &raw[split + 4..];
+    // Basalt can be stopped while it sends a KV image. The connection then
+    // simply ends, and half an image must not be stored as a whole one.
+    let declared = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    if let Some(declared) = declared.filter(|len| *len != body.len()) {
+        return Err(format!(
+            "response cut short: {} of {declared} bytes arrived",
+            body.len()
+        ));
+    }
+    Ok((status, body.to_vec()))
 }
