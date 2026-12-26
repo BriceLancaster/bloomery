@@ -60,6 +60,17 @@ pub enum Event {
         id: AgentId,
         error: String,
     },
+    /// A chat that went straight to Basalt (`[passthrough]`), in a journal
+    /// of its own. `status` is Basalt's, and `None` when it never answered;
+    /// the counts are `None` when its reply did not state them.
+    ChatForwarded {
+        model: String,
+        status: Option<u16>,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+        duration_ms: u64,
+        error: Option<String>,
+    },
     ContractViolation {
         id: AgentId,
         kind: String,

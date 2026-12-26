@@ -357,12 +357,22 @@ model = "Qwen4-35B-A3B"   # the native model's name
 Only chats for `model` that use tools are then forwarded: `tools`,
 `functions`, a tool choice, or tool calls and results in the history. They
 wait for a GPU swap as other forwarded chats do. All other requests stay on
-the pager. A forwarded chat is not journaled, budgeted, or limited to the
-pager's window. A request with an `X-Bloomery-Agent` header is never
-forwarded, so its tools are still refused.
+the pager. A forwarded chat is not budgeted or limited to the pager's window.
+A request with an `X-Bloomery-Agent` header is never forwarded, so its tools
+are still refused.
 
-The boot probe's tool-calling tasks are forwarded too, so the profile then
-records what Basalt does with tools.
+To send Basalt every chat for `model` that names no agent, write
+`chats_only = true` in place of `tools_only = true`. Those chats then stream,
+stop when the client stops, and use everything Basalt offers. They leave the
+pager's token budgets, and an agent named in the header works as before. To
+undo it, put `tools_only = true` back and restart the daemon.
+
+Each forwarded chat leaves one row in `journal/forwarded.jsonl` in the data
+directory: the model, the status, the token counts when Basalt gave them, how
+long it took, and what went wrong if anything did. It holds none of the text.
+
+The boot probe's tasks go where chats go, so the profile then records what
+Basalt does with them.
 
 ## Hermes profile
 
