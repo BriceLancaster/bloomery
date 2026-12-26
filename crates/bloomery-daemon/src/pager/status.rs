@@ -98,6 +98,9 @@ pub struct AgentStatus {
     pub kv_cache: &'static str,
     pub budget_granted: u64,
     pub budget_spent: u64,
+    /// True from the moment this agent's conversation was lost with its
+    /// engine until the one refusal that says so has been delivered.
+    pub memory_lost: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -253,6 +256,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 kv_cache: a.kv_cache.as_str(),
                 budget_granted: a.budget.granted(),
                 budget_spent: a.budget.spent(),
+                memory_lost: a.memory_lost,
             })
             .collect();
         agents.sort_by(|x, y| x.id.cmp(&y.id));

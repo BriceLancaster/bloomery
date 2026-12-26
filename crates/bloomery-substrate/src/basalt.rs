@@ -6,9 +6,15 @@
 //! whose body contains `size mismatch` is surfaced with
 //! [`STATE_SIZE_MISMATCH`]; a context overflow is surfaced with
 //! [`WINDOW_EXCEEDED`].
+//!
+//! **A lost session is reported, never replaced.** A Basalt session lives in
+//! the engine process, so it is gone after an engine crash or a GPU swap. An
+//! infer or a save on it answers [`SESSION_GONE`], and what to tell the agent
+//! is the pager's decision. Only [`Substrate::load_state`] opens a new
+//! session by itself: the image it is about to load is the whole memory.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -125,6 +131,17 @@ pub struct BasaltSubstrate {
     ctxs: HashMap<CtxHandle, CtxSlot>,
     next_handle: u64,
     geometry: Option<NativeGeometry>,
+    /// Sessions whose drop did not get through, by server-side id. They hold
+    /// a Basalt slot, so they are dropped again before the next create.
+    undropped: Vec<String>,
+}
+
+/// Why a call on a session got no usable answer.
+enum SessionFault {
+    /// Basalt no longer has the session, or no longer has an engine.
+    Gone(String),
+    /// Anything else. The session may be fine.
+    Io(String),
 }
 
 impl BasaltSubstrate {
@@ -136,6 +153,7 @@ impl BasaltSubstrate {
             ctxs: HashMap::new(),
             next_handle: 0,
             geometry: None,
+            undropped: Vec::new(),
         }
     }
 
@@ -281,7 +299,68 @@ impl BasaltSubstrate {
             .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
     }
 
-    /// Recreates a Basalt session after the server restarted and dropped it.
+    /// One request to the session `session_id`. `suffix` is the part of the
+    /// path after the id (`"/infer"`, `"/state"` or nothing).
+    ///
+    /// A status Basalt answers for any other reason comes back as `Ok` for
+    /// the caller to classify.
+    fn session_call(
+        &self,
+        method: &str,
+        session_id: &str,
+        suffix: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+    ) -> Result<(u16, Vec<u8>), SessionFault> {
+        let path = format!("/v1/native/sessions/{session_id}{suffix}");
+        let (status, bytes) = http_bytes(method, &self.origin(), &path, body, content_type)
+            .map_err(|e| {
+                if e.contains(NOT_LISTENING) {
+                    SessionFault::Gone(e)
+                } else {
+                    SessionFault::Io(e)
+                }
+            })?;
+        // The success path of a save is an image of up to gigabytes: only
+        // the answer to a refused call is text.
+        if status != 200 && status != 204 {
+            let text = String::from_utf8_lossy(&bytes);
+            if session_missing(status, &text) {
+                return Err(SessionFault::Gone(format!(
+                    "HTTP {status}: {}",
+                    error_message(&text)
+                )));
+            }
+        }
+        Ok((status, bytes))
+    }
+
+    /// Drops `session_id` in Basalt. A session that is already gone counts
+    /// as dropped; the error says what kept a live one from being dropped.
+    fn drop_session(&self, session_id: &str) -> Result<(), String> {
+        match self.session_call("DELETE", session_id, "", None, None) {
+            Ok((200 | 204, _)) | Err(SessionFault::Gone(_)) => Ok(()),
+            Ok((status, text)) => Err(format!(
+                "HTTP {status}: {}",
+                error_message(&String::from_utf8_lossy(&text))
+            )),
+            Err(SessionFault::Io(e)) => Err(e),
+        }
+    }
+
+    /// Tries the drops that failed before once more, so their slots are free
+    /// for the session about to be created.
+    fn retry_undropped(&mut self) {
+        let pending = std::mem::take(&mut self.undropped);
+        for session_id in pending {
+            if self.drop_session(&session_id).is_err() {
+                self.undropped.push(session_id);
+            }
+        }
+    }
+
+    /// Opens a new Basalt session for `c`, whose old one is gone. Only for a
+    /// caller that is about to load an image into it.
     fn recreate_session(&mut self, c: CtxHandle) -> Result<String, SubstrateError> {
         let (model, n_ctx) = {
             let slot = self.ctx(c)?;
@@ -371,6 +450,7 @@ impl Substrate for BasaltSubstrate {
             .get(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
         let body = json!({ "model": model.name, "n_ctx": n_ctx }).to_string();
+        self.retry_undropped();
         let (status, text) = http_json("POST", &self.origin(), "/v1/native/sessions", Some(&body))
             .map_err(SubstrateError::Context)?;
         if status != 200 {
@@ -392,21 +472,44 @@ impl Substrate for BasaltSubstrate {
         Ok(handle)
     }
 
+    /// Never fails on a known handle: an agent whose context cannot be
+    /// destroyed could not be deleted either. A drop that did not get
+    /// through is remembered and tried again before the next session opens.
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         let slot = self
             .ctxs
             .remove(&c)
             .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-        let path = format!("/v1/native/sessions/{}", slot.session_id);
-        let (status, text) = http_bytes("DELETE", &self.origin(), &path, None, None)
-            .map_err(SubstrateError::Context)?;
-        if status != 200 && status != 204 && status != 404 {
-            return Err(SubstrateError::Context(format!(
-                "destroy session HTTP {status}: {}",
-                String::from_utf8_lossy(&text)
-            )));
+        if let Err(e) = self.drop_session(&slot.session_id) {
+            eprintln!(
+                "bloomery-substrate: Basalt did not drop session {}: {e}; trying again before \
+                 the next session",
+                slot.session_id
+            );
+            self.undropped.push(slot.session_id);
         }
         Ok(())
+    }
+
+    /// Asks for more tokens than any window holds. Basalt looks the session
+    /// up first and checks the window second, so the answer tells whether
+    /// the session exists and nothing runs either way. Only a clear "gone"
+    /// counts: a slow or confused server has lost nothing yet.
+    fn context_alive(&mut self, c: CtxHandle) -> bool {
+        let Some(slot) = self.ctxs.get(&c) else {
+            return false;
+        };
+        let probe = json!({"prompt": "x", "max_tokens": i32::MAX, "temperature": 0}).to_string();
+        !matches!(
+            self.session_call(
+                "POST",
+                &slot.session_id,
+                "/infer",
+                Some(probe.as_bytes()),
+                Some("application/json"),
+            ),
+            Err(SessionFault::Gone(_))
+        )
     }
 
     fn infer(
@@ -416,7 +519,7 @@ impl Substrate for BasaltSubstrate {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<Reply, SubstrateError> {
-        let session_id = self.ctx(c)?.session_id.clone();
+        let slot = self.ctx(c)?;
         let started = Instant::now();
         let mut payload = json!({
             "prompt": prompt,
@@ -426,18 +529,19 @@ impl Substrate for BasaltSubstrate {
         if let Some(stop) = stop {
             payload["stop"] = json!(stop);
         }
-        let mut path = format!("/v1/native/sessions/{session_id}/infer");
-        let mut result = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
-            .map_err(SubstrateError::Infer)?;
-        if session_missing(result.0, &result.1) {
-            let session_id = self
-                .recreate_session(c)
-                .map_err(|e| SubstrateError::Infer(format!("{SESSION_GONE}: {e:?}")))?;
-            path = format!("/v1/native/sessions/{session_id}/infer");
-            result = http_json("POST", &self.origin(), &path, Some(&payload.to_string()))
-                .map_err(SubstrateError::Infer)?;
-        }
-        let (status, text) = result;
+        let (status, body) = self
+            .session_call(
+                "POST",
+                &slot.session_id,
+                "/infer",
+                Some(payload.to_string().as_bytes()),
+                Some("application/json"),
+            )
+            .map_err(|fault| match fault {
+                SessionFault::Gone(e) => SubstrateError::Infer(format!("{SESSION_GONE}: {e}")),
+                SessionFault::Io(e) => SubstrateError::Infer(e),
+            })?;
+        let text = String::from_utf8_lossy(&body);
         if status != 200 {
             return Err(infer_error(status, &text));
         }
@@ -476,15 +580,10 @@ impl Substrate for BasaltSubstrate {
     }
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
-        let session_id = self.ctx(c)?.session_id.clone();
-        let path = format!("/v1/native/sessions/{session_id}/state");
-        let (status, bytes) =
-            http_bytes("GET", &self.origin(), &path, None, None).map_err(SubstrateError::State)?;
-        if session_missing(status, &String::from_utf8_lossy(&bytes)) {
-            return Err(SubstrateError::State(format!(
-                "{SESSION_GONE}: HTTP {status}"
-            )));
-        }
+        let session_id = &self.ctx(c)?.session_id;
+        let (status, bytes) = self
+            .session_call("GET", session_id, "/state", None, None)
+            .map_err(state_fault)?;
         if status != 200 {
             return Err(state_error(status, &bytes));
         }
@@ -502,35 +601,37 @@ impl Substrate for BasaltSubstrate {
                 "state {STATE_SIZE_MISMATCH} on load: image is empty"
             )));
         }
-        let session_id = self.ctx(c)?.session_id.clone();
-        let mut path = format!("/v1/native/sessions/{session_id}/state");
-        let mut result = http_bytes(
-            "PUT",
-            &self.origin(),
-            &path,
-            Some(bytes),
-            Some("application/octet-stream"),
-        )
-        .map_err(SubstrateError::State)?;
-        if session_missing(result.0, &String::from_utf8_lossy(&result.1)) {
-            let session_id = self
-                .recreate_session(c)
-                .map_err(|e| SubstrateError::State(format!("{SESSION_GONE}: {e:?}")))?;
-            path = format!("/v1/native/sessions/{session_id}/state");
-            result = http_bytes(
+        let put = |s: &Self, session_id: &str| {
+            s.session_call(
                 "PUT",
-                &self.origin(),
-                &path,
+                session_id,
+                "/state",
                 Some(bytes),
                 Some("application/octet-stream"),
             )
-            .map_err(SubstrateError::State)?;
-        }
-        let (status, body) = result;
+        };
+        let session_id = self.ctx(c)?.session_id.clone();
+        let result = match put(self, &session_id) {
+            Err(SessionFault::Gone(_)) => {
+                let session_id = self
+                    .recreate_session(c)
+                    .map_err(|e| SubstrateError::State(format!("{SESSION_GONE}: {e:?}")))?;
+                put(self, &session_id)
+            }
+            other => other,
+        };
+        let (status, body) = result.map_err(state_fault)?;
         if status != 200 && status != 204 {
             return Err(state_error(status, &body));
         }
         Ok(())
+    }
+}
+
+fn state_fault(fault: SessionFault) -> SubstrateError {
+    match fault {
+        SessionFault::Gone(e) => SubstrateError::State(format!("{SESSION_GONE}: {e}")),
+        SessionFault::Io(e) => SubstrateError::State(e),
     }
 }
 
@@ -542,20 +643,43 @@ fn error_message(body: &str) -> String {
         .unwrap_or_else(|| body.to_string())
 }
 
+/// Marks a connection that was refused: no Basalt process is listening, so
+/// no session of it can still exist.
+const NOT_LISTENING: &str = "nothing is listening";
+
+/// Whether an answer to a session request says that the session is gone.
+///
+/// Live Basalt answers 500 `unknown native session` for a session its engine
+/// does not have, so the wording counts as much as the status. A 503 on a
+/// session request means that there is no engine: it died, or no model is
+/// loaded. Its sessions went with it.
 fn session_missing(status: u16, text: &str) -> bool {
-    status == 404
-        || text.contains("unknown session")
-        || text.contains("session not found")
-        || text.contains(SESSION_GONE)
+    matches!(status, 404 | 410 | 503)
+        || [
+            "unknown native session",
+            "unknown session",
+            "session not found",
+            SESSION_GONE,
+        ]
+        .iter()
+        .any(|gone| text.contains(gone))
 }
 
+/// Classifies a refused infer. Basalt's own wording for a prompt that does
+/// not fit is `WINDOW_EXCEEDED context_overflow ...`, under a 400 or a 500.
 fn infer_error(status: u16, text: &str) -> SubstrateError {
-    if status == 413
-        || text.contains(WINDOW_EXCEEDED)
-        || text.contains("exceed")
-        || text.contains("context overflow")
-        || text.contains("too large")
-    {
+    let lower = text.to_ascii_lowercase();
+    let too_large = status == 413
+        || [
+            WINDOW_EXCEEDED,
+            "window_exceeded",
+            "context_overflow",
+            "context overflow",
+            "too large",
+        ]
+        .iter()
+        .any(|refusal| lower.contains(refusal));
+    if too_large {
         SubstrateError::Infer(format!("{WINDOW_EXCEEDED}: HTTP {status}: {text}"))
     } else {
         SubstrateError::Infer(format!("HTTP {status}: {text}"))
@@ -623,8 +747,10 @@ fn http_bytes(
     content_type: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
     let (host, port) = parse_origin(origin)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|e| match e.kind() {
+        ErrorKind::ConnectionRefused => format!("connect {host}:{port}: {NOT_LISTENING}"),
+        _ => format!("connect {host}:{port}: {e}"),
+    })?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let payload = body.unwrap_or(&[]);

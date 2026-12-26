@@ -10,15 +10,26 @@ use std::time::Duration;
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 use bloomery_substrate::{
-    ChatTurn, Substrate, SubstrateError, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+    ChatTurn, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
+
+/// What live Basalt answers for a session its engine does not have.
+const UNKNOWN_SESSION: &[u8] =
+    br#"{"error":{"type":"server_error","message":"unknown native session"}}"#;
+
+/// What live Basalt answers for a prompt that does not fit its session.
+const LIVE_OVERFLOW: &str = r#"{"error":{"type":"invalid_request_error","message":"WINDOW_EXCEEDED: WINDOW_EXCEEDED context_overflow prompt=900 max_new=8 context=64: WINDOW_EXCEEDED"}}"#;
 
 #[derive(Default)]
 struct FakeState {
     next_session: u64,
     sessions: HashMap<String, Vec<u8>>,
     reject_restore: bool,
-    overflow_infer: bool,
+    stopped: bool,
+    /// Status and body every infer answers instead of running.
+    infer_answer: Option<(u16, &'static str)>,
+    /// The same for every session drop.
+    drop_answer: Option<(u16, &'static str)>,
     last_infer: Option<serde_json::Value>,
     /// Status and body for `/apply-template`; `None` is a server without it.
     template: Option<(u16, &'static str)>,
@@ -38,12 +49,22 @@ impl FakeBasalt {
         let serve_state = Arc::clone(&state);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if serve_state.lock().unwrap().stopped {
+                    return;
+                }
                 let _ = handle(stream, &serve_state);
             }
         });
         // Give the accept loop a moment to start.
         thread::sleep(Duration::from_millis(20));
         Self { port, state }
+    }
+
+    /// Closes the port, the way stopping Basalt does.
+    fn stop(&self) {
+        self.state.lock().unwrap().stopped = true;
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        thread::sleep(Duration::from_millis(50));
     }
 
     fn url(&self) -> String {
@@ -136,24 +157,30 @@ fn route(
     }
     if let Some(rest) = path.strip_prefix("/v1/native/sessions/") {
         if method == "DELETE" && !rest.contains('/') {
-            state.lock().unwrap().sessions.remove(rest);
+            let mut st = state.lock().unwrap();
+            if let Some((status, text)) = st.drop_answer {
+                return (status, "application/json", text.as_bytes().to_vec());
+            }
+            if st.sessions.remove(rest).is_none() {
+                return (500, "application/json", UNKNOWN_SESSION.to_vec());
+            }
             return (204, "text/plain", Vec::new());
         }
         if let Some(id) = rest.strip_suffix("/infer") {
             let mut st = state.lock().unwrap();
-            if st.overflow_infer {
-                return (
-                    413,
-                    "application/json",
-                    br#"{"error":"prompt would exceed the window"}"#.to_vec(),
-                );
+            if let Some((status, text)) = st.infer_answer {
+                return (status, "application/json", text.as_bytes().to_vec());
             }
             if !st.sessions.contains_key(id) {
-                return (404, "text/plain", b"unknown session".to_vec());
+                return (500, "application/json", UNKNOWN_SESSION.to_vec());
             }
             let req: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
             st.last_infer = Some(req.clone());
+            // The engine finds the session first and checks the window second.
+            if req["max_tokens"].as_u64() > Some(1_000_000) {
+                return (400, "application/json", LIVE_OVERFLOW.as_bytes().to_vec());
+            }
             let prompt = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let entry = st.sessions.get_mut(id).unwrap();
             entry.extend_from_slice(prompt.as_bytes());
@@ -166,12 +193,12 @@ fn route(
             if method == "GET" {
                 return match st.sessions.get(id) {
                     Some(bytes) => (200, "application/octet-stream", bytes.clone()),
-                    None => (404, "text/plain", b"unknown session".to_vec()),
+                    None => (500, "application/json", UNKNOWN_SESSION.to_vec()),
                 };
             }
             if method == "PUT" {
                 if !st.sessions.contains_key(id) {
-                    return (404, "text/plain", b"unknown session".to_vec());
+                    return (500, "application/json", UNKNOWN_SESSION.to_vec());
                 }
                 if st.reject_restore || body == b"bad-image" {
                     return (
@@ -251,21 +278,51 @@ fn restore_size_mismatch_is_marked() {
     }
 }
 
-#[test]
-fn infer_window_overflow_is_marked() {
-    let server = FakeBasalt::start();
-    server.state.lock().unwrap().overflow_infer = true;
-    let mut s = substrate(&server);
+/// A server with `qwen4` loaded and one session open.
+fn with_context(server: &FakeBasalt) -> (BasaltSubstrate, u64, u64) {
+    let mut s = substrate(server);
     let model = s
         .load_model(std::path::Path::new("/tmp/qwen4.basalt"), 99)
         .unwrap();
     let ctx = s.create_context(model, 64).unwrap();
-    match s.infer(ctx, "too big", 8, None) {
-        Err(SubstrateError::Infer(msg)) => {
-            assert!(msg.contains(WINDOW_EXCEEDED), "{msg}");
+    (s, model, ctx)
+}
+
+#[test]
+fn infer_window_overflow_is_marked() {
+    for answer in [
+        (413, r#"{"error":"prompt would exceed the window"}"#),
+        (400, LIVE_OVERFLOW),
+        // The same refusal as Basalt answered it on Dec 26, 2026.
+        (500, LIVE_OVERFLOW),
+    ] {
+        let server = FakeBasalt::start();
+        let (mut s, _, ctx) = with_context(&server);
+        server.state.lock().unwrap().infer_answer = Some(answer);
+        match s.infer(ctx, "too big", 8, None) {
+            Err(SubstrateError::Infer(msg)) => assert!(msg.contains(WINDOW_EXCEEDED), "{msg}"),
+            other => panic!("expected window refusal, got {other:?}"),
         }
-        other => panic!("expected window refusal, got {other:?}"),
     }
+}
+
+/// Only a prompt that does not fit is one: other errors keep their name.
+#[test]
+fn an_engine_fault_is_neither_an_overflow_nor_a_lost_session() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    server.state.lock().unwrap().infer_answer = Some((
+        500,
+        r#"{"error":{"message":"conversation snapshot: 4452 cells to copy, 4096 backed"}}"#,
+    ));
+    match s.infer(ctx, "hi", 8, None) {
+        Err(SubstrateError::Infer(msg)) => {
+            assert!(!msg.contains(WINDOW_EXCEEDED), "{msg}");
+            assert!(!msg.contains(SESSION_GONE), "{msg}");
+        }
+        other => panic!("expected an engine fault, got {other:?}"),
+    }
+    assert!(s.context_alive(ctx), "a fault does not end the session");
 }
 
 #[test]
@@ -304,20 +361,62 @@ fn serve_args_pass_host_and_optional_spawn_flags() {
     );
 }
 
+/// Basalt lost the session, so its conversation is gone. Opening a new one
+/// quietly would answer as if nothing had happened.
 #[test]
-fn infer_recreates_a_session_dropped_by_a_restarted_server() {
+fn a_lost_session_is_reported_and_never_replaced() {
     let server = FakeBasalt::start();
-    let mut s = substrate(&server);
-    let model = s
-        .load_model(std::path::Path::new("/tmp/qwen4.basalt"), 99)
-        .unwrap();
-    let ctx = s.create_context(model, 64).unwrap();
+    let (mut s, _, ctx) = with_context(&server);
     s.infer(ctx, "hello", 8, None).unwrap();
+    assert!(s.context_alive(ctx));
     server.state.lock().unwrap().sessions.clear();
-    let reply = s
-        .infer(ctx, "again", 8, None)
-        .expect("infer must recover after Basalt dropped the prior session");
-    assert_eq!(reply.text, "ok:again");
+
+    match s.infer(ctx, "again", 8, None) {
+        Err(SubstrateError::Infer(msg)) => assert!(msg.contains(SESSION_GONE), "{msg}"),
+        other => panic!("expected a lost session, got {other:?}"),
+    }
+    match s.save_state(ctx) {
+        Err(SubstrateError::State(msg)) => assert!(msg.contains(SESSION_GONE), "{msg}"),
+        other => panic!("expected a lost session, got {other:?}"),
+    }
+    assert!(!s.context_alive(ctx));
+    assert!(server.state.lock().unwrap().sessions.is_empty());
+    s.destroy_context(ctx).expect("a lost session still closes");
+}
+
+#[test]
+fn a_dead_engine_and_a_stopped_server_both_mean_lost() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    server.state.lock().unwrap().infer_answer = Some((
+        503,
+        r#"{"error":{"type":"server_error","message":"the engine is not running"}}"#,
+    ));
+    assert!(!s.context_alive(ctx));
+
+    server.stop();
+    match s.infer(ctx, "hi", 8, None) {
+        Err(SubstrateError::Infer(msg)) => assert!(msg.contains(SESSION_GONE), "{msg}"),
+        other => panic!("expected a lost session, got {other:?}"),
+    }
+    s.destroy_context(ctx).expect("nothing left to drop");
+}
+
+/// A drop that fails must not make the agent undeletable, and must not leave
+/// the slot taken either.
+#[test]
+fn a_failed_drop_is_retried_before_the_next_session() {
+    let server = FakeBasalt::start();
+    let (mut s, model, ctx) = with_context(&server);
+    server.state.lock().unwrap().drop_answer =
+        Some((500, r#"{"error":{"message":"the engine did not answer"}}"#));
+    s.destroy_context(ctx).expect("destroy never fails");
+    assert!(server.state.lock().unwrap().sessions.contains_key("s1"));
+
+    server.state.lock().unwrap().drop_answer = None;
+    s.create_context(model, 64).unwrap();
+    let st = server.state.lock().unwrap();
+    assert_eq!(st.sessions.keys().collect::<Vec<_>>(), ["s2"]);
 }
 
 #[test]

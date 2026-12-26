@@ -18,6 +18,10 @@ use bloomery_daemon::pager::Pager;
 use bloomery_daemon::swap_gate::SwapGateConfig;
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 
+/// What live Basalt answers for a session its engine does not have.
+const UNKNOWN_SESSION: &[u8] =
+    br#"{"error":{"type":"server_error","message":"unknown native session"}}"#;
+
 #[derive(Default)]
 struct FakeState {
     next_session: u64,
@@ -106,7 +110,7 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<FakeState>>) -
         if let Some(id) = rest.strip_suffix("/infer") {
             let mut st = state.lock().unwrap();
             if !st.sessions.contains_key(id) {
-                return (404, b"unknown session".to_vec());
+                return (500, UNKNOWN_SESSION.to_vec());
             }
             let req: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
@@ -124,12 +128,12 @@ fn route(method: &str, path: &str, body: &[u8], state: &Arc<Mutex<FakeState>>) -
             if method == "GET" {
                 return match st.sessions.get(id) {
                     Some(bytes) => (200, bytes.clone()),
-                    None => (404, b"unknown session".to_vec()),
+                    None => (500, UNKNOWN_SESSION.to_vec()),
                 };
             }
             if method == "PUT" {
                 if !st.sessions.contains_key(id) {
-                    return (404, b"unknown session".to_vec());
+                    return (500, UNKNOWN_SESSION.to_vec());
                 }
                 st.sessions.insert(id.to_string(), body.to_vec());
                 return (204, Vec::new());
@@ -206,6 +210,12 @@ fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
     http_timeout(addr, method, path, body, Duration::from_secs(8))
 }
 
+/// A `/v1` chat bound to the agent `id`.
+fn http_as(addr: &str, id: &str, body: &str) -> (u16, String) {
+    let head = format!("POST /v1/chat/completions HTTP/1.1\r\nX-Bloomery-Agent: {id}");
+    send(addr, &head, body, Duration::from_secs(8))
+}
+
 fn http_timeout(
     addr: &str,
     method: &str,
@@ -213,12 +223,16 @@ fn http_timeout(
     body: &str,
     timeout: Duration,
 ) -> (u16, String) {
+    send(addr, &format!("{method} {path} HTTP/1.1"), body, timeout)
+}
+
+fn send(addr: &str, head: &str, body: &str, timeout: Duration) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{head}\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -323,6 +337,50 @@ fn native_chat_recovers_after_basalt_drops_prior_sessions() {
         st, 200,
         "chat must recover after Basalt dropped sessions: {body}"
     );
+    handle.shutdown();
+}
+
+fn json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
+}
+
+/// An engine crash or a swap under a live agent, seen from both APIs: one
+/// 410 each, then a working agent that starts empty.
+#[test]
+fn a_named_agent_hears_once_that_its_memory_is_lost() {
+    let (basalt_port, state) = start_fake();
+    let lock_path = scratch_dir("lost-agent").join("swap.lock");
+    let (port, handle, _) = serve_native("lost-agent", lock_path, basalt_port);
+    let addr = format!("127.0.0.1:{port}");
+    let (st, body) = http(
+        &addr,
+        "POST",
+        "/agents",
+        r#"{"model":"qwen4","window_cap":128}"#,
+    );
+    assert_eq!(st, 201, "{body}");
+    let id = json(&body)["id"].as_str().unwrap().to_string();
+    let infer = format!("/agents/{id}/infer");
+    let ask = r#"{"prompt":"hi","max_tokens":8}"#;
+    assert_eq!(http(&addr, "POST", &infer, ask).0, 200);
+
+    state.lock().unwrap().sessions.clear();
+    let (st, body) = http(&addr, "POST", &infer, ask);
+    assert_eq!(st, 410, "{body}");
+    assert_eq!(json(&body)["error"], "agent_memory_lost");
+    assert_eq!(json(&body)["agent"], id.as_str());
+    assert_eq!(http(&addr, "POST", &infer, ask).0, 200);
+
+    state.lock().unwrap().sessions.clear();
+    let chat = r#"{"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let (st, body) = http_as(&addr, &id, chat);
+    assert_eq!(st, 410, "{body}");
+    assert_eq!(json(&body)["error"]["code"], "agent_memory_lost");
+    assert_eq!(http_as(&addr, &id, chat).0, 200);
+
+    state.lock().unwrap().sessions.clear();
+    let (st, body) = http(&addr, "DELETE", &format!("/agents/{id}"), "");
+    assert_eq!(st, 204, "{body}");
     handle.shutdown();
 }
 

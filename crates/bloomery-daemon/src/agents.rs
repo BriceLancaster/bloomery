@@ -54,6 +54,13 @@ pub struct Agent {
     /// image only restores into a cache of the same type.
     pub kv_cache: bloomery_substrate::KvCacheType,
     pub state: AgentState,
+    /// Whether this agent's context or saved image holds a conversation: set
+    /// by its first completed inference. What it decides is whether a
+    /// context that vanished took anything with it (`pager::memory_loss`).
+    pub holds_memory: bool,
+    /// A conversation was lost and the agent has not been told yet. Its next
+    /// request is refused once (`pager::memory_loss`).
+    pub memory_lost: bool,
 }
 
 /// Where an agent's context currently lives.
@@ -62,7 +69,7 @@ pub enum AgentState {
     Resident { ctx: bloomery_substrate::CtxHandle },
     /// Evicted; its KV image (if any) lives in the [`ImageStore`].
     Suspended,
-    /// Never inferred yet — nothing to page in or out.
+    /// Never inferred yet, or its context was lost: nothing to page in or out.
     Fresh,
 }
 

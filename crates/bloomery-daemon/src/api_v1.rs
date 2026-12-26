@@ -818,6 +818,17 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 None,
             ),
         ),
+        // Not retried by OpenAI clients, on purpose: a silent retry would
+        // succeed on an agent that has forgotten the conversation.
+        PagerError::AgentMemoryLost(_) => (
+            410,
+            error_envelope(
+                "invalid_request_error",
+                "agent_memory_lost",
+                e.to_string(),
+                None,
+            ),
+        ),
         PagerError::Unprofiled(model) => (
             422,
             error_envelope(

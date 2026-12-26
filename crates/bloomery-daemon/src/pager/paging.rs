@@ -14,14 +14,15 @@ use bloomery_core::geometry::max_placeable_window;
 use bloomery_core::journal::{AgentId, PagerOpKind};
 use bloomery_core::scheduler::{plan_residency, Placement, ResidencyRequest, Resident};
 use bloomery_substrate::{
-    CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError, SESSION_GONE,
-    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
+    CtxHandle, KvCacheType, ModelHandle, Substrate, SubstrateError, STATE_SIZE_MISMATCH,
+    WINDOW_EXCEEDED,
 };
 
 use crate::agents::{AgentState, ImageFetch};
 
 use super::error::{sub, substrate_msg};
 use super::journal as jrnl;
+use super::memory_loss::is_context_gone;
 use super::{Pager, PagerError};
 
 impl<S: Substrate> Pager<S> {
@@ -246,6 +247,12 @@ impl<S: Substrate> Pager<S> {
             None if residents.is_empty() => Placement::Fits,
             None => plan_residency(&residents, &req, avail),
         };
+        // Before anyone is refused or evicted: a resident whose context died
+        // with its engine holds a reservation for nothing. Ends, because
+        // every round leaves fewer residents.
+        if !matches!(placement, Placement::Fits) && self.release_dead_contexts()? {
+            return self.place(id);
+        }
 
         let outcome = match placement {
             Placement::Fits => {
@@ -635,6 +642,10 @@ impl<S: Substrate> Pager<S> {
     /// A failed *spill* keeps the image in RAM (the store guarantees that)
     /// and journals both the degradation and the tier the bytes actually
     /// reached — the journal must not claim an NVMe image that isn't there.
+    ///
+    /// A context that is gone leaves nothing to save: the agent is no longer
+    /// resident afterwards, and its next request hears of the loss
+    /// (`pager::memory_loss`).
     pub(super) fn save_image(
         &mut self,
         id: &str,
@@ -659,13 +670,8 @@ impl<S: Substrate> Pager<S> {
             Ok(bytes) => bytes,
             Err(e) => {
                 let detail = substrate_msg(&e);
-                if detail.contains(SESSION_GONE) {
-                    jrnl::degraded(
-                        &mut self.journal,
-                        format!(
-                            "save_state for {id} skipped: Basalt session was gone after a restart"
-                        ),
-                    )?;
+                if is_context_gone(&e) {
+                    self.lose_context(id, &detail)?;
                     return Ok(());
                 }
                 // The `SchedulerDecision` that named this victim is already

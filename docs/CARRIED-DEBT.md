@@ -1937,6 +1937,16 @@ requested context window; still unaddressed, unchanged by this turn.
 - **State restore failures**: size-mismatch/corrupt/stale-digest are
   cold starts, never errors; transient failures re-insert the image
   for retry.
+  **Amended 2026-12-26 (one exception: lost contexts).** The ruling is
+  about an image that will not restore. It did not foresee a *live* context
+  that vanishes with its engine, which a Basalt session does on an engine
+  crash or a GPU swap. There is no image then, and a cold start would answer
+  as if the agent had never been spoken to. So a lost conversation is said
+  once: the agent's next request is refused with `410 agent_memory_lost`, and
+  the one after it starts empty, on the same id, window and budget. A context
+  that held no conversation yet, and every restore failure above, stay cold
+  starts and never errors. Brice's choice; the code is
+  `pager/memory_loss.rs`.
 
 ## memory-battery-v1 (2026-08-27, branch memory-battery)
 

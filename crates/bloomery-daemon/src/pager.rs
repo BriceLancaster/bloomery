@@ -14,7 +14,9 @@
 //! 3. **A rejected KV image is a cold start, not an error.** A stale digest,
 //!    a corrupt spill, or a substrate that rejects the image with
 //!    `STATE_SIZE_MISMATCH` all invalidate the image, journal `Degraded`, and
-//!    serve the request from a fresh context.
+//!    serve the request from a fresh context. A context that vanished with
+//!    its engine has no image to reject: that agent is refused once, then
+//!    starts empty ([`memory_loss`]).
 //! 4. **Every decision is journaled**, including the ones that refuse, and a
 //!    journal that cannot be written fails the request rather than letting
 //!    the pager act unobserved.
@@ -31,6 +33,7 @@ mod error;
 mod external;
 mod journal;
 mod measured;
+mod memory_loss;
 mod paging;
 mod priority_hold;
 mod probing;
@@ -54,8 +57,9 @@ use bloomery_substrate::{ChatTurn, KvCacheType, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
 use crate::{config::EnvelopeLens, task::ExecBounds};
-use error::sub;
+use error::{sub, substrate_msg};
 use journal as jrnl;
+use memory_loss::is_context_gone;
 use status::bound_by_str;
 
 pub use codec_gate::{CodecGateResult, RefusalGateResult};
@@ -825,6 +829,8 @@ impl<S: Substrate> Pager<S> {
             window,
             budget: Budget::new(budget_tokens),
             state: AgentState::Fresh,
+            holds_memory: false,
+            memory_lost: false,
         });
         Ok(info)
     }
@@ -943,6 +949,7 @@ impl<S: Substrate> Pager<S> {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<VerifiedReply, PagerError> {
+        self.refuse_lost_memory(id)?;
         let requested = u64::from(max_tokens);
         let (window_tokens, budget_check, model) = {
             let a = self
@@ -998,8 +1005,17 @@ impl<S: Substrate> Pager<S> {
         };
         jrnl::infer_started(&mut self.journal, id, prompt)?;
         self.republish_status(Some(format!("infer {id}")));
-        let result = self.substrate.infer(ctx, prompt, max_tokens, stop);
+        let mut result = self.substrate.infer(ctx, prompt, max_tokens, stop);
         self.republish_status(None);
+        if let Some(why) = result.as_ref().err().filter(|e| is_context_gone(e)) {
+            let why = substrate_msg(why);
+            self.lose_context(id, &why)?;
+            self.refuse_lost_memory(id)?;
+            // The context held nothing yet, so a new one is the same agent.
+            let ctx = self.ensure_resident(id)?;
+            result = self.substrate.infer(ctx, prompt, max_tokens, stop);
+            self.republish_status(None);
+        }
         let reply = match result {
             Ok(reply) => reply,
             Err(e) => {
@@ -1020,11 +1036,12 @@ impl<S: Substrate> Pager<S> {
         };
         let charged =
             u64::from(verified.prompt_tokens).saturating_add(u64::from(verified.completion_tokens));
-        self.table
+        let agent = self
+            .table
             .get_mut(id)
-            .expect("agent existence checked at entry")
-            .budget
-            .charge(charged);
+            .expect("agent existence checked at entry");
+        agent.budget.charge(charged);
+        agent.holds_memory = true;
         jrnl::infer_completed(&mut self.journal, id, &verified)?;
         // The second of `last_use`'s two write points (see the field doc):
         // a completed inference. `ensure_resident` (in `paging`) already
@@ -1119,7 +1136,17 @@ impl<S: Substrate> Pager<S> {
     /// Pages `id` out to NVMe: save its image, spill it, drop the context.
     /// An agent that isn't resident is already suspended, so this is a no-op
     /// rather than an error.
+    ///
+    /// If its context turns out to be gone, there is nothing to save, and
+    /// this request is the one that is told so ([`memory_loss`]).
     pub fn suspend(&mut self, id: &str) -> Result<(), PagerError> {
+        self.page_out(id)?;
+        self.refuse_lost_memory(id)
+    }
+
+    /// [`Self::suspend`] on the pager's own account: a lost conversation is
+    /// left for the agent's next request to hear about.
+    fn page_out(&mut self, id: &str) -> Result<(), PagerError> {
         if self.table.get(id).is_none() {
             return Err(PagerError::UnknownAgent(id.to_string()));
         }
@@ -1129,6 +1156,7 @@ impl<S: Substrate> Pager<S> {
 
     /// Makes `id` resident without inferring.
     pub fn resume(&mut self, id: &str) -> Result<(), PagerError> {
+        self.refuse_lost_memory(id)?;
         self.ensure_resident(id).map(|_| ())
     }
 
@@ -1149,7 +1177,7 @@ impl<S: Substrate> Pager<S> {
             .map(|a| a.id.clone())
             .collect();
         for id in holders {
-            self.suspend(&id)?;
+            self.page_out(&id)?;
         }
         let Some(handle) = handle else {
             return Ok(());

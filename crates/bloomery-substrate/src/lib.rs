@@ -59,11 +59,12 @@ pub const STATE_SIZE_MISMATCH: &str = "size mismatch";
 /// "too large for the window", never "the model broke".
 pub const WINDOW_EXCEEDED: &str = "exceed the window";
 
-/// The substring a native Basalt substrate uses when a prior session ID is
-/// gone after the server restarted.
+/// The substring a native Basalt substrate uses when the session behind a
+/// context is gone: the engine that held it crashed, or a GPU swap stopped it.
 ///
-/// The pager matches on this marker so a vanished session is recovered
-/// instead of treated as a hard substrate fault.
+/// The pager matches on this marker to free the agent's reservation and to
+/// tell its next request that the memory is lost, instead of treating it as a
+/// hard substrate fault or answering from an empty session.
 pub const SESSION_GONE: &str = "session gone";
 
 /// The element type a context's KV cache is stored in.
@@ -188,6 +189,16 @@ pub trait Substrate {
     }
 
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError>;
+
+    /// Whether the backend still holds context `c`. `false` only when it is
+    /// certain that the context, and what it remembered, is gone.
+    ///
+    /// The pager asks before it refuses an agent for want of room, so a dead
+    /// context cannot keep a reservation. A context in this process cannot
+    /// disappear by itself, hence the default.
+    fn context_alive(&mut self, _c: CtxHandle) -> bool {
+        true
+    }
 
     /// `stop`, when `Some`, is a literal stop string (protocol §11's
     /// action-terminated envelope-v3, Amendment 3): generation terminates at
