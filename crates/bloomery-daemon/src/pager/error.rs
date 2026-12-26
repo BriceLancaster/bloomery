@@ -14,6 +14,10 @@ use bloomery_substrate::SubstrateError;
 pub enum PagerError {
     UnknownModel(String),
     UnknownAgent(String),
+    /// The agent's context vanished with its engine, and this is the one
+    /// request that is told so. The next one starts empty
+    /// (`pager::memory_loss`).
+    AgentMemoryLost(String),
     /// Model has no profile and `allow_unprofiled=false` (the daemon's call
     /// in Task 16 — the pager itself accepts `profile: None`).
     Unprofiled(String),
@@ -90,6 +94,10 @@ impl std::fmt::Display for PagerError {
         match self {
             PagerError::UnknownModel(m) => write!(f, "unknown model: {m}"),
             PagerError::UnknownAgent(a) => write!(f, "unknown agent: {a}"),
+            PagerError::AgentMemoryLost(a) => write!(
+                f,
+                "agent {a}'s memory was lost when its engine stopped; its next request starts empty"
+            ),
             PagerError::Unprofiled(m) => write!(f, "model {m} has no capability profile"),
             PagerError::DriftBlocked { model, reference } => write!(
                 f,

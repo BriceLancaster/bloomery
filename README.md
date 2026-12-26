@@ -72,6 +72,11 @@ semantic store, appliance boot) is not built. See
 * **Refusals, never truncation.** Oversized prompts come back as `413` with
   the token arithmetic; unplaceable agents as `409` with bytes needed, free and
   reclaimable; exhausted budgets as `402`.
+* **A lost memory is said, once.** A native Basalt agent's live memory is in
+  the engine process, so an engine crash loses it. That agent's next request
+  is refused with `410 agent_memory_lost`, and the one after it starts empty
+  on the same id, window and budget. Its reservation is free at once, and
+  `DELETE` always works. Suspended agents keep their memory.
 * **A refusal says what would have worked.** The `409` also carries
   `max_placeable_tokens`: the largest window that would place right now, so
   recovery is a re-ask with `window_cap` rather than a guess. `0` is a real

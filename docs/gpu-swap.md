@@ -233,8 +233,11 @@ GPU-swap lock as passthrough. The default lock is `/tmp/bloomery-swap.lock`.
 Set `[gpu_swap] lock_path` and `hold_secs` to override that shared wait.
 When `[gpu_swap]` is omitted, native mode inherits `[passthrough] lock_path`
 and `hold_secs`. `GET /status`, `GET /v1/models`, and `GET /health` stay
-responsive during a swap. After Basalt restarts, a vanished native session
-is recreated so the next infer or restore can continue.
+responsive during a swap. After Basalt restarts, the memory of an agent that
+was live in it is gone: that agent's next request answers `410
+agent_memory_lost` once, and the one after it starts empty. Suspended agents
+load back from their saved image, and chats without an agent header are not
+affected.
 
 A daemon that runs llama.cpp models in its own process waits on the same
 lock, with the same settings. A request that waits longer than `hold_secs`

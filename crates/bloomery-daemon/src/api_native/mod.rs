@@ -239,6 +239,7 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | variant | status | body |
 /// |---|---|---|
 /// | `UnknownModel` / `UnknownAgent` | 404 | `{error, model\|agent}` |
+/// | `AgentMemoryLost` | 410 | `{error, agent, message}` |
 /// | `Unprofiled` | 422 | `{error, model}` |
 /// | `DriftBlocked` | 422 | `{error, model, reference}` |
 /// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens, max_placeable_tokens_q8_0, retry_after_ms}`, plus `Retry-After` when `retry_after_ms` is set |
@@ -251,6 +252,14 @@ fn map_error(e: &PagerError) -> ApiResult {
     let (status, body) = match e {
         PagerError::UnknownModel(model) => (404, json!({"error": "unknown_model", "model": model})),
         PagerError::UnknownAgent(agent) => (404, json!({"error": "unknown_agent", "agent": agent})),
+        PagerError::AgentMemoryLost(agent) => (
+            410,
+            json!({
+                "error": "agent_memory_lost",
+                "agent": agent,
+                "message": e.to_string(),
+            }),
+        ),
         PagerError::Unprofiled(model) => (422, json!({"error": "unprofiled", "model": model})),
         PagerError::DriftBlocked { model, reference } => (
             422,

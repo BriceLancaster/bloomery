@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError};
+use crate::{
+    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
+};
 
 /// A scripted, in-process [`Substrate`] implementation.
 ///
@@ -71,6 +73,8 @@ pub struct FakeSubstrate {
     contexts_fail: Option<bool>,
     /// See [`Self::set_reload_recovers_contexts`].
     reload_recovers: bool,
+    /// See [`Self::lose_contexts`].
+    gone: HashSet<CtxHandle>,
 }
 
 impl FakeSubstrate {
@@ -98,6 +102,23 @@ impl FakeSubstrate {
             fail_next_load: None,
             contexts_fail: None,
             reload_recovers: false,
+            gone: HashSet::new(),
+        }
+    }
+
+    /// Makes every context that exists now behave like a session whose
+    /// engine died: calls on it fail with [`SESSION_GONE`] and
+    /// [`Substrate::context_alive`] says no. Contexts created later work.
+    pub fn lose_contexts(&mut self) {
+        self.gone.extend(self.contexts.keys());
+        self.history.clear();
+    }
+
+    fn check_gone(&self, c: CtxHandle) -> Result<(), String> {
+        if self.gone.contains(&c) {
+            Err(format!("{SESSION_GONE}: context {c}"))
+        } else {
+            Ok(())
         }
     }
 
@@ -304,6 +325,10 @@ impl Substrate for FakeSubstrate {
         Ok(())
     }
 
+    fn context_alive(&mut self, c: CtxHandle) -> bool {
+        self.check_gone(c).is_ok()
+    }
+
     fn infer(
         &mut self,
         c: CtxHandle,
@@ -313,6 +338,7 @@ impl Substrate for FakeSubstrate {
     ) -> Result<Reply, SubstrateError> {
         self.log(format!("infer:c{c}"));
         self.infer_stops.push(stop.map(str::to_string));
+        self.check_gone(c).map_err(SubstrateError::Infer)?;
         if !self.contexts.contains_key(&c) {
             return Err(SubstrateError::Context(format!(
                 "unknown context handle {c}"
@@ -363,6 +389,7 @@ impl Substrate for FakeSubstrate {
 
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         self.log(format!("save_state:c{c}"));
+        self.check_gone(c).map_err(SubstrateError::State)?;
         let history = self
             .history
             .get(&c)
