@@ -33,7 +33,7 @@ jobs:
 
   # GPU-free: the tests run against fake servers. `basalt` is off by default,
   # so a plain workspace run never compiles the native Basalt substrate.
-  # `llama` is left out because it builds llama.cpp.
+  # `llama` builds llama.cpp, so it has its own jobs below.
   check:
     name: check (${{ matrix.name }})
     runs-on: ubuntu-24.04
@@ -59,6 +59,77 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cargo test --locked ${{ matrix.args }} --no-fail-fast
+
+  # The llama.cpp backend. No GPU here: this proves that it compiles with each
+  # offload, and runs the tests that need no model. `CMAKE_*` variables reach
+  # llama.cpp's own build through llama-cpp-sys-2.
+  llama:
+    name: llama (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cpu
+            feature: llama
+            test: true
+          - name: vulkan
+            feature: vulkan
+            packages: libvulkan-dev glslc spirv-headers
+            test: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev ${{ matrix.packages }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - name: Clippy
+        run: >
+          cargo clippy --locked -p bloomery-substrate -p bloomery-daemon
+          --features bloomery-substrate/${{ matrix.feature }},bloomery-daemon/${{ matrix.feature }}
+          --all-targets -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() && matrix.test }}
+        run: >
+          cargo test --locked -p bloomery-substrate -p bloomery-daemon
+          --features bloomery-substrate/${{ matrix.feature }},bloomery-daemon/${{ matrix.feature }}
+          --no-fail-fast
+
+  # The same for CUDA, inside NVIDIA's toolkit image: the runner has no
+  # toolkit. One GPU architecture is enough to prove that the build works.
+  llama-cuda:
+    name: llama (cuda)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    env:
+      CMAKE_CUDA_ARCHITECTURES: "89"
+      CUDA_PATH: /usr/local/cuda
+    steps:
+      - name: Install build packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake clang libclang-dev rustup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Ubuntu's rustup package cannot update itself, and fails when it tries.
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_VERSION"
+      - name: Clippy
+        run: >
+          cargo clippy --locked -p bloomery-substrate -p bloomery-daemon
+          --features bloomery-substrate/cuda,bloomery-daemon/cuda
+          --all-targets -- -D warnings
 
   # Run from the repo root: the tests open files by repo-relative path.
   # The tests that need torch skip themselves here.
