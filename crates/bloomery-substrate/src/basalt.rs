@@ -93,6 +93,25 @@ pub struct NativeGeometry {
     pub weights_vram_bytes: u64,
     #[serde(default)]
     pub weights_ram_bytes: u64,
+    /// How many sessions the engine keeps at once. A Basalt that does not
+    /// say so in its geometry says it on `/props`.
+    #[serde(default)]
+    pub slots: Option<u32>,
+    /// The largest context a session can be created with, likewise.
+    #[serde(default)]
+    pub window: Option<u32>,
+}
+
+/// The parts of `GET /props` that [`NativeGeometry`] falls back on.
+#[derive(Debug, Deserialize)]
+struct Props {
+    total_slots: Option<u32>,
+    default_generation_settings: Option<PropsSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PropsSettings {
+    n_ctx: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,7 +233,8 @@ impl BasaltSubstrate {
     ) -> Result<NativeGeometry, SubstrateError> {
         self.ensure_server(model_path)?;
         self.wait_healthy()?;
-        let geo = self.fetch_geometry(model_name)?;
+        let mut geo = self.fetch_geometry(model_name)?;
+        self.fill_limits(&mut geo);
         if geo.kv_bytes_per_token == 0 {
             return Err(SubstrateError::ModelLoad(
                 "native geometry reported kv_bytes_per_token 0".into(),
@@ -291,6 +311,32 @@ impl BasaltSubstrate {
         }
         serde_json::from_str(&body)
             .map_err(|e| SubstrateError::ModelLoad(format!("geometry JSON: {e}: {body}")))
+    }
+
+    /// Completes a geometry without slots or window from `/props`, and then
+    /// from the flags this process started the engine with. Whatever is
+    /// still unknown stays `None`. A zero is Basalt's "not known yet".
+    fn fill_limits(&self, geo: &mut NativeGeometry) {
+        let props = http_json("GET", &self.origin(), "/props", None)
+            .ok()
+            .filter(|(status, _)| *status == 200)
+            .and_then(|(_, body)| serde_json::from_str::<Props>(&body).ok());
+        let (slots, window) = match props {
+            Some(p) => (
+                p.total_slots,
+                p.default_generation_settings.and_then(|s| s.n_ctx),
+            ),
+            None => (None, None),
+        };
+        // Flags say nothing about an engine that was already running.
+        let started_here = self.child.is_some();
+        let known = |n: &u32| *n > 0;
+        geo.slots = (geo.slots.filter(known))
+            .or(slots.filter(known))
+            .or(self.cfg.max_running.filter(|_| started_here));
+        geo.window = (geo.window.filter(known))
+            .or(window.filter(known))
+            .or(Some(self.cfg.max_context).filter(|_| started_here));
     }
 
     fn ctx(&self, c: CtxHandle) -> Result<&CtxSlot, SubstrateError> {

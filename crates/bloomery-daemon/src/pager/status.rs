@@ -208,6 +208,7 @@ pub(crate) fn bound_by_str(b: BoundBy) -> &'static str {
         BoundBy::Vram => "vram",
         BoundBy::UserCap => "user_cap",
         BoundBy::MeasuredCeiling => "measured_ceiling",
+        BoundBy::EngineWindow => "engine_window",
     }
 }
 

@@ -48,7 +48,8 @@ semantic store, appliance boot) is not built. See
 
 * **Computed windows, never configured ones.** `usable = min(training_ctx,
   (free_vram − weights − overhead) / kv_per_token, user_cap)`, and every agent
-  is told which term bound it. GGUF geometry is parsed from the file.
+  is told which term bound it. GGUF geometry is parsed from the file. On native
+  Basalt the largest context it was started with counts too (`engine_window`).
 * **A real pager.** Deterministic residency planning against a measured VRAM
   budget *before* anything is allocated, `avail = budget − overhead −
   Σ loaded weights − Σ resident reservations`, where a context's reservation is
@@ -97,7 +98,8 @@ semantic store, appliance boot) is not built. See
   still to lapse. `null` means waiting alone will not help. `/v1` sends the
   same `Retry-After` on its `503 residency_refused`.
   Calls without an agent header share one wait per model, so one that comes
-  back after `Retry-After` is not made to wait again.
+  back after `Retry-After` is not made to wait again. The same rules share
+  out Basalt's session slots: an agent beyond the last slot waits its turn.
 * **Boot-time POST.** The daemon probes *itself* with [assay](https://github.com/bricelancasterwcp-sudo/assay)
   and attaches the resulting capability profile, so admission can be gated on a
   measured verdict rather than a promise.

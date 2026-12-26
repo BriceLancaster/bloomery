@@ -237,6 +237,15 @@ impl<S: Substrate> Pager<S> {
         // the plan asks for both.
         let shortfall = budget.map_or(0, |b| committed.saturating_sub(b));
         let to_free = demand.saturating_add(shortfall);
+        // An engine with all its slots taken has no room at any size. Asking
+        // for one byte more than is free makes every rule below do what it
+        // does for memory: evict by priority, take turns, or say when to
+        // come back.
+        let slots_full = self.engine_slots.filter(|n| residents.len() >= *n);
+        let to_free = match slots_full {
+            Some(_) => to_free.max(avail.saturating_add(1)),
+            None => to_free,
+        };
         let req = ResidencyRequest {
             id: id.to_string(),
             priority,
@@ -338,7 +347,14 @@ impl<S: Substrate> Pager<S> {
                     // suspended agents' KV images, among four other defects
                     // (docs/CARRIED-DEBT.md). Advising is safe exactly
                     // because it changes no state.
+                    //
+                    // `0` when every slot is taken by an agent this one may
+                    // not evict: then a smaller window does not help either.
+                    let no_slot = slots_full.is_some() && reclaimable == 0;
                     let max_placeable_tokens = budget.and_then(|_| {
+                        if no_slot {
+                            return Some(0);
+                        }
                         max_placeable_window(
                             avail.saturating_add(reclaimable).saturating_sub(shortfall),
                             weights_term,
@@ -352,6 +368,9 @@ impl<S: Substrate> Pager<S> {
                     // q8_0 context of this window — measured, or configured.
                     let max_placeable_tokens_q8_0 =
                         budget.and(q8_0_kv_per_token).and_then(|q8_kv_per_token| {
+                            if no_slot {
+                                return Some(0);
+                            }
                             max_placeable_window(
                                 avail.saturating_add(reclaimable).saturating_sub(shortfall),
                                 weights_term,
@@ -373,6 +392,10 @@ impl<S: Substrate> Pager<S> {
                         self.retry_after_ms(id, priority, &residents, to_free, avail, reclaimable);
                     let retry_note = match retry_after_ms {
                         Some(ms) => format!("; a retry can place it in {ms} ms"),
+                        None => String::new(),
+                    };
+                    let slot_note = match slots_full {
+                        Some(n) => format!("all {n} engine slots are in use; "),
                         None => String::new(),
                     };
                     let detail = match budget {
@@ -400,7 +423,7 @@ impl<S: Substrate> Pager<S> {
                         id,
                         u64::from(window_tokens),
                         window_tokens,
-                        format!("{detail}{retry_note}"),
+                        format!("{slot_note}{detail}{retry_note}"),
                     )?;
                     Err(PagerError::Refused {
                         needed,

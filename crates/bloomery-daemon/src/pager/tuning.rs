@@ -159,6 +159,19 @@ impl<S: Substrate> crate::pager::Pager<S> {
             .unwrap_or_default()
     }
 
+    /// What the engine itself can hold, whatever the card's memory allows:
+    /// `slots` contexts at once, each of up to `window` tokens. `None` is no
+    /// such limit, which is llama.cpp: it makes contexts until memory runs
+    /// out. Pager-wide, because one Basalt serves one model.
+    ///
+    /// Basalt takes both when it starts. Past either, it refuses to create a
+    /// session, and a client saw a 500 for a request that only had to wait
+    /// its turn (`paging::place`) or ask for less.
+    pub fn set_engine_limits(&mut self, slots: Option<u32>, window: Option<u32>) {
+        self.engine_slots = slots.map(|n| n as usize);
+        self.engine_window = window;
+    }
+
     /// Sets `model`'s declared KV-per-token override in bytes (spec §10
     /// addendum). A sibling setter to [`Pager::set_model_tuning`], same
     /// arity reasoning as [`Pager::set_model_envelope`].

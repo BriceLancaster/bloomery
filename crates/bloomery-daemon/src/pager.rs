@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bloomery_core::budget::{Budget, BudgetExhausted};
-use bloomery_core::geometry::{kv_bytes_per_token, usable_window, GeometryInput};
+use bloomery_core::geometry::{kv_bytes_per_token, usable_window, BoundBy, GeometryInput};
 use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
@@ -289,6 +289,9 @@ pub struct Pager<S: Substrate> {
     /// [`paging::try_time_share`] evicts the LRU resident anyway — see
     /// [`Pager::set_time_share_quantum_ms`].
     time_share_quantum_ms: u64,
+    /// See [`Pager::set_engine_limits`].
+    engine_slots: Option<usize>,
+    engine_window: Option<u32>,
     /// Timed priority (`pager::priority_hold`): `None` unless the operator
     /// configured `priority_hold_secs`, in which case priorities never lapse.
     priority_hold: Option<priority_hold::PriorityHold>,
@@ -395,6 +398,8 @@ impl<S: Substrate> Pager<S> {
             last_reload: HashMap::new(),
             clock: Box::new(move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)),
             time_share_quantum_ms: DEFAULT_TIME_SHARE_QUANTUM_MS,
+            engine_slots: None,
+            engine_window: None,
             priority_hold: None,
             waiting_since: HashMap::new(),
             anonymous_waits: HashMap::new(),
@@ -764,7 +769,7 @@ impl<S: Substrate> Pager<S> {
             }
             kv
         };
-        let (kv_per_token, training_ctx, weights_bytes, measured_ceiling) = {
+        let (kv_per_token, model_ctx, weights_bytes, measured_ceiling) = {
             let entry = self
                 .models
                 .get(model)
@@ -785,6 +790,9 @@ impl<S: Substrate> Pager<S> {
         };
         self.admit(model)?;
         let free_vram_bytes = self.probe_free_vram()?;
+        // An engine started with a smaller context than the model's refuses
+        // to create a larger one.
+        let training_ctx = self.engine_window.map_or(model_ctx, |w| w.min(model_ctx));
         // The per-context charge beyond KV (`ctx_overhead_mib` plus the
         // model's recurrent state, turn-5 spec §2) — or, once a context of
         // this model has been measured, the measurement (`pager::measured`).
@@ -806,13 +814,16 @@ impl<S: Substrate> Pager<S> {
             user_cap: window_cap,
             measured_ceiling,
         };
-        let window = match usable_window(&geometry) {
+        let mut window = match usable_window(&geometry) {
             w if w.tokens == 0 && other_weights_bytes > 0 => usable_window(&GeometryInput {
                 weights_bytes,
                 ..geometry
             }),
             w => w,
         };
+        if window.bound_by == BoundBy::TrainingCtx && training_ctx < model_ctx {
+            window.bound_by = BoundBy::EngineWindow;
+        }
 
         self.next_agent_seq += 1;
         let id = format!("a{}", self.next_agent_seq);
