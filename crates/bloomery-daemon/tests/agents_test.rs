@@ -224,3 +224,65 @@ fn agent_table_insert_get_remove_and_residents() {
     assert!(table.get("a1").is_none());
     assert!(table.residents().is_empty());
 }
+
+/// Every file in `dir`, by name.
+fn saved_files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Each suspend and resume used to leave its files behind for good, also
+/// after the agent was deleted.
+#[test]
+fn an_image_taken_back_leaves_no_file() {
+    let dir = std::env::temp_dir().join(format!("bloomery-img-taken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut st = ImageStore::new(&dir).unwrap();
+    for digest in ["same", "other"] {
+        st.put_ram("a1", "same", vec![1, 2, 3]);
+        st.put_tokens("a1", "same", Some(vec![7, 8]));
+        st.spill("a1").unwrap();
+        assert_eq!(saved_files(&dir), ["a1.same.kvimg", "a1.same.toklog"]);
+
+        let tokens = st.take_tokens("a1", digest);
+        assert_eq!(tokens.is_some(), digest == "same");
+        let image = st.take("a1", digest);
+        assert_eq!(matches!(image, ImageFetch::Nvme(_)), digest == "same");
+        assert_eq!(saved_files(&dir), [""; 0]);
+    }
+
+    // One cut short on disk is as useless, and as large.
+    st.put_ram("a1", "same", vec![1, 2, 3]);
+    st.spill("a1").unwrap();
+    std::fs::write(dir.join("a1.same.kvimg"), [1]).unwrap();
+    assert!(matches!(st.take("a1", "same"), ImageFetch::Corrupt));
+    assert_eq!(saved_files(&dir), [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_start_clears_what_an_earlier_daemon_left_and_never_a_running_ones() {
+    let dir = std::env::temp_dir().join(format!("bloomery-img-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut running = ImageStore::new(&dir).unwrap();
+    running.put_ram("a1", "d", vec![1, 2, 3]);
+    running.put_tokens("a1", "d", Some(vec![7]));
+    running.spill("a1").unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    let all = ["a1.d.kvimg", "a1.d.toklog", "notes.txt"];
+
+    // A second daemon started by mistake must not cost the first its agents.
+    let second = ImageStore::new(&dir).unwrap();
+    assert_eq!(saved_files(&dir), all);
+    drop(second);
+    assert_eq!(saved_files(&dir), all);
+
+    drop(running);
+    let _next = ImageStore::new(&dir).unwrap();
+    assert_eq!(saved_files(&dir), ["notes.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
