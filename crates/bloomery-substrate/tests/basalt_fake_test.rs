@@ -37,6 +37,10 @@ struct FakeState {
     /// Status and body for `/apply-template`; `None` is a server without it.
     template: Option<(u16, &'static str)>,
     last_template: Option<serde_json::Value>,
+    /// The geometry to report in place of the usual one.
+    geometry: Option<&'static str>,
+    /// The answer to `/props`; `None` is a server without it.
+    props: Option<&'static str>,
 }
 
 struct FakeBasalt {
@@ -144,8 +148,16 @@ fn route(
         return (200, "application/json", br#"{"loaded":true}"#.to_vec());
     }
     if method == "GET" && path.starts_with("/v1/native/geometry") {
+        if let Some(json) = state.lock().unwrap().geometry {
+            return (200, "application/json", json.as_bytes().to_vec());
+        }
         let json = r#"{"arch":"qwen4exp","training_ctx":1048576,"attention_layers":10,"gdn_layers":30,"kv_heads":2,"head_dim":256,"kv_format":"int8","kv_bytes_per_token":20480,"running_bytes":65863680,"weights_vram_bytes":1000,"weights_ram_bytes":2000}"#;
         return (200, "application/json", json.as_bytes().to_vec());
+    }
+    if method == "GET" && path == "/props" {
+        if let Some(props) = state.lock().unwrap().props {
+            return (200, "application/json", props.as_bytes().to_vec());
+        }
     }
     if method == "POST" && path == "/apply-template" {
         let mut st = state.lock().unwrap();
@@ -537,4 +549,30 @@ fn render_chat_defuses_control_tokens_inside_a_message() {
     for ordinary in ["f <| x", "a <|> b", "<|", "<||>", "é<|ü|>", "<|open"] {
         assert_eq!(render(ordinary), ordinary);
     }
+}
+
+/// Slots and window come from the geometry when Basalt says them there, and
+/// otherwise from `/props`, where today's Basalt has them.
+#[test]
+fn engine_limits_come_from_geometry_first_and_props_second() {
+    let limits = |geometry, props| {
+        let server = FakeBasalt::start();
+        {
+            let mut st = server.state.lock().unwrap();
+            st.geometry = geometry;
+            st.props = props;
+        }
+        let geo = substrate(&server)
+            .prepare(std::path::Path::new("/tmp/qwen4.basalt"), "qwen4")
+            .unwrap();
+        (geo.slots, geo.window)
+    };
+    const PROPS: &str = r#"{"total_slots":2,"default_generation_settings":{"n_ctx":65536}}"#;
+    const UNKNOWN: &str = r#"{"total_slots":0,"default_generation_settings":{"n_ctx":0}}"#;
+    const FULL: &str = r#"{"kv_bytes_per_token":1,"running_bytes":1,"slots":4,"window":8192}"#;
+    assert_eq!(limits(None, Some(PROPS)), (Some(2), Some(65_536)));
+    assert_eq!(limits(Some(FULL), Some(PROPS)), (Some(4), Some(8_192)));
+    // Nothing is made up about an engine this process did not start.
+    assert_eq!(limits(None, None), (None, None));
+    assert_eq!(limits(None, Some(UNKNOWN)), (None, None));
 }

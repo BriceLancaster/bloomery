@@ -83,6 +83,10 @@ pub enum BoundBy {
     UserCap,
     /// A previously measured ceiling (e.g. assay's `ceiling.max_verified`).
     MeasuredCeiling,
+    /// The largest context the engine was started with. Never produced by
+    /// [`usable_window`]: the pager passes the engine's limit in as the
+    /// training context, and names it afterwards.
+    EngineWindow,
 }
 
 /// The computed usable context window, along with which term bound it.

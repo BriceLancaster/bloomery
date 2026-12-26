@@ -711,6 +711,14 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager
         .apply_measured_geometry(name, geometry.kv_bytes_per_token, geometry.running_bytes)
         .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    if geometry.slots.is_none() || geometry.window.is_none() {
+        eprintln!(
+            "bloomery-daemon: warning: Basalt did not say how many sessions it keeps ({:?}) or \
+             how large one can be ({:?}); a request past either limit fails inside Basalt",
+            geometry.slots, geometry.window
+        );
+    }
+    pager.set_engine_limits(geometry.slots, geometry.window);
     pager
         .set_model_tuning(name, spec.n_gpu_layers(), weights_vram_bytes)
         .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
