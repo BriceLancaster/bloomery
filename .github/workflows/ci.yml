@@ -120,9 +120,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Ubuntu's rustup package cannot update itself, and fails when it tries.
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
           rustup default "$RUST_VERSION"
       - name: Clippy
         run: >
