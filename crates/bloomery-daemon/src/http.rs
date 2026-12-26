@@ -89,6 +89,8 @@ impl Drop for WaiterGuard<'_> {
 #[derive(Clone)]
 struct PassthroughRuntime {
     cfg: PassthroughConfig,
+    /// The port this daemon listens on.
+    port: u16,
     gate: Arc<Mutex<()>>,
 }
 
@@ -357,10 +359,6 @@ fn serve_inner<S: Substrate + Send + 'static>(
     http: HttpConfig,
 ) -> (u16, ServerHandle) {
     let http = Arc::new(http);
-    let passthrough = passthrough.map(|cfg| PassthroughRuntime {
-        cfg,
-        gate: Arc::new(Mutex::new(())),
-    });
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("bloomery-daemon: failed to bind 127.0.0.1:{port}: {e}"));
     let bound_port = server
@@ -368,6 +366,12 @@ fn serve_inner<S: Substrate + Send + 'static>(
         .to_ip()
         .unwrap_or_else(|| panic!("bloomery-daemon only binds TCP sockets"))
         .port();
+
+    let passthrough = passthrough.map(|cfg| PassthroughRuntime {
+        cfg,
+        port: bound_port,
+        gate: Arc::new(Mutex::new(())),
+    });
 
     let server = Arc::new(server);
     // One registry shared by every worker, exactly like `pager` — Task 5's
@@ -542,7 +546,9 @@ fn worker_loop<S: Substrate + Send + 'static>(
                             } else {
                                 None
                             };
-                            runtime.cfg.forward(request, &method, &path, &body);
+                            runtime
+                                .cfg
+                                .forward(request, runtime.port, &method, &path, &body);
                         });
                         continue;
                     }

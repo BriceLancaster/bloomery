@@ -90,19 +90,21 @@ impl PassthroughConfig {
                 .unwrap_or(false)
     }
 
-    pub fn forward(&self, request: Request, method: &str, path: &str, body: &str) {
+    /// `port` is the port `request` arrived on, which with the client's
+    /// address names its connection (see [`close_client_connection`]).
+    pub fn forward(&self, request: Request, port: u16, method: &str, path: &str, body: &str) {
         if is_read_path(path) {
             if let Err(err) = self.probe_upstream() {
                 eprintln!("bloomery-daemon: passthrough failed: {err}");
-                write_error(request, 502, &err);
+                write_error(request, port, 502, &err);
                 return;
             }
         } else if let Err(err) = self.wait_for_upstream() {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
-            write_error(request, 502, &err);
+            write_error(request, port, 502, &err);
             return;
         }
-        if let Err(err) = self.forward_inner(request, method, path, body) {
+        if let Err(err) = self.forward_inner(request, port, method, path, body) {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
         }
     }
@@ -117,6 +119,7 @@ impl PassthroughConfig {
     fn forward_inner(
         &self,
         request: Request,
+        arrived_on: u16,
         method: &str,
         path: &str,
         body: &str,
@@ -141,7 +144,7 @@ impl PassthroughConfig {
         let copied = copy_stream(&mut upstream, &mut writer);
         writer.flush().ok();
         drop(writer);
-        close_client_connection(client);
+        close_client_connection(client, arrived_on);
         let _ = upstream.shutdown(Shutdown::Both);
         copied
     }
@@ -220,7 +223,7 @@ fn restore_pending(lock_path: &std::path::Path) -> bool {
     bloomery_swap::restore_pending(lock_path)
 }
 
-fn write_error(request: Request, status: u16, detail: &str) {
+fn write_error(request: Request, port: u16, status: u16, detail: &str) {
     let body = serde_json::json!({
         "error": {
             "message": detail,
@@ -238,7 +241,7 @@ fn write_error(request: Request, status: u16, detail: &str) {
     let _ = writer.write_all(response.as_bytes());
     let _ = writer.flush();
     drop(writer);
-    close_client_connection(client);
+    close_client_connection(client, port);
 }
 
 /// tiny_http keeps an HTTP/1.1 connection open after `into_writer` unless the
@@ -246,7 +249,12 @@ fn write_error(request: Request, status: u16, detail: &str) {
 /// Content-Length and no chunking, so curl waits for EOF. Closing the client
 /// socket after the copied response lets every client finish, including
 /// HTTP/1.1 keep-alive.
-fn close_client_connection(client: Option<SocketAddr>) {
+///
+/// The connection is found by both of its ends. The client's address alone
+/// is not enough: the system gives the same local port to connections that
+/// go to different places, so it can also be the far end of some other
+/// connection of this process, whose client would lose its reply.
+fn close_client_connection(client: Option<SocketAddr>, port: u16) {
     let Some(peer) = client else {
         return;
     };
@@ -261,7 +269,9 @@ fn close_client_connection(client: Option<SocketAddr>) {
         else {
             continue;
         };
-        if fd_peer_addr(fd) == Some(peer) {
+        if fd_addr(fd, libc::getpeername) == Some(peer)
+            && fd_addr(fd, libc::getsockname).map(|a| a.port()) == Some(port)
+        {
             unsafe {
                 libc::shutdown(fd, libc::SHUT_RDWR);
             }
@@ -269,11 +279,16 @@ fn close_client_connection(client: Option<SocketAddr>) {
     }
 }
 
-fn fd_peer_addr(fd: i32) -> Option<SocketAddr> {
+/// `getpeername` or `getsockname`.
+type NameOf =
+    unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+
+/// The address of one end of `fd`, or `None` when it is not a TCP socket.
+fn fd_addr(fd: i32, name_of: NameOf) -> Option<SocketAddr> {
     unsafe {
         let mut storage: libc::sockaddr_storage = std::mem::zeroed();
         let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let rc = libc::getpeername(
+        let rc = name_of(
             fd,
             &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
             &mut len,
