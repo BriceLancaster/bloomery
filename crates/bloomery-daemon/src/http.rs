@@ -505,14 +505,16 @@ fn worker_loop<S: Substrate + Send + 'static>(
             .find(|h| h.field.equiv("X-Bloomery-Agent"))
             .map(|h| h.value.as_str().to_string());
         match read_request(&mut request) {
-            Ok((method, segments, body)) => {
+            Ok((method, mut segments, body)) => {
+                let is_probe = crate::post::take_probe_mark(&mut segments);
                 if let Err(refusal) = request_guard::check_content_type(&request, &body) {
                     respond_json(request, refusal.status(), &refusal.body(is_v1));
                     continue;
                 }
                 if let Some(runtime) = passthrough {
-                    let is_pagers = runtime.cfg.keeps_agents() && agent_header.is_some();
-                    if !is_pagers && runtime.cfg.should_forward(&method, &segments, &body) {
+                    let cfg = &runtime.cfg;
+                    let is_pagers = cfg.stays_native(agent_header.is_some(), is_probe, &body);
+                    if !is_pagers && cfg.should_forward(&method, &segments, &body) {
                         let path = format!("/{}", segments.join("/"));
                         let serialize_chat = runtime.cfg.is_chat_forward(&method, &segments, &body);
                         let runtime = runtime.clone();

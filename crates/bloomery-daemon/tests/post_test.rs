@@ -583,7 +583,8 @@ fn one_models_failure_does_not_stop_the_others() {
 /// OpenAI-compatible backend appends `/chat/completions` to whatever base
 /// URL it is given, and the first live boot smoke journaled a POST failure
 /// reading `HTTP 404 from http://127.0.0.1:8401/chat/completions` without
-/// it. Pinned separately so nobody "simplifies" it back out.
+/// it. `/probe` after it is how the daemon knows assay's requests from a
+/// client's. Pinned separately so nobody "simplifies" either back out.
 #[test]
 fn the_probe_url_points_at_the_v1_surface_not_the_root() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -595,8 +596,8 @@ fn the_probe_url_points_at_the_v1_surface_not_the_root() {
     let _ = runner.probe(9999, "qwen", &tier(), &PathBuf::from("/tmp/p.json"));
     let cmd = seen.lock().unwrap().clone();
     assert!(
-        cmd.contains("probe http://127.0.0.1:9999/v1 "),
-        "assay must be pointed at /v1, got: {cmd}"
+        cmd.contains("probe http://127.0.0.1:9999/v1/probe "),
+        "assay must be pointed at /v1/probe, got: {cmd}"
     );
 }
 

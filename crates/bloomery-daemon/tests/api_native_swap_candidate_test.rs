@@ -56,7 +56,7 @@ fn posting_a_candidate_answers_202_and_the_job_reaches_a_verdict() {
     let probes = fixture.probes.lock().unwrap();
     assert_eq!(probes.len(), 1, "one job probes exactly once: {probes:?}");
     assert!(
-        probes[0].contains(&format!("http://127.0.0.1:{}/v1", fixture.port)),
+        probes[0].contains(&format!("http://127.0.0.1:{}/v1/probe", fixture.port)),
         "the probe must target the bound port: {:?}",
         probes[0]
     );

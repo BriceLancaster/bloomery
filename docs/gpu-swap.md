@@ -237,7 +237,7 @@ engine while that ComfyUI still holds the GPU is refused.
 Passthrough keeps Basalt as an external OpenAI server. A daemon built with
 `--features basalt` can instead list a `.basalt` pack in `[models]`. Bloomery
 starts or attaches to Basalt, loads the pack, and pages agent KV through
-`/v1/native/sessions`. Boot-time assay still probes bloomery's own `/v1`.
+`/v1/native/sessions`. Boot-time assay still probes bloomery's own `/v1/probe`.
 
 ```toml
 [models.qwen4]
@@ -374,8 +374,10 @@ Each forwarded chat leaves one row in `journal/forwarded.jsonl` in the data
 directory: the model, the status, the token counts when Basalt gave them, how
 long it took, and what went wrong if anything did. It holds none of the text.
 
-The boot probe's tasks go where chats go, so the profile then records what
-Basalt does with them.
+The boot probe's chats stay in bloomery with either setting, because the probe
+measures how bloomery answers. Only its tool-calling tasks are forwarded, so the
+profile records what Basalt does with tools. The probe calls `/v1/probe`, which
+is how bloomery knows its requests.
 
 ## Hermes profile
 
