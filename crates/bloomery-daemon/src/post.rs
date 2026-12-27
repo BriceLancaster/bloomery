@@ -153,7 +153,7 @@ impl PostRunner {
     /// Runs exactly:
     ///
     /// ```text
-    /// {python} -m assay probe http://127.0.0.1:{port}/v1 --model {model} --quick \
+    /// {python} -m assay probe http://127.0.0.1:{port}/v1/probe --model {model} --quick \
     ///     --backend openai --json {out} --tier {tier.name} {--real-hardware | --emulated}
     /// ```
     ///
@@ -165,6 +165,10 @@ impl PostRunner {
     /// this daemon answers `404` — measured on the first live boot smoke,
     /// which journaled `Post{outcome: "failed: assay exited 4: … HTTP 404
     /// from http://127.0.0.1:8401/chat/completions"}`.
+    ///
+    /// **`/probe` is how the daemon knows assay's calls from a client's**
+    /// ([`take_probe_mark`]): assay sends no header of its own, but puts
+    /// whatever address it is given in front of its path.
     ///
     /// `--quick` because POST runs on every boot and must not cost minutes;
     /// `--backend openai` because this daemon's `/v1` shim *is* the endpoint
@@ -306,6 +310,23 @@ pub fn run_bounded_for_test(
     run_bounded(program, args, timeout)
 }
 
+/// The path segment after `v1` in the address assay is given.
+const PROBE_MARK: &str = "probe";
+
+/// Takes the probe's mark out of `segments`, so that the request is routed
+/// like any other `/v1` one, and says whether it was there.
+///
+/// The mark only decides where a chat is answered (see
+/// [`PassthroughConfig::stays_native`](crate::passthrough::PassthroughConfig::stays_native)),
+/// so a client that uses the address gains nothing.
+pub(crate) fn take_probe_mark(segments: &mut Vec<String>) -> bool {
+    let marked = segments.len() > 2 && segments[0] == "v1" && segments[1] == PROBE_MARK;
+    if marked {
+        segments.remove(1);
+    }
+    marked
+}
+
 /// The documented invocation, in one place. Split out so the argument list
 /// is a value a test can inspect rather than a side effect of spawning.
 fn argv(port: u16, model: &str, tier: &Tier, out: &Path) -> Vec<String> {
@@ -318,7 +339,7 @@ fn argv(port: u16, model: &str, tier: &Tier, out: &Path) -> Vec<String> {
         "-m",
         "assay",
         "probe",
-        &format!("http://127.0.0.1:{port}/v1"),
+        &format!("http://127.0.0.1:{port}/v1/{PROBE_MARK}"),
         "--model",
         model,
         "--quick",

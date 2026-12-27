@@ -258,3 +258,29 @@ fn chats_only_forwards_every_chat_without_an_agent_and_nothing_else() {
     assert!(!rows.contains("hi"), "{rows}");
     let _ = std::fs::remove_file(&journal);
 }
+
+/// With `chats_only` the boot probe's one-token chats reached Basalt, which
+/// spent the token on thinking and answered no text. The probe failed, and
+/// every new agent was refused as unprofiled (Dec 26, 2026).
+#[test]
+fn the_boot_probes_chats_stay_native_except_those_with_tools() {
+    for (tag, chats_only) in [("probe-chats", true), ("probe-tools", false)] {
+        let r = rig_with(tag, |cfg| {
+            cfg.chats_only = chats_only;
+            cfg.tools_only = !chats_only;
+        });
+        let probe = "/v1/probe/chat/completions";
+        let (status, reply) = http(r.port, "POST", probe, "", &chat(HI, r#","max_tokens":1"#));
+        assert_eq!(status, 200, "{tag}: {reply}");
+        assert!(!reply.contains("basalt"), "{tag}: {reply}");
+        assert_eq!(*r.seen.lock().unwrap(), [], "{tag}");
+
+        // Native `/v1` refuses tools, so the profile says what Basalt does.
+        let tools = chat(HI, &format!(",{TOOLS}"));
+        let got = http(r.port, "POST", probe, "", &tools);
+        assert_eq!(got, (200, UPSTREAM.to_string()), "{tag}");
+        let seen = r.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("/v1/chat/completions".to_string(), tools)], "{tag}");
+        r.handle.shutdown();
+    }
+}

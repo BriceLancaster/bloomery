@@ -96,10 +96,19 @@ impl PassthroughConfig {
         }
     }
 
-    /// Whether a request that names an agent is the pager's, whatever it
-    /// asks. Basalt would answer without the agent's conversation or budget.
-    pub fn keeps_agents(&self) -> bool {
-        self.tools_only || self.chats_only
+    /// Whether a request is the pager's, whatever [`should_forward`] says.
+    ///
+    /// - One that names an agent: Basalt would answer without the agent's
+    ///   conversation or budget.
+    /// - One of the boot probe's own chats: it measures how this daemon
+    ///   answers, and some of them allow a single token, which a model that
+    ///   Basalt lets think spends on thinking. Only those with tools go on,
+    ///   since native `/v1` refuses them.
+    ///
+    /// [`should_forward`]: PassthroughConfig::should_forward
+    pub fn stays_native(&self, names_agent: bool, is_probe: bool, body: &str) -> bool {
+        (names_agent && (self.tools_only || self.chats_only))
+            || (is_probe && !crate::api_v1::needs_tools(body))
     }
 
     /// Chat forwards wait for a swap and share one upstream slot. Basalt
