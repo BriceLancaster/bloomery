@@ -366,7 +366,10 @@ are still refused.
 
 To send Basalt every chat for `model` that names no agent, write
 `chats_only = true` in place of `tools_only = true`. Those chats then stream,
-stop when the client stops, and use everything Basalt offers. They leave the
+stop when the client stops, and use everything Basalt offers. A chat without
+tools is sent with thinking off, as bloomery answers it natively, unless it says
+what it wants (`enable_thinking`, `reasoning_effort` and the like). A chat with
+tools is sent as it came, so Basalt lets the model think. All of them leave the
 pager's token budgets, and an agent named in the header works as before. To
 undo it, put `tools_only = true` back and restart the daemon.
 

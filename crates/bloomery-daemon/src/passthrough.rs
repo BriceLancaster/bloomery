@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tiny_http::Request;
 
 mod summary;
+mod thinking;
 
 use self::summary::ChatSummary;
 
@@ -33,7 +34,8 @@ pub struct PassthroughConfig {
     #[serde(default)]
     pub tools_only: bool,
     /// Forward every chat that names no agent, and keep every other request
-    /// native. Covers what `tools_only` does.
+    /// native. Covers what `tools_only` does. A chat without tools goes with
+    /// thinking off unless it says otherwise.
     #[serde(default)]
     pub chats_only: bool,
     /// Where forwarded chats leave their row. The daemon sets it; without
@@ -126,13 +128,18 @@ impl PassthroughConfig {
     /// address names its connection (see [`close_client_connection`]).
     pub fn forward(&self, request: Request, port: u16, method: &str, path: &str, body: &str) {
         let mut summary = ChatSummary::new(request_model(body).unwrap_or_default());
+        let body = if self.chats_only {
+            thinking::off_unless_asked(body)
+        } else {
+            body.into()
+        };
         let reachable = if is_read_path(path) {
             self.probe_upstream()
         } else {
             self.wait_for_upstream()
         };
         let done = match reachable {
-            Ok(()) => self.forward_inner(request, port, method, path, body, &mut summary),
+            Ok(()) => self.forward_inner(request, port, method, path, &body, &mut summary),
             Err(err) => {
                 write_error(request, port, 502, &err);
                 Err(err)
