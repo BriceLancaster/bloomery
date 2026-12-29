@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use serde_json::json;
 
-use bloomery_substrate::{KvCacheType, Substrate};
+use bloomery_substrate::{InferOptions, KvCacheType, StopFlag, Substrate};
 
 use crate::pager::Pager;
 
@@ -73,7 +73,12 @@ pub(super) fn create_agent<S: Substrate>(pager: &Mutex<Pager<S>>, body: &str) ->
     }
 }
 
-pub(super) fn infer<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str, body: &str) -> ApiResult {
+pub(super) fn infer<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    id: &str,
+    body: &str,
+    client: &StopFlag,
+) -> ApiResult {
     let req: InferReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return bad_request(e),
@@ -84,7 +89,8 @@ pub(super) fn infer<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str, body: &str)
     };
     // Protocol §11: the native `/agents/{id}/infer` surface is POST-related
     // and untouched by envelope-v3 — always `stop: None`.
-    match p.infer(id, &req.prompt, req.max_tokens, None) {
+    let opts = InferOptions::new(req.max_tokens).with_stop_flag(client);
+    match p.infer_with(id, &req.prompt, opts) {
         Ok(reply) => (
             200,
             Some(json!({

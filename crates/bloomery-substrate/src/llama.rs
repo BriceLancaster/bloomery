@@ -31,7 +31,7 @@
 //! safe `state_seq_get`/`state_seq_set` pair cannot be used across a
 //! `Vec<u8>`-shaped trait boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
@@ -52,7 +52,7 @@ use llama_cpp_2::{
 use crate::infer::TextPieces;
 use crate::{
     CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
-    STATE_SIZE_MISMATCH,
+    SESSION_GONE, STATE_SIZE_MISMATCH,
 };
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
@@ -97,6 +97,10 @@ pub struct LlamaSubstrate {
     /// image nobody has adopted a log for yet). See
     /// [`Substrate::context_tokens`].
     ctx_tokens: HashMap<CtxHandle, Vec<LlamaToken>>,
+    /// Contexts whose cache was emptied because an unfinished turn could not
+    /// be taken out of it. `ctx_tokens` has what each held, and it is read
+    /// again before the next use.
+    unread: HashSet<CtxHandle>,
     /// Each loaded model's control tokens, as text — read once at load. See
     /// [`Substrate::control_tokens`].
     control_tokens: HashMap<ModelHandle, Vec<String>>,
@@ -132,6 +136,7 @@ impl LlamaSubstrate {
             ctx_owner: HashMap::new(),
             ctx_device_bytes: HashMap::new(),
             ctx_tokens: HashMap::new(),
+            unread: HashSet::new(),
             control_tokens: HashMap::new(),
             user_defined_tokens: HashMap::new(),
             next_handle: 0,
@@ -152,6 +157,40 @@ impl LlamaSubstrate {
         self.models
             .get_mut(&m)
             .ok_or_else(|| SubstrateError::Context(format!("context {c} outlived its model {m}")))
+    }
+
+    /// Empties `c`'s cache, which holds the start of a turn that cannot be
+    /// taken out. What it held before is read again when `c` is next used,
+    /// and not now: whoever stopped a reply wants the GPU back at once.
+    fn start_over(&mut self, c: CtxHandle, why: SubstrateError, stuck: &str) -> SubstrateError {
+        let cleared = self.ctx_arena(c).and_then(|arena| {
+            arena.with_dependent_mut(|_, contexts| {
+                contexts
+                    .get_mut(&c)
+                    .map(|ctx| ctx.clear_kv_cache())
+                    .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))
+            })
+        });
+        if let Err(e) = cleared {
+            return e;
+        }
+        if self.ctx_tokens.contains_key(&c) {
+            self.unread.insert(c);
+            return why;
+        }
+        // Restored from an image without a token log: nobody can say what
+        // was in it.
+        SubstrateError::Infer(format!("{SESSION_GONE}: {why:?}, and {stuck}"))
+    }
+
+    /// Puts back what [`Self::start_over`] emptied.
+    fn read_again(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
+        if self.unread.contains(&c) {
+            let tokens = self.context_tokens(c).unwrap_or_default();
+            self.prefill_tokens(c, &tokens)?;
+            self.unread.remove(&c);
+        }
+        Ok(())
     }
 }
 
@@ -194,6 +233,7 @@ impl Substrate for LlamaSubstrate {
             self.ctx_owner.remove(&c);
             self.ctx_device_bytes.remove(&c);
             self.ctx_tokens.remove(&c);
+            self.unread.remove(&c);
         }
         self.control_tokens.remove(&m);
         self.user_defined_tokens.remove(&m);
@@ -318,6 +358,7 @@ impl Substrate for LlamaSubstrate {
         let removed = arena.with_dependent_mut(|_, contexts| contexts.remove(&c));
         self.ctx_device_bytes.remove(&c);
         self.ctx_tokens.remove(&c);
+        self.unread.remove(&c);
         if removed.is_none() {
             return Err(SubstrateError::Context(format!(
                 "context {c} was indexed but absent from its model arena"
@@ -347,7 +388,8 @@ impl Substrate for LlamaSubstrate {
     /// running straight into the next user turn.
     ///
     /// On failure the KV cache is rolled back to where this call found it, so
-    /// a failed `infer` leaves the context exactly as usable as before.
+    /// a failed `infer` leaves the context exactly as usable as before. A
+    /// model with a running state cannot go back; see [`Self::start_over`].
     ///
     /// `stop` (protocol §11, envelope-v3): when `Some`, generation also
     /// terminates the instant the accumulated completion contains it — see
@@ -360,13 +402,22 @@ impl Substrate for LlamaSubstrate {
         mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let started = Instant::now();
+        self.read_again(c)?;
         let arena = self.ctx_arena(c)?;
         let generated = arena.with_dependent_mut(|model, contexts| {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            generate(model, ctx, prompt, &mut opts)
+            Ok(generate(model, ctx, prompt, &mut opts))
         })?;
+        let generated = match generated {
+            Ok(generated) => generated,
+            Err(Failure { why, stuck: None }) => return Err(why),
+            Err(Failure {
+                why,
+                stuck: Some(stuck),
+            }) => return Err(self.start_over(c, why, &stuck)),
+        };
         // Only a successful turn reaches here, and a failed one was rolled
         // back, so the log grows exactly when the cache does.
         if let Some(log) = self.ctx_tokens.get_mut(&c) {
@@ -392,6 +443,7 @@ impl Substrate for LlamaSubstrate {
     /// an opaque `SeqState` with no byte accessor, and this trait's image is a
     /// `Vec<u8>` the pager must be able to spill to RAM and NVMe.)
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
+        self.read_again(c)?;
         let arena = self.ctx_arena(c)?;
         arena.with_dependent_mut(|_, contexts| {
             let ctx = contexts
@@ -447,6 +499,7 @@ impl Substrate for LlamaSubstrate {
         // a restored image holds tokens only `adopt_tokens` can tell us, and
         // a failed one holds a partial sequence nobody can.
         self.ctx_tokens.remove(&c);
+        self.unread.remove(&c);
         if bytes.is_empty() {
             return Err(SubstrateError::State(format!(
                 "state seq {STATE_SIZE_MISMATCH} on load: image is empty"
@@ -546,12 +599,14 @@ impl Substrate for LlamaSubstrate {
                     if let Err(e) = batch.add(LlamaToken(token), at, &[SEQ_ID], false) {
                         let failure =
                             SubstrateError::Infer(format!("re-prefill batch add at {at}: {e}"));
-                        return Err(roll_back(ctx, 0, failure));
+                        ctx.clear_kv_cache();
+                        return Err(failure);
                     }
                 }
                 if let Err(e) = ctx.decode(&mut batch) {
                     let failure = SubstrateError::Infer(format!("re-prefill decode: {e}"));
-                    return Err(roll_back(ctx, 0, failure));
+                    ctx.clear_kv_cache();
+                    return Err(failure);
                 }
                 offset = end;
             }
@@ -609,38 +664,36 @@ fn generate(
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
     opts: &mut InferOptions<'_>,
-) -> Result<Generated, SubstrateError> {
+) -> Result<Generated, Failure> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
     match generate_from(model, ctx, prompt, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
-        Err(failure) if wrote_cache => Err(roll_back(ctx, entry_pos, failure)),
-        Err(failure) => Err(failure),
+        Err(why) => {
+            let stuck = wrote_cache.then(|| roll_back(ctx, entry_pos)).flatten();
+            Err(Failure { why, stuck })
+        }
     }
 }
 
-/// Drop every cell at or after `entry_pos`, returning the error to report.
+/// A turn that did not finish.
+struct Failure {
+    why: SubstrateError,
+    /// Set when its start is still in the cache, with the reason.
+    stuck: Option<String>,
+}
+
+/// Drop every cell at or after `entry_pos`. Returns why not, if it cannot.
 ///
-/// A rollback that itself fails is worse than the original failure — the
-/// context is then holding a partial turn with no way to remove it — so it is
-/// reported as a `State` error naming both failures, telling the pager to
-/// destroy the context rather than reuse it.
-fn roll_back(
-    ctx: &mut LlamaContext<'_>,
-    entry_pos: i32,
-    failure: SubstrateError,
-) -> SubstrateError {
+/// A model with a running state (the hybrid ones) keeps only its newest, so
+/// llama.cpp refuses to go back in the middle of a sequence.
+fn roll_back(ctx: &mut LlamaContext<'_>, entry_pos: i32) -> Option<String> {
     let from = u32::try_from(entry_pos).unwrap_or(0);
-    match ctx.kv_cache_seq_rm(SEQ_ID, Some(from), None) {
-        Ok(()) => failure,
-        Err(rollback_failure) => SubstrateError::State(format!(
-            "inference failed ({failure:?}) and the KV rollback of sequence {SEQ_ID} from \
-             position {from} also failed ({rollback_failure}) — the context holds a partial \
-             turn and must be destroyed, not reused"
-        )),
-    }
+    ctx.kv_cache_seq_rm(SEQ_ID, Some(from), None)
+        .err()
+        .map(|e| format!("the KV rollback from position {from} failed: {e}"))
 }
 
 /// The body of [`generate`], starting from a known cache position.

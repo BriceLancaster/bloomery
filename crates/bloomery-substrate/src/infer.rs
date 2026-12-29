@@ -56,6 +56,11 @@ impl<'a> InferOptions<'a> {
         self
     }
 
+    pub fn with_stop_flag(mut self, flag: &'a StopFlag) -> Self {
+        self.stop_flag = Some(flag);
+        self
+    }
+
     /// Whether the reply is no longer wanted.
     pub fn is_stopped(&self) -> bool {
         self.stop_flag.is_some_and(StopFlag::is_stopped)

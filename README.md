@@ -350,6 +350,11 @@ Limits after Phase 2a, all known and none hidden:
   longer fitting is rebuilt by re-prefilling those tokens instead of starting
   the agent cold, journaled as a `Degraded` that says so. Across a restart the
   log does not help yet, because agents themselves do not survive one.
+* **A client that leaves ends its work.** When the connection of a chat or an
+  `infer` closes, the reply stops within a moment, its turn is undone and no
+  budget is charged. One that was still waiting never starts. Every other
+  route runs to its end. A Basalt that does not stream native replies
+  finishes the reply it has started, and that turn stays.
 * **Localhost only.** It binds `127.0.0.1` and nothing else. A client that
   stops in the middle of a request loses its connection: after 30 s inside a
   body, after 120 s inside the head or between two requests. At most 128
@@ -592,7 +597,7 @@ conversation_cache_mib = 0
 ple_io = "direct"                  # `--ple-io direct`: keep the n-gram table off RAM
 max_running = 1                    # `--max-running 1`
 extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
-reply_timeout_secs = 900           # longest one agent reply may take
+reply_timeout_secs = 900           # longest an agent reply may show no sign of life
 
 [gpu_swap]
 lock_path = "/tmp/bloomery-swap.lock"

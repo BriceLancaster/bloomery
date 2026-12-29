@@ -6,6 +6,7 @@
 //! and [`FakeSubstrate::ctx_history`] (per-context conversation state).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use crate::{
     ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
@@ -49,6 +50,8 @@ pub struct FakeSubstrate {
     /// to pin that the `/v1` surface always records `None` (protocol §11:
     /// "the `/v1` chat surface is untouched").
     infer_stops: Vec<Option<String>>,
+    /// See [`FakeSubstrate::set_word_takes`].
+    word_takes: Duration,
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
@@ -97,6 +100,7 @@ impl FakeSubstrate {
             next_ctx_handle: 0,
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
+            word_takes: Duration::ZERO,
             chat_template: Ok(None),
             next_ctx_device_bytes: None,
             ctx_device_bytes: HashMap::new(),
@@ -218,6 +222,11 @@ impl FakeSubstrate {
     /// model.
     pub fn set_user_defined_tokens(&mut self, tokens: Vec<String>) {
         self.user_defined_tokens = tokens;
+    }
+
+    /// Makes a reply take `takes` for each of its words.
+    pub fn set_word_takes(&mut self, takes: Duration) {
+        self.word_takes = takes;
     }
 
     /// Drops every reply still scripted, so a test can replace a fixture's
@@ -390,6 +399,7 @@ impl Substrate for FakeSubstrate {
                 return Err(SubstrateError::Stopped);
             }
             opts.say(word);
+            std::thread::sleep(self.word_takes);
         }
         if opts.is_stopped() {
             return Err(SubstrateError::Stopped);

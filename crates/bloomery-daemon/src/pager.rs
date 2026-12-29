@@ -988,6 +988,11 @@ impl<S: Substrate> Pager<S> {
         prompt: &str,
         opts: InferOptions<'_>,
     ) -> Result<VerifiedReply, PagerError> {
+        // Before anything is paged in or out for a reply nobody waits for,
+        // and before a refusal that is given only once.
+        if opts.is_stopped() {
+            return Err(PagerError::Stopped);
+        }
         self.refuse_lost_memory(id)?;
         let InferOptions {
             max_tokens,

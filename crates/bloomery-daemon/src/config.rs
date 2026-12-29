@@ -476,7 +476,8 @@ pub struct BasaltDaemonConfig {
     /// Extra flags appended to the spawned `basalt serve` command.
     #[serde(default)]
     pub extra_args: Vec<String>,
-    /// How long one agent reply may take before the request fails.
+    /// How long Basalt may show no sign of life in an agent's reply before
+    /// the request fails.
     #[serde(default = "default_basalt_reply_timeout_secs")]
     pub reply_timeout_secs: u64,
 }

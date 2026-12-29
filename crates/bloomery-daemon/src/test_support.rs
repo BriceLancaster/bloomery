@@ -274,7 +274,14 @@ pub fn dispatch_v1_fake(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let result = crate::api_v1::dispatch(pager, method, &segments, body, agent_header);
+    let result = crate::api_v1::dispatch(
+        pager,
+        method,
+        &segments,
+        body,
+        agent_header,
+        &bloomery_substrate::StopFlag::new(),
+    );
     let body = match result.body {
         crate::api_v1::V1Body::Json(v) => v.to_string(),
         crate::api_v1::V1Body::Sse(s) => s,

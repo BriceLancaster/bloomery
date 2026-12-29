@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod owner;
+mod reply;
 
 /// How the substrate reaches Basalt.
 #[derive(Debug, Clone)]
@@ -43,8 +44,8 @@ pub struct BasaltConfig {
     pub max_context: u32,
     pub conversation_cache_mib: u64,
     pub ready_wait: Duration,
-    /// How long one reply, save or load may take. Basalt answers a native
-    /// reply whole, so this bounds the longest reply an agent can get.
+    /// How long a reply, save or load may show no sign of life. A Basalt
+    /// that answers a reply whole gives none until it is finished.
     pub reply_wait: Duration,
     /// Name sent to `/v1/native/geometry` and session create. Empty uses the pack stem.
     pub model: String,
@@ -123,13 +124,6 @@ struct PropsSettings {
 #[derive(Debug, Deserialize)]
 struct SessionCreated {
     session_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct InferReply {
-    text: String,
-    prompt_tokens: Option<u32>,
-    completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -577,9 +571,8 @@ impl Substrate for BasaltSubstrate {
         )
     }
 
-    /// Basalt answers a native reply whole and does not end one it has
-    /// started, so the text comes in one piece and the flag counts only
-    /// before the request goes out.
+    /// Asks Basalt to stream. One that cannot answers whole, and then the
+    /// text comes in one piece and a flag set meanwhile ends nothing.
     fn infer_with(
         &mut self,
         c: CtxHandle,
@@ -594,30 +587,13 @@ impl Substrate for BasaltSubstrate {
         let mut payload = json!({
             "prompt": prompt,
             "max_tokens": opts.max_tokens,
-            "temperature": 0
+            "temperature": 0,
+            "stream": true
         });
         if let Some(stop) = opts.stop {
             payload["stop"] = json!(stop);
         }
-        let (status, body) = self
-            .session_call(
-                "POST",
-                &slot.session_id,
-                "/infer",
-                Some(payload.to_string().as_bytes()),
-                Some("application/json"),
-            )
-            .map_err(|fault| match fault {
-                SessionFault::Gone(e) => SubstrateError::Infer(format!("{SESSION_GONE}: {e}")),
-                SessionFault::Io(e) => SubstrateError::Infer(e),
-            })?;
-        let text = String::from_utf8_lossy(&body);
-        if status != 200 {
-            return Err(infer_error(status, &text));
-        }
-        let reply: InferReply = serde_json::from_str(&text)
-            .map_err(|e| SubstrateError::Infer(format!("infer JSON: {e}")))?;
-        opts.say(&reply.text);
+        let reply = self.read_reply(&slot.session_id, &payload, &mut opts)?;
         Ok(Reply {
             text: reply.text,
             prompt_tokens: reply.prompt_tokens,
@@ -835,12 +811,40 @@ fn http_bytes(
     content_type: Option<&str>,
     wait: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = http_open(method, origin, path, body, content_type)?;
+    stream.set_read_timeout(Some(wait)).ok();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| {
+        if timed_out(&e) {
+            no_answer(wait)
+        } else {
+            format!("read response: {e}")
+        }
+    })?;
+    split_http(&raw)
+}
+
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn no_answer(wait: Duration) -> String {
+    format!("no answer from Basalt within {} seconds", wait.as_secs())
+}
+
+/// Sends a request and leaves the answer to be read.
+fn http_open(
+    method: &str,
+    origin: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+) -> Result<TcpStream, String> {
     let (host, port) = parse_origin(origin)?;
     let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|e| match e.kind() {
         ErrorKind::ConnectionRefused => format!("connect {host}:{port}: {NOT_LISTENING}"),
         _ => format!("connect {host}:{port}: {e}"),
     })?;
-    stream.set_read_timeout(Some(wait)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let payload = body.unwrap_or(&[]);
     let mut req = format!(
@@ -859,14 +863,7 @@ fn http_bytes(
             .write_all(payload)
             .map_err(|e| format!("write body: {e}"))?;
     }
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| match e.kind() {
-        ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-            format!("no answer from Basalt within {} seconds", wait.as_secs())
-        }
-        _ => format!("read response: {e}"),
-    })?;
-    split_http(&raw)
+    Ok(stream)
 }
 
 fn split_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {

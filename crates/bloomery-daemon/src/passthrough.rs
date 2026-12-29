@@ -7,10 +7,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
 use axum::http::{header, HeaderValue, Request};
 use axum::response::Response;
-use http_body_util::channel::Channel;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
@@ -18,6 +16,8 @@ use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
+use crate::http::stream::{self, ClientLeft};
 
 mod summary;
 mod thinking;
@@ -133,10 +133,11 @@ impl PassthroughConfig {
     }
 
     /// Asks Basalt and sends its answer on through `answer`, then reads it
-    /// to its end.
+    /// to its end. When the client leaves, the connection to Basalt is
+    /// closed, and Basalt stops.
     pub(crate) async fn forward(
         &self,
-        answer: oneshot::Sender<Response>,
+        mut answer: oneshot::Sender<Response>,
         method: &str,
         path: &str,
         body: &str,
@@ -147,14 +148,17 @@ impl PassthroughConfig {
         } else {
             body.into()
         };
-        let reachable = if is_read_path(path) {
-            self.probe_upstream().await
-        } else {
-            self.wait_for_upstream().await
+        let ask = async {
+            if is_read_path(path) {
+                self.probe_upstream().await?;
+            } else {
+                self.wait_for_upstream().await?;
+            }
+            self.ask(method, path, &body).await
         };
-        let asked = match reachable {
-            Ok(()) => self.ask(method, path, &body).await,
-            Err(err) => Err(err),
+        let asked = tokio::select! {
+            asked = ask => asked,
+            () = answer.closed() => Err(CLIENT_LEFT.to_string()),
         };
         let done = match asked {
             Ok((response, _upstream)) => {
@@ -248,11 +252,14 @@ impl PassthroughConfig {
         head.headers
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
         head.version = axum::http::Version::HTTP_11;
-        let (mut client, body) = Channel::<Bytes, std::io::Error>::new(1);
-        let _ = answer.send(Response::from_parts(head, Body::new(body)));
+        let (client, body) = stream::body();
+        let _ = answer.send(Response::from_parts(head, body));
         while !end.reached() {
-            let frame = timeout(self.patience(), upstream.frame())
-                .await
+            let frame = tokio::select! {
+                frame = timeout(self.patience(), upstream.frame()) => frame,
+                () = client.closed() => return Err(CLIENT_LEFT.to_string()),
+            };
+            let frame = frame
                 .map_err(|_| "timed out".to_string())
                 .and_then(|frame| frame.transpose().map_err(|e| e.to_string()));
             let data = match frame {
@@ -260,20 +267,16 @@ impl PassthroughConfig {
                 Ok(Some(frame)) => frame.into_data().unwrap_or_default(),
                 Err(e) => {
                     let e = format!("read upstream: {e}");
-                    // Cut off, so the client can tell it from a whole answer.
-                    // That drops what is not written yet, so the pieces
-                    // before it get a moment to go out.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    client.abort(std::io::Error::other(e.clone()));
+                    client.break_off(&e).await;
                     return Err(e);
                 }
             };
             summary.see(&data);
             end.see(&data);
             client
-                .send_data(data)
+                .send(data)
                 .await
-                .map_err(|_| "write client: it left".to_string())?;
+                .map_err(|ClientLeft| CLIENT_LEFT.to_string())?;
         }
         Ok(())
     }
@@ -302,6 +305,8 @@ impl PassthroughConfig {
         }
     }
 }
+
+const CLIENT_LEFT: &str = "the client left";
 
 /// The connection to Basalt. Dropped, it hangs up, and Basalt stops.
 struct Upstream(tokio::task::JoinHandle<()>);

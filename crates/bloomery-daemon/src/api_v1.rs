@@ -52,7 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use bloomery_substrate::{ChatTurn, Substrate};
+use bloomery_substrate::{ChatTurn, InferOptions, StopFlag, Substrate};
 
 use crate::api_native::lock_pager;
 use crate::chat_stops;
@@ -302,11 +302,14 @@ pub(crate) fn dispatch<S: Substrate>(
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
+    client: &StopFlag,
 ) -> V1Result {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("GET", ["v1", "models"]) => models(pager),
-        ("POST", ["v1", "chat", "completions"]) => chat_completions(pager, body, agent_header),
+        ("POST", ["v1", "chat", "completions"]) => {
+            chat_completions(pager, body, agent_header, client)
+        }
         _ => V1Result::json(
             404,
             error_envelope(
@@ -377,6 +380,7 @@ fn chat_completions<S: Substrate>(
     pager: &Mutex<Pager<S>>,
     body: &str,
     agent_header: Option<&str>,
+    client: &StopFlag,
 ) -> V1Result {
     let req: ChatCompletionReq = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -417,6 +421,12 @@ fn chat_completions<S: Substrate>(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // Its turn came after the client had left: no agent is made for it, and
+    // none is moved out of the way.
+    if client.is_stopped() {
+        let (status, value) = map_error(&PagerError::Stopped, None);
+        return V1Result::json(status, value);
+    }
 
     // Ephemeral agents only: a header-named agent must already exist —
     // this shim never mints its own id namespace on top of the pager's
@@ -482,18 +492,17 @@ fn chat_completions<S: Substrate>(
     let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
         Some(prompt) => {
             template = Template::Model;
-            p.infer(&agent_id, &prompt, max_tokens, None)
+            let opts = InferOptions::new(max_tokens).with_stop_flag(client);
+            p.infer_with(&agent_id, &prompt, opts)
         }
         // The fallback prompt is built here, so its message text is
         // defused here: the substrate tokenizes control tokens in it, and a
         // message must not be able to open a turn of its own.
         None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
-            p.infer(
-                &agent_id,
-                &fallback_prompt(&turns, &vocab),
-                max_tokens,
-                Some(chat_stops::DEFAULT_CHAT_STOP),
-            )
+            let opts = InferOptions::new(max_tokens)
+                .with_stop(Some(chat_stops::DEFAULT_CHAT_STOP))
+                .with_stop_flag(client);
+            p.infer_with(&agent_id, &fallback_prompt(&turns, &vocab), opts)
         }),
     });
 

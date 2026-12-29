@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde_json::{json, Value};
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{StopFlag, Substrate};
 
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, PagerError, StatusBoard};
@@ -75,6 +75,10 @@ pub(crate) type ApiResult = (u16, Option<Value>);
 /// `board` is the pager's [`StatusBoard`], taken once at startup, so
 /// `/status` can answer while inference holds the pager's lock. `None` makes
 /// `/status` wait for the lock, as it always used to.
+///
+/// `client` is set once the client has left, which ends an `infer`. The other
+/// routes run to their end.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     pager: &Arc<Mutex<Pager<S>>>,
     board: Option<&StatusBoard>,
@@ -83,11 +87,12 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     method: &str,
     segments: &[String],
     body: &str,
+    client: &StopFlag,
 ) -> ApiResult {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("POST", ["agents"]) => create_agent(pager, body),
-        ("POST", ["agents", id, "infer"]) => infer(pager, id, body),
+        ("POST", ["agents", id, "infer"]) => infer(pager, id, body, client),
         ("POST", ["agents", id, "suspend"]) => suspend(pager, id),
         ("POST", ["agents", id, "resume"]) => resume(pager, id),
         ("DELETE", ["agents", id]) => delete_agent(pager, id),

@@ -38,6 +38,7 @@ fn live_infer_reports_stats_and_state_round_trips() {
     );
     let img = s.save_state(c).unwrap();
     assert!(!img.is_empty());
+    let log = s.context_tokens(c).unwrap();
     s.destroy_context(c).unwrap();
     let c2 = s.create_context(m, 2048).unwrap();
     s.load_state(c2, &img).unwrap();
@@ -45,9 +46,11 @@ fn live_infer_reports_stats_and_state_round_trips() {
     assert!(r2.completion_tokens.unwrap() > 0);
 
     // A reply ended early is undone, so asking again gives the same reply,
-    // and its pieces join to the text.
+    // and its pieces join to the text. A model with a running state cannot
+    // go back, and reads its token log again instead.
     let c3 = s.create_context(m, 2048).unwrap();
     s.load_state(c3, &img).unwrap();
+    s.adopt_tokens(c3, &log).unwrap();
     let flag = StopFlag::new();
     let mut hear = |_: &str| flag.stop();
     let mut opts = InferOptions::new(8);
@@ -58,6 +61,8 @@ fn live_infer_reports_stats_and_state_round_trips() {
         matches!(stopped, Err(SubstrateError::Stopped)),
         "{stopped:?}"
     );
+    assert_eq!(s.context_tokens(c3).unwrap(), log);
+    assert_eq!(s.save_state(c3).unwrap().len(), img.len());
     let mut heard = String::new();
     let mut hear = |t: &str| heard.push_str(t);
     let mut opts = InferOptions::new(8);

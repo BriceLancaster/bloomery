@@ -24,9 +24,10 @@ use axum::response::Response;
 use axum::Router;
 use tokio::sync::{oneshot, watch, Semaphore};
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{StopFlag, Substrate};
 
 mod listen;
+pub(crate) mod stream;
 
 use self::listen::{listen, read_body, BodyError, Place, LIMITS};
 use crate::api_memory;
@@ -457,7 +458,8 @@ fn run<S: Substrate + Send + 'static>(
 /// One request: check it, then hand it to whoever answers it.
 ///
 /// Once it is handed on it runs to its end, also when the client leaves:
-/// the job owns itself, and only the answer waits here.
+/// the job owns itself, and only the answer waits here. What a client that
+/// left stops is inference, through [`Leaving`].
 async fn answer<S: Substrate + Send + 'static>(
     State(app): State<Arc<App<S>>>,
     request: Request,
@@ -505,11 +507,14 @@ async fn answer<S: Substrate + Send + 'static>(
                 .is_chat_forward(&method, &segments, &body)
                 .then(|| Arc::clone(gate));
             let cfg = cfg.clone();
-            let (send, answer) = oneshot::channel();
+            let (mut send, answer) = oneshot::channel();
             tokio::spawn(async move {
                 let _place = place;
                 let _turn = match gate {
-                    Some(gate) => Some(gate.lock_owned().await),
+                    Some(gate) => tokio::select! {
+                        turn = gate.lock_owned() => Some(turn),
+                        () = send.closed() => return,
+                    },
                     None => None,
                 };
                 cfg.forward(send, &method, &path, &body).await;
@@ -518,6 +523,8 @@ async fn answer<S: Substrate + Send + 'static>(
         }
     }
 
+    let leaving = Leaving(StopFlag::new());
+    let client = leaving.0.clone();
     let job = move || {
         let _place = place;
         if method == "GET" && segments.as_slice() == ["health"] {
@@ -532,13 +539,30 @@ async fn answer<S: Substrate + Send + 'static>(
                 }
             }
         }
-        dispatch_local(&app, &method, &segments, &body, agent_header.as_deref())
+        dispatch_local(
+            &app,
+            &method,
+            &segments,
+            &body,
+            agent_header.as_deref(),
+            &client,
+        )
     };
     // An answer that panicked is a bare 500. The lock it held is poisoned,
     // and every later request says so by name.
     tokio::task::spawn_blocking(job)
         .await
         .unwrap_or_else(|_| empty(500))
+}
+
+/// Stops the inference of a client that is gone. hyper drops the future that
+/// makes an answer once the connection it is for has ended.
+struct Leaving(StopFlag);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
@@ -558,6 +582,7 @@ fn dispatch_local<S: Substrate + Send + 'static>(
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
+    client: &StopFlag,
 ) -> Response {
     let memory = app.memory.as_ref();
     let (status, value) = if segments.first().map(String::as_str) == Some("v1") {
@@ -567,6 +592,7 @@ fn dispatch_local<S: Substrate + Send + 'static>(
             segments,
             body,
             agent_header,
+            client,
         ));
     } else if let Some(answer) =
         api_task::dispatch(&app.pager, &app.registry, memory, method, segments, body)
@@ -586,6 +612,7 @@ fn dispatch_local<S: Substrate + Send + 'static>(
             method,
             segments,
             body,
+            client,
         )
     };
     match value {
