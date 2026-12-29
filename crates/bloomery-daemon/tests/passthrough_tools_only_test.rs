@@ -246,7 +246,15 @@ fn chats_only_forwards_every_chat_without_an_agent_and_nothing_else() {
     for path in ["/v1/models", "/health", "/status"] {
         assert_eq!(http(r.port, "GET", path, "", "").0, 200, "{path}");
     }
-    assert_eq!(r.seen.lock().unwrap().len(), bodies.len());
+    // Without tools a chat goes with thinking off, as native `/v1` answers it.
+    let off = r#","enable_thinking":false"#;
+    let sent = [
+        chat(HI, off),
+        bodies[1].clone(),
+        chat(HI, &format!(r#","n":2{off}"#)),
+    ];
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(seen.into_iter().map(|s| s.1).collect::<Vec<_>>(), sent);
     r.handle.shutdown();
 
     let rows = std::fs::read_to_string(&journal).unwrap();
