@@ -84,6 +84,8 @@ pub enum PagerError {
         requested: u64,
     },
     Contract(String),
+    /// Nobody waits for this reply any more. The unfinished turn is undone.
+    Stopped,
     /// The model's chat template refused the request's messages.
     ChatTemplate(String),
     Substrate(String),
@@ -146,6 +148,7 @@ impl std::fmt::Display for PagerError {
                 requested,
             } => write!(f, "budget exhausted: {remaining} left, {requested} asked"),
             PagerError::Contract(m) => write!(f, "substrate contract violation: {m}"),
+            PagerError::Stopped => write!(f, "the reply was stopped; its turn is undone"),
             PagerError::ChatTemplate(m) => write!(f, "chat template refused the messages: {m}"),
             PagerError::Substrate(m) => write!(f, "substrate error: {m}"),
         }
@@ -166,12 +169,14 @@ pub(crate) fn substrate_msg(e: &SubstrateError) -> String {
         | SubstrateError::Infer(m)
         | SubstrateError::State(m)
         | SubstrateError::Template(m) => m.clone(),
+        SubstrateError::Stopped => "stopped".to_string(),
     }
 }
 
 pub(crate) fn sub(e: SubstrateError) -> PagerError {
     match e {
         SubstrateError::Template(m) => PagerError::ChatTemplate(m),
+        SubstrateError::Stopped => PagerError::Stopped,
         other => PagerError::Substrate(substrate_msg(&other)),
     }
 }

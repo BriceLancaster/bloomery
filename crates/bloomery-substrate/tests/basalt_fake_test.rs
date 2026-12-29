@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 use bloomery_substrate::{
-    exceeding_tokens, ChatTurn, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    exceeding_tokens, ChatTurn, InferOptions, StopFlag, Substrate, SubstrateError, SESSION_GONE,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
 /// What live Basalt answers for a session its engine does not have.
@@ -312,6 +312,31 @@ fn load_infer_save_destroy_restore_round_trip() {
     s.load_state(ctx2, &image).expect("restore");
     let again = s.save_state(ctx2).expect("save restored");
     assert_eq!(again, image);
+}
+
+#[test]
+fn a_reply_comes_in_one_piece_and_an_unwanted_one_is_never_asked_for() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    let flag = StopFlag::new();
+    let mut pieces = Vec::new();
+    let mut hear = |t: &str| pieces.push(t.to_string());
+    let mut opts = InferOptions::new(8);
+    opts.on_text = Some(&mut hear);
+    opts.stop_flag = Some(&flag);
+    let reply = s.infer_with(ctx, "hello", opts).unwrap();
+    assert_eq!(pieces, [reply.text]);
+
+    flag.stop();
+    server.state.lock().unwrap().last_infer = None;
+    let mut opts = InferOptions::new(8);
+    opts.stop_flag = Some(&flag);
+    let stopped = s.infer_with(ctx, "again", opts);
+    assert!(
+        matches!(stopped, Err(SubstrateError::Stopped)),
+        "{stopped:?}"
+    );
+    assert!(server.state.lock().unwrap().last_infer.is_none());
 }
 
 /// Half an image must not be stored as a whole one: it would restore as a

@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::defuse::defuse_control_tokens;
 use crate::{
-    ChatTurn, CtxHandle, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
+    ChatTurn, CtxHandle, InferOptions, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
     STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
@@ -577,21 +577,26 @@ impl Substrate for BasaltSubstrate {
         )
     }
 
-    fn infer(
+    /// Basalt answers a native reply whole and does not end one it has
+    /// started, so the text comes in one piece and the flag counts only
+    /// before the request goes out.
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        max_tokens: u32,
-        stop: Option<&str>,
+        mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let slot = self.ctx(c)?;
+        if opts.is_stopped() {
+            return Err(SubstrateError::Stopped);
+        }
         let started = Instant::now();
         let mut payload = json!({
             "prompt": prompt,
-            "max_tokens": max_tokens,
+            "max_tokens": opts.max_tokens,
             "temperature": 0
         });
-        if let Some(stop) = stop {
+        if let Some(stop) = opts.stop {
             payload["stop"] = json!(stop);
         }
         let (status, body) = self
@@ -612,6 +617,7 @@ impl Substrate for BasaltSubstrate {
         }
         let reply: InferReply = serde_json::from_str(&text)
             .map_err(|e| SubstrateError::Infer(format!("infer JSON: {e}")))?;
+        opts.say(&reply.text);
         Ok(Reply {
             text: reply.text,
             prompt_tokens: reply.prompt_tokens,

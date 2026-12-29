@@ -802,6 +802,11 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 None,
             ),
         ),
+        // Nobody is there to read this one; 499 is nginx's code for that.
+        PagerError::Stopped => (
+            499,
+            error_envelope("invalid_request_error", "stopped", e.to_string(), None),
+        ),
         PagerError::ChatTemplate(reason) => (
             400,
             error_envelope(

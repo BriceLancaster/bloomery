@@ -16,7 +16,7 @@ use bloomery_daemon::http::{serve_shared_with_swap_gate, ServerHandle};
 use bloomery_daemon::pager::Pager;
 use bloomery_daemon::swap_gate::SwapGateConfig;
 use bloomery_substrate::fake::FakeSubstrate;
-use bloomery_substrate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use bloomery_substrate::{CtxHandle, InferOptions, ModelHandle, Reply, Substrate, SubstrateError};
 use bloomery_swap::lock::SwapLock;
 use common::pager::{fresh_dir, meta, ok, pager_in, write_gguf};
 
@@ -113,16 +113,15 @@ impl Substrate for Slow {
     fn destroy_context(&mut self, c: CtxHandle) -> Result<(), SubstrateError> {
         self.inner.destroy_context(c)
     }
-    fn infer(
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        max_tokens: u32,
-        stop: Option<&str>,
+        opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let _ = self.begun.send(());
         let _ = self.go.recv_timeout(Duration::from_secs(5));
-        self.inner.infer(c, prompt, max_tokens, stop)
+        self.inner.infer_with(c, prompt, opts)
     }
     fn save_state(&mut self, c: CtxHandle) -> Result<Vec<u8>, SubstrateError> {
         self.inner.save_state(c)

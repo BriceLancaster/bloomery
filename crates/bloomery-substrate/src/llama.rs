@@ -49,8 +49,10 @@ use llama_cpp_2::{
     list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
 };
 
+use crate::infer::TextPieces;
 use crate::{
-    CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, STATE_SIZE_MISMATCH,
+    CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
+    STATE_SIZE_MISMATCH,
 };
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
@@ -351,12 +353,11 @@ impl Substrate for LlamaSubstrate {
     /// terminates the instant the accumulated completion contains it — see
     /// [`generate_from`]'s loop for the exact truncation and KV-boundary
     /// semantics.
-    fn infer(
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        max_tokens: u32,
-        stop: Option<&str>,
+        mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let started = Instant::now();
         let arena = self.ctx_arena(c)?;
@@ -364,7 +365,7 @@ impl Substrate for LlamaSubstrate {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            generate(model, ctx, prompt, max_tokens, stop)
+            generate(model, ctx, prompt, &mut opts)
         })?;
         // Only a successful turn reaches here, and a failed one was rolled
         // back, so the log grows exactly when the cache does.
@@ -607,22 +608,13 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
-    max_tokens: u32,
-    stop: Option<&str>,
+    opts: &mut InferOptions<'_>,
 ) -> Result<Generated, SubstrateError> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
-    match generate_from(
-        model,
-        ctx,
-        prompt,
-        max_tokens,
-        stop,
-        entry_pos,
-        &mut wrote_cache,
-    ) {
+    match generate_from(model, ctx, prompt, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
         Err(failure) if wrote_cache => Err(roll_back(ctx, entry_pos, failure)),
         Err(failure) => Err(failure),
@@ -655,16 +647,15 @@ fn roll_back(
 ///
 /// Sets `wrote_cache` as soon as one decode has landed, which is what tells
 /// the caller a rollback is owed.
-#[allow(clippy::too_many_arguments)]
 fn generate_from(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
-    max_tokens: u32,
-    stop: Option<&str>,
+    opts: &mut InferOptions<'_>,
     entry_pos: i32,
     wrote_cache: &mut bool,
 ) -> Result<Generated, SubstrateError> {
+    let max_tokens = opts.max_tokens;
     // Authoritative rather than remembered: whatever is in the KV cache right
     // now decides both the next position and whether a BOS is due. A context
     // restored from an image reports its restored length here, so
@@ -713,6 +704,9 @@ fn generate_from(
     // last token needs logits — it is the one we sample from.
     let mut offset = 0usize;
     while offset < tokens.len() {
+        if opts.is_stopped() {
+            return Err(SubstrateError::Stopped);
+        }
         let end = (offset + n_batch).min(tokens.len());
         batch.clear();
         for (k, token) in tokens[offset..end].iter().enumerate() {
@@ -735,11 +729,15 @@ fn generate_from(
     let mut fed: Vec<LlamaToken> = tokens.clone();
     let mut sampler = LlamaSampler::greedy();
     let mut bytes: Vec<u8> = Vec::new();
+    let mut pieces = TextPieces::default();
     let mut completion_tokens: u32 = 0;
     // Index of the logits row within the batch we just decoded.
     let mut logits_idx = batch.n_tokens() - 1;
 
     for _ in 0..max_tokens {
+        if opts.is_stopped() {
+            return Err(SubstrateError::Stopped);
+        }
         let token = sampler.sample(ctx, logits_idx);
         if model.is_eog_token(token) {
             break;
@@ -786,13 +784,17 @@ fn generate_from(
         // that trailing content even though the caller never does — the
         // same behavior every stop-sequence implementation in a token-based
         // serving stack has.
-        if let Some(stop) = stop {
+        if let Some(stop) = opts.stop {
             if let Some(cut) = crate::stop_scan::stop_hit(&bytes, stop) {
                 bytes.truncate(cut);
                 break;
             }
         }
+        // After the scan: a tag this token completed ends beyond everything
+        // said so far, so no piece ever holds text past it.
+        opts.say(&pieces.next(&bytes));
     }
+    opts.say(&pieces.last(&bytes));
 
     Ok(Generated {
         // Bytes are accumulated and decoded once: a multi-byte character

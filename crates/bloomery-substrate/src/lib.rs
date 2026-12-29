@@ -30,12 +30,15 @@ pub mod basalt;
 pub mod contract;
 pub mod defuse;
 pub mod fake;
+pub mod infer;
 #[cfg(feature = "llama")]
 pub mod llama;
 /// The envelope-v3 stop-sequence scan (protocol §11), split out so it can be
 /// unit-tested GPU-free even though its only caller (`llama::generate_from`)
 /// is compiled solely under the `llama` feature — see its own doc comment.
 pub(crate) mod stop_scan;
+
+pub use infer::{InferOptions, StopFlag};
 
 /// The substring every KV-image rejection carries in its
 /// [`SubstrateError::State`] message.
@@ -150,6 +153,9 @@ pub enum SubstrateError {
     /// The model's chat template refused these messages, for example an
     /// unknown role. The request is at fault, not the substrate.
     Template(String),
+    /// The caller's [`StopFlag`] ended the generation. The context holds
+    /// what it held before the call.
+    Stopped,
 }
 
 /// The kernel/inference boundary.
@@ -223,7 +229,9 @@ pub trait Substrate {
         true
     }
 
-    /// `stop`, when `Some`, is a literal stop string (protocol §11's
+    /// Continues context `c` with `prompt` and generates a reply.
+    ///
+    /// `opts.stop`, when `Some`, is a literal stop string (protocol §11's
     /// action-terminated envelope-v3, Amendment 3): generation terminates at
     /// the first occurrence of `stop` in the accumulated completion, the
     /// occurrence is INCLUDED in the returned text, and `completion_tokens`
@@ -235,13 +243,28 @@ pub trait Substrate {
     /// constraint* — the model's distribution is untouched up to the tag,
     /// the same class as `max_tokens` and chat-template stop tokens, never
     /// grammar-forced decoding.
+    ///
+    /// `opts.stop_flag` ends it early: the call answers
+    /// [`SubstrateError::Stopped`] and the unfinished turn is undone, so the
+    /// context is as it was before. A backend looks at the flag as often as
+    /// it can, at least before it starts.
+    fn infer_with(
+        &mut self,
+        c: CtxHandle,
+        prompt: &str,
+        opts: InferOptions<'_>,
+    ) -> Result<Reply, SubstrateError>;
+
+    /// [`Self::infer_with`] with nobody listening and nothing to end it early.
     fn infer(
         &mut self,
         c: CtxHandle,
         prompt: &str,
         max_tokens: u32,
         stop: Option<&str>,
-    ) -> Result<Reply, SubstrateError>;
+    ) -> Result<Reply, SubstrateError> {
+        self.infer_with(c, prompt, InferOptions::new(max_tokens).with_stop(stop))
+    }
 
     /// Renders `turns` with the served model's own chat template, ready for
     /// [`Self::infer`]. `Ok(None)` means this substrate has no template and
