@@ -41,7 +41,7 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::token_type::LlamaTokenAttr;
@@ -49,10 +49,11 @@ use llama_cpp_2::{
     list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
 };
 
+use crate::chat_format;
 use crate::infer::TextPieces;
 use crate::{
-    CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
-    SESSION_GONE, STATE_SIZE_MISMATCH,
+    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate,
+    SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
 };
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
@@ -327,6 +328,44 @@ impl Substrate for LlamaSubstrate {
             .unwrap_or_default()
     }
 
+    /// The format is the template in the model file, as far as llama.cpp's
+    /// own engine knows it. A file without one still has a format when its
+    /// control tokens are ChatML's.
+    fn format_chat(&self, m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        let model = self.models.get(&m)?.borrow_owner();
+        let is_token = |text: &str| {
+            let tokens = model.str_to_token(text, AddBos::Never);
+            tokens.is_ok_and(|t| t.len() == 1)
+        };
+        let (template, skips_thinking) = match model.chat_template(None) {
+            Ok(template) => {
+                let source = template.to_str().ok()?;
+                let skips = chat_format::can_skip_thinking(source);
+                (template, skips)
+            }
+            Err(_) if chat_format::CHATML.into_iter().all(is_token) => {
+                let chatml = LlamaChatTemplate::new("chatml").ok()?;
+                (chatml, ["<think>", "</think>"].into_iter().all(is_token))
+            }
+            Err(_) => return None,
+        };
+        let render = |turns: &[ChatTurn<'_>]| {
+            let message = |t: &ChatTurn<'_>| {
+                LlamaChatMessage::new(t.role.to_string(), t.content.to_string()).ok()
+            };
+            let chat: Vec<_> = turns.iter().map(message).collect::<Option<_>>()?;
+            let mut text = model.apply_chat_template(&template, &chat, true).ok()?;
+            if skips_thinking {
+                text.push_str(chat_format::NO_THINKING);
+            }
+            Some(text)
+        };
+        Some(ChatPrompt {
+            text: render(turns)?,
+            after_reply: chat_format::after_reply(turns, render),
+        })
+    }
+
     /// Tokenized the same way [`generate`] tokenizes a prompt (control
     /// tokens parsed), minus the BOS, so the count is a floor of what infer
     /// will decode.
@@ -409,11 +448,14 @@ impl Substrate for LlamaSubstrate {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            let end = opts
-                .plain_chat
-                .then(|| open_reply_end(model, last))
-                .flatten();
-            Ok(generate(model, ctx, prompt, end, &mut opts))
+            let is_open = match last {
+                Some(last) => last.is_some_and(|t| !model.is_eog_token(t)),
+                // Nobody can say how it ended, and a reply is never fed its
+                // end.
+                None => ctx.kv_cache_seq_pos_max(SEQ_ID) >= 0,
+            };
+            let prompt = opts.after_reply.filter(|_| is_open).unwrap_or(prompt);
+            Ok(generate(model, ctx, prompt, &mut opts))
         })?;
         let generated = match generated {
             Ok(generated) => generated,
@@ -656,18 +698,6 @@ struct Generated {
     fed: Vec<LlamaToken>,
 }
 
-/// The token that ends the reply a context stands in, or `None` when `last`,
-/// the last one in its log, already does or the log is empty. Without a log
-/// nobody can say, and a reply is never fed its end. A model without a chat
-/// template has no replies to end.
-fn open_reply_end(model: &LlamaModel, last: Option<Option<LlamaToken>>) -> Option<LlamaToken> {
-    let is_ended = |last: Option<LlamaToken>| last.is_none_or(|t| model.is_eog_token(t));
-    if last.is_some_and(is_ended) || model.chat_template(None).is_err() {
-        return None;
-    }
-    Some(model.token_eos()).filter(|&t| model.is_eog_token(t))
-}
-
 /// Run one prompt to completion, leaving the KV cache untouched on failure.
 ///
 /// A decode that fails partway through does **not** unwind itself: llama.cpp
@@ -680,14 +710,13 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
-    end: Option<LlamaToken>,
     opts: &mut InferOptions<'_>,
 ) -> Result<Generated, Failure> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
-    match generate_from(model, ctx, prompt, end, opts, entry_pos, &mut wrote_cache) {
+    match generate_from(model, ctx, prompt, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
         Err(why) => {
             let stuck = wrote_cache.then(|| roll_back(ctx, entry_pos)).flatten();
@@ -722,7 +751,6 @@ fn generate_from(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
-    end: Option<LlamaToken>,
     opts: &mut InferOptions<'_>,
     entry_pos: i32,
     wrote_cache: &mut bool,
@@ -739,13 +767,9 @@ fn generate_from(
         AddBos::Never
     };
 
-    let end = end.filter(|_| pos > 0);
-    // Templates put a line break after the end of a turn.
-    let after_end = end.map(|_| format!("\n{prompt}"));
-    let mut tokens = model
-        .str_to_token(after_end.as_deref().unwrap_or(prompt), add_bos)
+    let tokens = model
+        .str_to_token(prompt, add_bos)
         .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
-    tokens.splice(0..0, end);
     if tokens.is_empty() {
         return Err(SubstrateError::Infer(
             "prompt tokenized to zero tokens".to_string(),

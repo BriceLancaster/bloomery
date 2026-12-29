@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use crate::{
-    ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Sampling, Substrate,
-    SubstrateError, SESSION_GONE,
+    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Sampling,
+    Substrate, SubstrateError, SESSION_GONE,
 };
 
 /// A scripted, in-process [`Substrate`] implementation.
@@ -57,6 +57,8 @@ pub struct FakeSubstrate {
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
+    /// See [`FakeSubstrate::set_chat_format`].
+    chat_format: bool,
     /// What every context created from now on reports as its measured
     /// device footprint ([`Substrate::context_device_bytes`]). `None` by
     /// default, so the fake measures nothing unless a test asks it to —
@@ -108,6 +110,7 @@ impl FakeSubstrate {
             samples: false,
             word_takes: Duration::ZERO,
             chat_template: Ok(None),
+            chat_format: false,
             next_ctx_device_bytes: None,
             ctx_device_bytes: HashMap::new(),
             create_n_ctx: Vec::new(),
@@ -201,6 +204,12 @@ impl FakeSubstrate {
     /// Every `n_ctx` passed to [`Substrate::create_context`], in call order.
     pub fn create_n_ctx(&self) -> &[u32] {
         &self.create_n_ctx
+    }
+
+    /// Whether models have a format of their own for
+    /// [`Substrate::format_chat`]: `<role>content</role>`.
+    pub fn set_chat_format(&mut self, has: bool) {
+        self.chat_format = has;
     }
 
     /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
@@ -435,6 +444,9 @@ impl Substrate for FakeSubstrate {
             return Err(SubstrateError::Stopped);
         }
         let entry = self.history.entry(c).or_default();
+        // As on llama.cpp, no reply is fed its end.
+        let after_reply = opts.after_reply.filter(|_| !entry.is_empty());
+        let prompt = after_reply.unwrap_or(prompt);
         if entry.is_empty() {
             entry.push_str(prompt);
         } else {
@@ -446,6 +458,15 @@ impl Substrate for FakeSubstrate {
 
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
+    }
+
+    fn format_chat(&self, _m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        let turn = |t: &ChatTurn<'_>| format!("<{0}>{1}</{0}>", t.role, t.content);
+        let text = turns.iter().map(turn).collect::<String>() + "<assistant>";
+        self.chat_format.then(|| ChatPrompt {
+            after_reply: Some(format!("</assistant>{text}")),
+            text,
+        })
     }
 
     fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {

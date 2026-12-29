@@ -27,6 +27,7 @@
 
 #[cfg(feature = "basalt")]
 pub mod basalt;
+pub(crate) mod chat_format;
 pub mod contract;
 pub mod defuse;
 pub mod fake;
@@ -141,6 +142,15 @@ pub struct Reply {
 pub struct ChatTurn<'a> {
     pub role: &'a str,
     pub content: &'a str,
+}
+
+/// Chat messages in a model's own format, from [`Substrate::format_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPrompt {
+    pub text: String,
+    /// The same where the context stands in a reply that nothing ended: its
+    /// end comes first. For [`InferOptions::after_reply`].
+    pub after_reply: Option<String>,
 }
 
 /// Errors a [`Substrate`] implementation can raise.
@@ -283,6 +293,17 @@ pub trait Substrate {
     /// text: a message must not be able to open a turn of its own.
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         Ok(None)
+    }
+
+    /// Writes `turns` in the format of the loaded model `m`, with thinking
+    /// off where the model can skip it. `None` means the model has no chat
+    /// format this substrate knows. For one that reads the model file
+    /// itself; a server that renders is [`Self::render_chat`].
+    ///
+    /// Control tokens in a message are taken as such, so the caller defuses
+    /// them first ([`defuse::defuse_control_tokens`]).
+    fn format_chat(&self, _m: ModelHandle, _turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        None
     }
 
     /// How many tokens `text` is for model `m`, counted by the model's own

@@ -8,8 +8,9 @@
 //! envelope here, same discipline as [`map_error`] in `api_native.rs`, just
 //! against OpenAI's shape instead of the native one.
 //!
-//! **Chat templating (D4):** a substrate that can render the model's own
-//! chat template does so (`Substrate::render_chat`), and the response says
+//! **Chat templating (D4):** a chat goes out in the model's own format,
+//! rendered by the engine (`Substrate::render_chat`) or from the loaded
+//! model file (`Substrate::format_chat`), and the response says
 //! `X-Bloomery-Template: model`. Every other request uses D4's documented
 //! fallback concatenation, `"{role}: {content}\n"` per message plus a
 //! trailing `"assistant:"`, and says `fallback`. A template that refuses the
@@ -52,7 +53,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use bloomery_substrate::contract::VerifiedReply;
-use bloomery_substrate::{ChatTurn, InferOptions, Substrate};
+use bloomery_substrate::defuse::defuse_control_tokens;
+use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, Substrate};
 
 use crate::api_native::lock_pager;
 use crate::chat_options;
@@ -451,35 +453,27 @@ fn chat_completions<S: Substrate>(
         clean: CleanStream::of_fallback().ending_at(options.stop.as_deref()),
         events: None,
     });
-    let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
-        Some(prompt) => {
-            template = Template::Model;
-            if let Some(stream) = &mut stream {
-                stream.template = template;
-                stream.clean = CleanStream::of_template().ending_at(options.stop.as_deref());
-            }
-            let mut opts = InferOptions::new(max_tokens)
-                .with_stop(options.stop.as_deref())
-                .with_stop_flag(client.left());
-            opts.sampling = sampling;
-            let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
-            opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
-            p.infer_with(&agent_id, &prompt, opts)
+    let infer_result = chat_prompt(&mut p, &agent_id, &turns).and_then(|(kind, prompt)| {
+        template = kind;
+        let is_plain = matches!(kind, Template::Fallback);
+        if let Some(stream) = stream.as_mut().filter(|_| !is_plain) {
+            stream.template = kind;
+            stream.clean = CleanStream::of_template().ending_at(options.stop.as_deref());
         }
-        // The fallback prompt is built here, so its message text is
-        // defused here: the substrate tokenizes control tokens in it, and a
-        // message must not be able to open a turn of its own.
-        None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
-            let mut opts = InferOptions::new(max_tokens)
-                .with_stop(Some(stop))
-                .with_stop_flag(client.left());
-            // An empty answer is an answer to the boot probe.
-            opts.plain_chat = !client.is_probe();
-            opts.sampling = sampling;
-            let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
-            opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
-            p.infer_with(&agent_id, &fallback_prompt(&turns, &vocab), opts)
-        }),
+        let mut opts = InferOptions::new(max_tokens)
+            .with_stop(if is_plain {
+                Some(stop)
+            } else {
+                options.stop.as_deref()
+            })
+            .with_stop_flag(client.left());
+        opts.after_reply = prompt.after_reply.as_deref();
+        // An empty answer is an answer to the boot probe.
+        opts.plain_chat = is_plain && !client.is_probe();
+        opts.sampling = sampling;
+        let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
+        opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
+        p.infer_with(&agent_id, &prompt.text, opts)
     });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -619,21 +613,50 @@ impl Template {
     }
 }
 
+/// The prompt for `turns`: what the engine renders, else the format of the
+/// loaded model, else the fallback.
+///
+/// The last two are written here, so their message text is defused here: the
+/// substrate tokenizes control tokens in it, and a message must not be able
+/// to open a turn of its own.
+fn chat_prompt<S: Substrate>(
+    p: &mut Pager<S>,
+    agent_id: &str,
+    turns: &[ChatTurn<'_>],
+) -> Result<(Template, ChatPrompt), PagerError> {
+    let whole = |text| ChatPrompt {
+        text,
+        after_reply: None,
+    };
+    if let Some(text) = p.render_chat(turns)? {
+        return Ok((Template::Model, whole(text)));
+    }
+    let vocab = p.chat_control_tokens(agent_id)?;
+    let defuse = |text| defuse_control_tokens(text, &vocab);
+    let defused: Vec<_> = turns
+        .iter()
+        .map(|t| (defuse(t.role), defuse(t.content)))
+        .collect();
+    let turns: Vec<_> = defused
+        .iter()
+        .map(|(role, content)| ChatTurn { role, content })
+        .collect();
+    Ok(match p.format_chat(agent_id, &turns) {
+        Some(prompt) => (Template::Model, prompt),
+        None => (Template::Fallback, whole(fallback_prompt(&turns))),
+    })
+}
+
 /// D4's documented fallback template: `"{role}: {content}\n"` per message,
 /// plus a trailing `"assistant:"` to prompt the completion.
 ///
 /// No space follows that colon. English words carry their own leading space
 /// as part of the token, so a prompt that already ends in one steers the
 /// model away from them: Qwen4 answered English prompts in Chinese.
-///
-/// Each message's text is defused against `vocab`, the model's control
-/// tokens, and the known shapes
-/// ([`bloomery_substrate::defuse::defuse_control_tokens`]).
-fn fallback_prompt(turns: &[ChatTurn<'_>], vocab: &[String]) -> String {
+fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
     let mut out = String::new();
     for t in turns {
-        let content = bloomery_substrate::defuse::defuse_control_tokens(t.content, vocab);
-        out.push_str(&format!("{}: {}\n", t.role, content));
+        out.push_str(&format!("{}: {}\n", t.role, t.content));
     }
     out.push_str("assistant:");
     out

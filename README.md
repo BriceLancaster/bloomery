@@ -148,16 +148,20 @@ semantic store, appliance boot) is not built. See
   not the engine's arithmetic: with experts in RAM, Basalt moves them to the
   card as it works, and a reply with the same seed (or with no sampling at
   all) can differ until that has settled. To compare replies, start Basalt
-  with `--reproducible --adapt-swaps 0`. The boot probe is always answered
-  greedily. On native Basalt
-  it renders the model's own chat template, with thinking off, and the
-  response says `X-Bloomery-Template: model`; control tokens written
-  inside a message are passed on as plain text. Other substrates get a
-  plain `role: content` prompt (`X-Bloomery-Template: fallback`), and
-  turns the model leaks in that format are stripped from the reply, as
-  are EOS tokens such as `<|endoftext|>`. On llama.cpp such a prompt first
-  ends what the model said before, and a reply without a word is a `422`
-  (`empty_reply`) whose message the agent does not keep. With `stream: true` both `/v1`
+  with `--reproducible --adapt-swaps 0`, for that comparison only: it runs
+  slower, and the boot check can report the difference as drift. The boot
+  probe is always answered greedily. Chats go out in the model's own format,
+  with thinking off, and the response says `X-Bloomery-Template: model`;
+  control tokens written inside a message are passed on as plain text.
+  Native Basalt renders its template. For llama.cpp the format is the
+  template in the GGUF, as far as llama.cpp's own engine knows it, or ChatML
+  when the file has no template but has ChatML's tokens. A chat there first
+  ends the agent's last reply, which llama.cpp leaves open. A model with
+  neither gets a plain `role: content` prompt
+  (`X-Bloomery-Template: fallback`): turns it leaks in that format are
+  stripped from the reply, and a reply without a word is a `422`
+  (`empty_reply`) whose message the agent does not keep. EOS tokens such as
+  `<|endoftext|>` are stripped in both. With `stream: true` both `/v1`
   and `/agents/{id}/infer` send the reply while it is made: `/v1` in
   OpenAI's events, `infer` as `{"text"}` pieces and a last
   `{"done": true}` with the counts. A `.basalt` pack can also sit

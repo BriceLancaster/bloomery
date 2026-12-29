@@ -25,7 +25,7 @@ fn live_infer_reports_stats_and_state_round_trips() {
         return;
     }
     use bloomery_substrate::{
-        llama::LlamaSubstrate, InferOptions, StopFlag, Substrate, SubstrateError,
+        llama::LlamaSubstrate, ChatTurn, InferOptions, StopFlag, Substrate, SubstrateError,
     };
     let gguf = std::env::var("BLOOMERY_TEST_GGUF").expect("set BLOOMERY_TEST_GGUF");
     let mut s = LlamaSubstrate::new().unwrap();
@@ -71,27 +71,32 @@ fn live_infer_reports_stats_and_state_round_trips() {
     assert_eq!(r3.text, r2.text);
     assert_eq!(heard, r3.text);
 
-    // In a plain chat what the model said before is ended first: a line
-    // break and the token for it come on top of the prompt. A reply without
-    // a word is undone.
+    // A chat in the model's own format. It ends the reply before it, and
+    // only where there is one.
+    let turns = [ChatTurn {
+        role: "user",
+        content: "Again: OK",
+    }];
+    let chat = s.format_chat(m, &turns).expect("a chat model");
+    let after = chat.after_reply.as_deref().unwrap();
+    assert!(after.ends_with(&chat.text) && after.len() > chat.text.len());
+    let count = |s: &LlamaSubstrate, text: &str| s.count_tokens(m, text).unwrap().unwrap();
     let c4 = s.create_context(m, 2048).unwrap();
-    s.load_state(c4, &img).unwrap();
-    s.adopt_tokens(c4, &log).unwrap();
+    for (sent, has_bos) in [(&*chat.text, true), (after, false)] {
+        let mut opts = InferOptions::new(8);
+        opts.after_reply = Some(after);
+        let r4 = s.infer_with(c4, &chat.text, opts).unwrap();
+        let bos = r4.prompt_tokens.unwrap() - count(&s, sent);
+        assert!(bos <= u32::from(has_bos), "{bos}");
+    }
+
+    // Without a format a reply without a word is undone.
+    let log = s.context_tokens(c4).unwrap();
     let mut opts = InferOptions::new(8);
     opts.plain_chat = true;
-    match s.infer_with(c4, " Again: OK", opts) {
-        Ok(r4) => {
-            assert!(r4.prompt_tokens.unwrap() > r2.prompt_tokens.unwrap());
-            let now = s.context_tokens(c4).unwrap();
-            assert_eq!(now[..log.len()], log);
-        }
+    match s.infer_with(c4, "user: Again\nassistant:", opts) {
+        Ok(r5) => assert!(r5.completion_tokens.unwrap() > 0),
         Err(SubstrateError::NoReply) => assert_eq!(s.context_tokens(c4).unwrap(), log),
         Err(e) => panic!("{e:?}"),
-    }
-    let c5 = s.create_context(m, 2048).unwrap();
-    let mut first = InferOptions::new(8);
-    first.plain_chat = true;
-    if let Ok(r5) = s.infer_with(c5, "Reply with exactly: OK", first) {
-        assert_eq!(r5.prompt_tokens, r.prompt_tokens, "nothing to end yet");
     }
 }

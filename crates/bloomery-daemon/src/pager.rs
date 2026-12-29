@@ -54,7 +54,7 @@ use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
 use bloomery_substrate::contract::{enforce_contract, ContractViolation, VerifiedReply};
-use bloomery_substrate::{ChatTurn, InferOptions, KvCacheType, ModelHandle, Substrate};
+use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, KvCacheType, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
 use crate::{config::EnvelopeLens, task::ExecBounds};
@@ -1006,6 +1006,7 @@ impl<S: Substrate> Pager<S> {
             sampling,
             mut on_text,
             stop_flag,
+            after_reply,
             plain_chat,
         } = opts;
         let requested = u64::from(max_tokens);
@@ -1079,6 +1080,7 @@ impl<S: Substrate> Pager<S> {
                 sampling,
                 on_text: Some(&mut say),
                 stop_flag,
+                after_reply,
                 plain_chat,
             },
         );
@@ -1100,6 +1102,7 @@ impl<S: Substrate> Pager<S> {
                         sampling,
                         on_text: Some(&mut say),
                         stop_flag,
+                        after_reply,
                         plain_chat,
                     },
                 );
@@ -1221,6 +1224,16 @@ impl<S: Substrate> Pager<S> {
     /// the substrate has none. See [`Substrate::render_chat`].
     pub fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, PagerError> {
         self.substrate.render_chat(turns).map_err(sub)
+    }
+
+    /// Writes chat messages in the format of `id`'s model, or `None` when
+    /// that is not known or the model is not loaded
+    /// ([`Pager::chat_control_tokens`] loads it). See
+    /// [`Substrate::format_chat`].
+    pub fn format_chat(&self, id: &str, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        let model = &self.table.get(id)?.model;
+        let handle = self.models.get(model)?.handle?;
+        self.substrate.format_chat(handle, turns)
     }
 
     /// Pages `id` out to NVMe: save its image, spill it, drop the context.
