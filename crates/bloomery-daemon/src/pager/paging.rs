@@ -18,12 +18,18 @@ use bloomery_substrate::{
     STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
-use crate::agents::{AgentState, ImageFetch};
+use crate::agents::{AgentState, Image, ImageFetch};
 
 use super::error::{sub, substrate_msg};
 use super::journal as jrnl;
 use super::memory_loss::is_context_gone;
 use super::{Pager, PagerError};
+
+/// What a save gave the pager: the image, or the length of the file it is in.
+enum Saved {
+    Ram(Vec<u8>),
+    File(u64),
+}
 
 impl<S: Substrate> Pager<S> {
     /// Sum of what every resident context **reserves** — KV plus the
@@ -651,16 +657,19 @@ impl<S: Substrate> Pager<S> {
         soonest
     }
 
-    /// Evicts a victim: its image goes to RAM (cheapest to page back in),
-    /// then its context is dropped.
+    /// Evicts a victim: its image goes to RAM (cheapest to page back in) or,
+    /// where the substrate writes it itself, to a file, then its context is
+    /// dropped.
     fn evict(&mut self, victim: &str) -> Result<(), PagerError> {
         self.save_image(victim, PagerOpKind::EvictSave, false)?;
         self.destroy_context(victim)
     }
 
-    /// Snapshots a resident agent's KV image into the store.
+    /// Snapshots a resident agent's KV image into the store: straight into
+    /// the NVMe tier where the substrate writes files (`save_state_to`),
+    /// whatever `spill` says, and through the RAM tier otherwise.
     ///
-    /// A failed `save_state` aborts rather than dropping the context anyway:
+    /// A failed save aborts rather than dropping the context anyway:
     /// losing a conversation to make room is worse than failing to make room.
     /// A failed *spill* keeps the image in RAM (the store guarantees that)
     /// and journals both the degradation and the tier the bytes actually
@@ -689,8 +698,14 @@ impl<S: Substrate> Pager<S> {
             .ok_or(PagerError::UnknownModel(model))?;
 
         let started = Instant::now();
-        let bytes = match self.substrate.save_state(ctx) {
-            Ok(bytes) => bytes,
+        let path = self.images.new_file(id, &digest);
+        let saved = match self.substrate.save_state_to(ctx, &path) {
+            Ok(Some(len)) => Ok(Saved::File(len)),
+            Ok(None) => self.substrate.save_state(ctx).map(Saved::Ram),
+            Err(e) => Err(e),
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
             Err(e) => {
                 let detail = substrate_msg(&e);
                 if is_context_gone(&e) {
@@ -715,11 +730,19 @@ impl<S: Substrate> Pager<S> {
                 )));
             }
         };
-        let len = bytes.len() as u64;
-        self.images.put_ram(id, &digest, bytes);
         // The token log rides with the image (`ImageStore::put_tokens`), and
         // a substrate that keeps none clears any older one.
         let tokens = self.substrate.context_tokens(ctx);
+        let bytes = match saved {
+            Saved::Ram(bytes) => bytes,
+            Saved::File(len) => {
+                self.images.put_file(id, &digest, len, tokens);
+                let took = started.elapsed();
+                return jrnl::pager_op(&mut self.journal, id, op, len, took, "nvme");
+            }
+        };
+        let len = bytes.len() as u64;
+        self.images.put_ram(id, &digest, bytes);
         self.images.put_tokens(id, &digest, tokens);
         let mut tier = "ram";
         if spill {
@@ -796,8 +819,7 @@ impl<S: Substrate> Pager<S> {
                     Ok(ctx)
                 }
             },
-            ImageFetch::Ram(bytes) => self.restore_image(id, ctx, bytes, "ram", &digest, tokens),
-            ImageFetch::Nvme(bytes) => self.restore_image(id, ctx, bytes, "nvme", &digest, tokens),
+            ImageFetch::Found(image) => self.restore_image(id, ctx, image, &digest, tokens),
         }
     }
 
@@ -920,7 +942,7 @@ impl<S: Substrate> Pager<S> {
     /// is a real substrate fault and is surfaced.
     ///
     /// `ImageStore::take` is destructive, so anything short of invalidation
-    /// puts the bytes **back** before the error propagates. Otherwise a
+    /// puts the image **back**, in the tier it came from, before the error propagates. Otherwise a
     /// transient fault (a substrate hiccup, a context that couldn't be
     /// created that instant) would silently consume the only copy of a
     /// conversation: the request fails, the operator retries, and the agent
@@ -931,22 +953,24 @@ impl<S: Substrate> Pager<S> {
         &mut self,
         id: &str,
         ctx: CtxHandle,
-        bytes: Vec<u8>,
-        tier: &str,
+        image: Image,
         digest: &str,
         tokens: Option<Vec<i32>>,
     ) -> Result<CtxHandle, PagerError> {
         let started = Instant::now();
-        let len = bytes.len() as u64;
-        let failure = match self.substrate.load_state(ctx, &bytes) {
+        let loaded = match &image {
+            Image::Ram(bytes) => self.substrate.load_state(ctx, bytes),
+            Image::Nvme(file) => self.substrate.load_state_from(ctx, file.path()),
+        };
+        let failure = match loaded {
             Ok(()) => {
                 jrnl::pager_op(
                     &mut self.journal,
                     id,
                     PagerOpKind::ResumeLoad,
-                    len,
+                    image.len(),
                     started.elapsed(),
-                    tier,
+                    image.tier(),
                 )?;
                 // The restored cache's log, so the next save carries one.
                 // A log that does not fit is dropped, never the image.
@@ -967,7 +991,7 @@ impl<S: Substrate> Pager<S> {
         };
 
         if !failure.contains(STATE_SIZE_MISMATCH) {
-            self.images.put_ram(id, digest, bytes);
+            self.images.put_back(id, digest, image);
             self.images.put_tokens(id, digest, tokens.clone());
         }
 

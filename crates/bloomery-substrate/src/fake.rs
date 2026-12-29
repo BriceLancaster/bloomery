@@ -77,6 +77,8 @@ pub struct FakeSubstrate {
     fail_next_load: Option<String>,
     /// See [`Self::fail_next_save_state`].
     fail_next_save: Option<String>,
+    /// See [`Self::save_images_to_files`].
+    image_files: bool,
     /// See [`Self::run_weights_elsewhere`].
     weights_elsewhere: bool,
     /// See [`Self::fail_contexts_until_reload`]; `Some(curable)`.
@@ -114,6 +116,7 @@ impl FakeSubstrate {
             token_log: false,
             fail_next_load: None,
             fail_next_save: None,
+            image_files: false,
             weights_elsewhere: false,
             contexts_fail: None,
             reload_recovers: false,
@@ -148,6 +151,11 @@ impl FakeSubstrate {
     /// The context itself stays as it was.
     pub fn fail_next_save_state(&mut self, msg: &str) {
         self.fail_next_save = Some(msg.to_string());
+    }
+
+    /// Makes this fake write its images to files itself, the way Basalt does.
+    pub fn save_images_to_files(&mut self) {
+        self.image_files = true;
     }
 
     /// Makes [`Substrate::weights_in_process`] say no, the way Basalt does.
@@ -466,6 +474,19 @@ impl Substrate for FakeSubstrate {
             .get(&c)
             .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
         Ok(history.clone().into_bytes())
+    }
+
+    fn save_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        if !self.image_files {
+            return Ok(None);
+        }
+        let bytes = self.save_state(c)?;
+        std::fs::write(path, &bytes).map_err(|e| SubstrateError::State(e.to_string()))?;
+        Ok(Some(bytes.len() as u64))
     }
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {

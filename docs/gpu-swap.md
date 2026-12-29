@@ -125,6 +125,17 @@ it survives the swap too. With one Basalt slot the count is therefore never
 above 1. A task that is running holds the pager until it ends, so its agent
 is not saved if the wait runs out first.
 
+A saved agent is a file in `images/` under the daemon's `data_dir`, about
+12 KB per token on Qwen4-35B-A3B with `int8` K/V: 1.5 GB at 131,072 tokens. It is
+written and read a piece at a time, so neither a save nor a load needs free RAM for
+the whole agent. A Basalt on the same machine that names a `state_dir` in its
+geometry writes the file itself, once per save. Keep `data_dir` and that folder
+(`~/.cache/basalt/native-sessions`) on the same disk, and not on a RAM disk such as
+`/tmp`. An older Basalt works too, and needs the RAM it always needed.
+
+When RAM or disk space is short, the save or the load is refused: a refused save
+leaves the agent live, and a refused load leaves its file for the next request.
+
 Without `[daemon]` the swap works as it did before. Remove the section to go
 back.
 

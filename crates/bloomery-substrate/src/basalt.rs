@@ -29,6 +29,7 @@ use crate::{
     STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
+mod image;
 mod owner;
 mod reply;
 
@@ -80,6 +81,10 @@ impl Default for BasaltConfig {
 /// Measured geometry from `GET /v1/native/geometry`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct NativeGeometry {
+    /// The folder on Basalt's machine where it saves a session under a name
+    /// and loads it back. A Basalt without one sends images over HTTP only.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default)]
     pub arch: String,
     #[serde(default)]
@@ -368,26 +373,14 @@ impl BasaltSubstrate {
         } else {
             self.cfg.reply_wait
         };
-        let (status, bytes) = http_bytes(method, &self.origin(), &path, body, content_type, wait)
-            .map_err(|e| {
-            if e.contains(NOT_LISTENING) {
-                SessionFault::Gone(e)
-            } else {
-                SessionFault::Io(e)
-            }
-        })?;
-        // The success path of a save is an image of up to gigabytes: only
-        // the answer to a refused call is text.
-        if status != 200 && status != 204 {
-            let text = String::from_utf8_lossy(&bytes);
-            if session_missing(status, &text) {
-                return Err(SessionFault::Gone(format!(
-                    "HTTP {status}: {}",
-                    error_message(&text)
-                )));
-            }
-        }
-        Ok((status, bytes))
+        session_answer(http_bytes(
+            method,
+            &self.origin(),
+            &path,
+            body,
+            content_type,
+            wait,
+        ))
     }
 
     /// Drops `session_id` in Basalt. A session that is already gone counts
@@ -467,6 +460,7 @@ impl Substrate for BasaltSubstrate {
         };
         self.prepare(path, &name)?;
         self.drop_orphans();
+        self.sweep_shared();
         let handle = self.mint();
         self.models.insert(
             handle,
@@ -673,7 +667,7 @@ impl Substrate for BasaltSubstrate {
                 "state {STATE_SIZE_MISMATCH} on load: image is empty"
             )));
         }
-        let put = |s: &Self, session_id: &str| {
+        self.load_with(c, |s, session_id| {
             s.session_call(
                 "PUT",
                 session_id,
@@ -681,7 +675,26 @@ impl Substrate for BasaltSubstrate {
                 Some(bytes),
                 Some("application/octet-stream"),
             )
-        };
+        })
+    }
+
+    fn save_state_to(&mut self, c: CtxHandle, path: &Path) -> Result<Option<u64>, SubstrateError> {
+        let session_id = &self.ctx(c)?.session_id;
+        self.save_image(c, session_id, path).map(Some)
+    }
+
+    fn load_state_from(&mut self, c: CtxHandle, path: &Path) -> Result<(), SubstrateError> {
+        self.load_with(c, |s, session_id| s.load_image(c, session_id, path))
+    }
+}
+
+impl BasaltSubstrate {
+    /// Loads an image with `put`, in a new session where the old one is gone.
+    fn load_with(
+        &mut self,
+        c: CtxHandle,
+        put: impl Fn(&Self, &str) -> Result<(u16, Vec<u8>), SessionFault>,
+    ) -> Result<(), SubstrateError> {
         let session_id = self.ctx(c)?.session_id.clone();
         let result = match put(self, &session_id) {
             Err(SessionFault::Gone(_)) => {
@@ -698,6 +711,29 @@ impl Substrate for BasaltSubstrate {
         }
         Ok(())
     }
+}
+
+/// Tells an answer that the session is gone from every other one.
+fn session_answer(answer: Result<(u16, Vec<u8>), String>) -> Result<(u16, Vec<u8>), SessionFault> {
+    let (status, bytes) = answer.map_err(|e| {
+        if e.contains(NOT_LISTENING) {
+            SessionFault::Gone(e)
+        } else {
+            SessionFault::Io(e)
+        }
+    })?;
+    // The success path of a save is an image of up to gigabytes: only
+    // the answer to a refused call is text.
+    if status != 200 && status != 204 {
+        let text = String::from_utf8_lossy(&bytes);
+        if session_missing(status, &text) {
+            return Err(SessionFault::Gone(format!(
+                "HTTP {status}: {}",
+                error_message(&text)
+            )));
+        }
+    }
+    Ok((status, bytes))
 }
 
 fn state_fault(fault: SessionFault) -> SubstrateError {
