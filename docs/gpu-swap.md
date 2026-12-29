@@ -331,9 +331,8 @@ routes, including `GET /status`. These read endpoints do not wait behind a
 held or in-flight chat. If the engine is down during a swap, they report
 that promptly.
 
-Held chats waiting for a swap, and chats forwarded to the engine, run off
-the daemon HTTP workers. Later requests such as `GET /status` still get a
-worker. Chat forwards stay serialized so the engine still handles one chat
+Held chats waiting for a swap, and chats forwarded to the engine, do not
+keep later requests such as `GET /status` waiting. Chat forwards stay serialized so the engine still handles one chat
 at a time. While a swap holds the lock, chats wait even if Ollama is still
 listening.
 

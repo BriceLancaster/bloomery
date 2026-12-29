@@ -160,8 +160,8 @@ semantic store, appliance boot) is not built. See
   `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are
   forwarded as well. Those read endpoints answer without waiting behind a
   held or in-flight chat. Bloomery keeps its own routes, including
-  `GET /status`. Held or forwarded chats do not occupy the daemon
-  HTTP workers. See
+  `GET /status`. Held or forwarded chats do not keep other requests
+  waiting. See
   [GPU swap and inference passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
@@ -305,7 +305,7 @@ Limits after Phase 2a, all known and none hidden:
 * **The VRAM probe is `nvidia-smi`-only.** Anywhere else it reports
   *unmeasured* (`None`, never zero) and residency falls back to a cap of one
   resident agent, journaled as a degradation.
-* **One coarse lock.** Four HTTP workers share one `Mutex<Pager>`, so
+* **One coarse lock.** Every request shares one `Mutex<Pager>`, so
   inference is serialized daemon-wide. That is deliberate for one GPU and will
   not survive two. Phase 2b/2c P3's task loop makes this coarser still: a
   running task holds that same lock for its *whole* duration (see "Task loop"
@@ -350,9 +350,10 @@ Limits after Phase 2a, all known and none hidden:
   longer fitting is rebuilt by re-prefilling those tokens instead of starting
   the agent cold, journaled as a `Degraded` that says so. Across a restart the
   log does not help yet, because agents themselves do not survive one.
-* **Localhost only, no read timeout.** It binds `127.0.0.1` and nothing
-  else, and a client that opens a socket and stops talking stalls the worker
-  that accepted it. That is fine on loopback and unacceptable off it.
+* **Localhost only.** It binds `127.0.0.1` and nothing else. A client that
+  stops in the middle of a request loses its connection: after 30 s inside a
+  body, after 120 s inside the head or between two requests. At most 128
+  connections are open at once, and the next one waits for a free place.
 * **Web pages are refused; other local users are not, unless you set a
   token.** A browser on the same machine can reach a loopback port, so a
   request whose `Host` is not a loopback name, or whose `Origin` is a web

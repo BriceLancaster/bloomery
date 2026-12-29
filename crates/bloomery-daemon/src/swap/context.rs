@@ -38,7 +38,7 @@ pub type ProbeFactory = Box<dyn Fn() -> SwapProbes + Send + Sync>;
 
 /// Everything the swap-candidate routes need beside the pager mutex.
 ///
-/// Shared by every HTTP worker as one `Arc<SwapContext>`, so the slot they all
+/// Shared by every request as one `Arc<SwapContext>`, so the slot they all
 /// read is the slot the worker thread writes — there is exactly one candidate
 /// job per daemon (design §4: "One candidate at a time"), and that bound is
 /// only real if every request sees the same slot.
@@ -48,7 +48,7 @@ pub struct SwapContext {
     tier: Tier,
     /// This daemon's own bound port, filled in by
     /// [`crate::http::serve_shared_with_swap`] the moment the socket is bound
-    /// and before any worker is spawned — the probe reaches the candidate
+    /// and before any request is taken — the probe reaches the candidate
     /// through this daemon's own `/v1`, so a guessed or configured-but-unbound
     /// port would probe nothing (`config.port = 0` lets the OS pick).
     port: AtomicU16,
@@ -108,13 +108,13 @@ impl SwapContext {
 
     /// The port the probe addresses this daemon on — see [`SwapContext::port`].
     /// `0` until the socket is bound, which no request can observe: the server
-    /// sets it before the first worker exists.
+    /// sets it before it takes the first one.
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
     }
 
     /// Records the bound port. `http::serve_shared_with_swap` is the only
-    /// caller — the port is not knowable until `tiny_http` has bound.
+    /// caller — the port is not knowable until the socket is bound.
     pub fn set_port(&self, port: u16) {
         self.port.store(port, Ordering::Relaxed);
     }

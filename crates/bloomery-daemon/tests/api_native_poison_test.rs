@@ -133,10 +133,9 @@ fn a_panicking_request_poisons_the_pager_and_subsequent_requests_get_a_named_500
     let (port, handle, id) = serve_panicking();
     let addr = format!("127.0.0.1:{port}");
 
-    // This request panics inside the worker thread that services it.
-    // tiny_http's `Drop for Request` sends a bare `500` if `respond()` was
-    // never called, so the client still gets a well-formed HTTP response —
-    // just not the JSON body `api_native` would send on a handled error.
+    // This request panics inside the thread that services it. The client
+    // still gets a well-formed HTTP response, a bare `500` — just not the
+    // JSON body `api_native` would send on a handled error.
     let (st, _body) = http(
         &addr,
         "POST",
@@ -147,8 +146,8 @@ fn a_panicking_request_poisons_the_pager_and_subsequent_requests_get_a_named_500
 
     // A second, independent request must see the poison, not a hang or a
     // second panic: `std::sync::Mutex` poisoning is a property of the
-    // mutex, not the thread that caused it, so whichever of the three
-    // still-live workers picks this up hits it too.
+    // mutex, not the thread that caused it, so whichever thread picks this
+    // up hits it too.
     let (st, body) = http(&addr, "GET", "/status", "");
     assert_eq!(st, 500, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();

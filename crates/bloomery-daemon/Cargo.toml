@@ -37,7 +37,14 @@ test-support = []
 bloomery-core = { path = "../bloomery-core" }
 bloomery-substrate = { path = "../bloomery-substrate" }
 bloomery-swap = { path = "../bloomery-swap" }
-tiny_http = { workspace = true }
+# The HTTP surface. hyper and its helpers are what axum itself runs on. They
+# are named here for the limits `axum::serve` has no setting for, and for the
+# connection to Basalt.
+axum = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

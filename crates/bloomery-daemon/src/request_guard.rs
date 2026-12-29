@@ -23,8 +23,8 @@
 
 use std::net::IpAddr;
 
+use axum::http::HeaderMap;
 use serde_json::{json, Value};
-use tiny_http::Request;
 
 /// `[http]` in the daemon config. Everything defaults to loopback only and
 /// no token, so an existing config gets the web page block without a change.
@@ -145,13 +145,12 @@ impl Refusal {
     }
 }
 
-/// The value of `name`, or `None` when the request does not carry it.
-fn header<'r>(request: &'r Request, name: &'static str) -> Option<&'r str> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv(name))
-        .map(|h| h.value.as_str())
+/// The value of `name`, or `None` when the request does not carry it. Bytes
+/// that are not text come out as text that matches nothing.
+pub(crate) fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
 }
 
 /// `localhost`, or a literal address in the loopback range.
@@ -180,10 +179,14 @@ fn without_port(authority: &str) -> &str {
 ///
 /// A missing `Host` is allowed: HTTP/1.0 clients leave it out, and no
 /// browser does.
-pub fn check_headers(cfg: &HttpConfig, request: &Request, is_health: bool) -> Result<(), Refusal> {
-    for host in request.headers().iter().filter(|h| h.field.equiv("Host")) {
-        let host = host.value.as_str();
-        let name = without_port(host);
+pub fn check_headers(
+    cfg: &HttpConfig,
+    headers: &HeaderMap,
+    is_health: bool,
+) -> Result<(), Refusal> {
+    for host in headers.get_all("host") {
+        let host = String::from_utf8_lossy(host.as_bytes());
+        let name = without_port(&host);
         let allowed = is_loopback_name(name)
             || cfg
                 .allowed_hosts
@@ -193,7 +196,7 @@ pub fn check_headers(cfg: &HttpConfig, request: &Request, is_health: bool) -> Re
             return Err(Refusal::Host(host.to_string()));
         }
     }
-    if let Some(origin) = header(request, "Origin") {
+    if let Some(origin) = header(headers, "origin") {
         let local = origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))
@@ -202,13 +205,14 @@ pub fn check_headers(cfg: &HttpConfig, request: &Request, is_health: bool) -> Re
             || cfg
                 .allowed_origins
                 .iter()
-                .any(|o| o.eq_ignore_ascii_case(origin));
+                .any(|o| o.eq_ignore_ascii_case(&origin));
         if !allowed {
-            return Err(Refusal::Origin(origin.to_string()));
+            return Err(Refusal::Origin(origin));
         }
     }
     if let (Some(token), false) = (&cfg.token, is_health) {
-        let sent = header(request, "Authorization").and_then(bearer);
+        let sent = header(headers, "authorization");
+        let sent = sent.as_deref().and_then(bearer);
         if !sent.is_some_and(|sent| same_bytes(sent.as_bytes(), token.as_bytes())) {
             return Err(Refusal::Token);
         }
@@ -216,21 +220,21 @@ pub fn check_headers(cfg: &HttpConfig, request: &Request, is_health: bool) -> Re
     Ok(())
 }
 
-/// The check that applies only to a request that carries a body. A suspend
-/// or a delete has none, and needs no content type.
-pub fn check_content_type(request: &Request, body: &str) -> Result<(), Refusal> {
-    // The declared length counts too: a body that is not UTF-8 reads as empty.
-    if body.is_empty() && request.body_length().unwrap_or(0) == 0 {
+/// The check that applies only to a request that carries a body, here of
+/// `body_bytes`. A suspend or a delete has none, and needs no content type.
+pub fn check_content_type(headers: &HeaderMap, body_bytes: usize) -> Result<(), Refusal> {
+    if body_bytes == 0 {
         return Ok(());
     }
-    let sent = header(request, "Content-Type");
+    let sent = header(headers, "content-type");
     let is_json = sent
+        .as_deref()
         .and_then(|v| v.split(';').next())
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
     if is_json {
         Ok(())
     } else {
-        Err(Refusal::ContentType(sent.map(str::to_string)))
+        Err(Refusal::ContentType(sent))
     }
 }
 

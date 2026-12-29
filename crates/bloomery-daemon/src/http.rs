@@ -1,29 +1,34 @@
-//! Minimal HTTP plumbing shared by the daemon's native API (`api_native`,
-//! Task 14) and its OpenAI-compatible `/v1` surface (`api_v1`, Task 15):
-//! parse a request's method, path, and (for `/v1`) its `X-Bloomery-Agent`
-//! header into segments and a body, dispatch on the leading path segment,
-//! and write the response back — JSON for both surfaces, plus SSE for
-//! `/v1/chat/completions`'s `stream:true`.
+//! The daemon's HTTP surface: its native API (`api_native`, Task 14), its
+//! OpenAI-compatible `/v1` (`api_v1`, Task 15), and what goes on to Basalt
+//! (`passthrough`).
 //!
-//! [`serve`] owns the whole request-serving story: bind, spin up a fixed
-//! worker pool sharing one `Arc<Mutex<Pager<S>>>`, and hand back a
-//! [`ServerHandle`] whose [`ServerHandle::shutdown`] actually stops every
-//! worker rather than leaving them blocked in `Server::recv()` forever.
+//! axum takes the request and sends the answer. Everything between is this
+//! daemon's own: [`answer`] reads the request into a method, path segments
+//! and a body, checks it, and dispatches on the leading path segment.
+//!
+//! The dispatches are ordinary blocking code that waits for the pager's one
+//! lock, so each runs on a thread of its own. [`listen`] caps the open
+//! connections and with them those threads, which leaves `GET /status` and
+//! `GET /health` one whatever the others wait for.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tiny_http::{Header, Request, Response, StatusCode};
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderName, HeaderValue};
+use axum::response::Response;
+use axum::Router;
+use tokio::sync::{oneshot, watch, Semaphore};
 
 use bloomery_substrate::Substrate;
 
-mod lane;
+mod listen;
 
-use self::lane::{StatusLane, WaiterGuard};
+use self::listen::{listen, read_body, BodyError, Place, LIMITS};
 use crate::api_memory;
 use crate::api_native;
 use crate::api_task;
@@ -36,39 +41,51 @@ use crate::swap::SwapContext;
 use crate::swap_gate::{self, SwapGateConfig};
 use crate::task::TaskRegistry;
 
-/// One GPU, one pager, serialized inference: Phase 1's coarse lock (see the
-/// Task 14 brief). Four workers are enough to keep the accept queue and a
-/// slow client from blocking every other connection while every actual
-/// pager call still runs one at a time, serialized by the `Mutex`.
-/// Passthrough holds and Basalt forwards run off these workers so a swap
-/// cannot stall later daemon requests. Chat forwards stay serialized so
-/// Basalt still sees one chat at a time. Read endpoints skip that gate.
-const WORKER_COUNT: usize = 4;
+/// For the tasks that only move bytes. Everything that computes or waits for
+/// the pager runs on a blocking thread.
+const RUNTIME_THREADS: usize = 2;
 
+/// How long [`ServerHandle::shutdown`] waits for the requests already taken.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+
+/// What goes on to Basalt. Its chats share one upstream slot, so Basalt sees
+/// one at a time. Its read endpoints skip that gate.
 #[derive(Clone)]
 struct PassthroughRuntime {
     cfg: PassthroughConfig,
-    /// The port this daemon listens on.
-    port: u16,
-    gate: Arc<Mutex<()>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Everything an answer may need, shared by all of them.
+struct App<S: Substrate> {
+    pager: Arc<Mutex<Pager<S>>>,
+    board: Option<Arc<StatusBoard>>,
+    /// One for the daemon, so a poll finds a task whoever started it.
+    registry: Arc<TaskRegistry>,
+    swap: Option<Arc<SwapContext>>,
+    memory: Option<Arc<MemoryContext>>,
+    passthrough: Option<PassthroughRuntime>,
+    native_gate: Option<SwapGateConfig>,
+    http: HttpConfig,
 }
 
 /// Cap on a request body's size. A long agent chat is a megabyte or two of
 /// JSON, and one with pictures in it ten or more. Without a cap,
 /// `Content-Length` is entirely client-controlled: a request declaring a
-/// multi-gigabyte body would grow `read_request`'s `String` unbounded
-/// before any route-level validation ever ran.
-const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
+/// multi-gigabyte body would be read into memory before any route-level
+/// validation ever ran.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// A running HTTP server. Dropping this without calling [`shutdown`] leaks
-/// the worker threads (each stays blocked in `Server::recv()` until the
-/// process exits) — tests and `main.rs` should always call it or run
-/// forever.
+/// A running HTTP server. Dropping this without calling [`shutdown`] leaves
+/// it running until the process exits.
 ///
 /// [`shutdown`]: ServerHandle::shutdown
 pub struct ServerHandle {
-    server: Arc<tiny_http::Server>,
-    workers: Vec<JoinHandle<()>>,
+    stop: watch::Sender<bool>,
+    /// All of them are free once every connection has ended and every job
+    /// its requests started is done.
+    places: Arc<Semaphore>,
+    server: JoinHandle<()>,
     /// A scratch directory this handle's caller created (journal, image
     /// store, fixture `.gguf`) and wants removed on shutdown. `None` for
     /// `main.rs`'s real daemon, which owns `config.data_dir` for the life
@@ -79,7 +96,6 @@ pub struct ServerHandle {
     scratch_dir: Option<PathBuf>,
     restore_stop: Option<Arc<AtomicBool>>,
     restore_watch: Option<JoinHandle<()>>,
-    detached: Arc<AtomicUsize>,
 }
 
 impl ServerHandle {
@@ -89,20 +105,14 @@ impl ServerHandle {
         if let Some(stop) = &self.restore_stop {
             stop.store(true, Ordering::SeqCst);
         }
-        for _ in 0..self.workers.len() {
-            self.server.unblock();
-        }
-        loop {
-            if self.workers.iter().all(JoinHandle::is_finished)
-                && self.detached.load(Ordering::SeqCst) == 0
-            {
-                return true;
-            }
+        self.stop.send_replace(true);
+        while self.places.available_permits() < LIMITS.connections {
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
+        true
     }
 
     /// Registers `dir` to be best-effort removed (`remove_dir_all`, errors
@@ -112,24 +122,12 @@ impl ServerHandle {
         self.scratch_dir = Some(dir);
     }
 
-    /// Stops every worker, waits for them to exit, then removes the
-    /// scratch directory if one was registered.
-    ///
-    /// `tiny_http::Server::unblock()` wakes exactly one thread blocked in
-    /// `recv()` per call — it pushes a single `Unblock` control message into
-    /// the request queue, which one `pop()` consumes. Calling it once would
-    /// only ever free one of the [`WORKER_COUNT`] workers and leave the rest
-    /// blocked forever, so this calls it once per worker before joining any
-    /// of them. Do not "simplify" this to a single call.
+    /// Finishes the requests already taken and stops, then removes the
+    /// scratch directory if one was registered. After [`SHUTDOWN_WAIT`] a
+    /// request still running is left behind.
     pub fn shutdown(self) {
-        if let Some(stop) = &self.restore_stop {
-            stop.store(true, Ordering::SeqCst);
-        }
-        for _ in 0..self.workers.len() {
-            self.server.unblock();
-        }
-        for worker in self.workers {
-            let _ = worker.join();
+        if self.drain(Instant::now() + SHUTDOWN_WAIT) {
+            let _ = self.server.join();
         }
         if let Some(watch) = self.restore_watch {
             let _ = watch.join();
@@ -141,18 +139,14 @@ impl ServerHandle {
 }
 
 /// Binds `127.0.0.1:port` (`0` lets the OS pick an ephemeral port; the
-/// actual bound port is returned), starts [`WORKER_COUNT`] worker threads
-/// sharing `pager` behind an `Arc<Mutex<_>>`, and returns the bound port
-/// plus a handle to stop them.
+/// actual bound port is returned), starts answering on threads of its own
+/// with `pager` behind an `Arc<Mutex<_>>`, and returns the bound port plus a
+/// handle to stop it.
 ///
 /// Binding to `127.0.0.1` only (never `0.0.0.0`) keeps other machines out,
-/// and [`request_guard`] keeps out web pages open on this one. There is no
-/// read timeout on a connection, so a client
-/// that opens a socket and never finishes sending its request line/headers
-/// can stall the worker that accepted it indefinitely. Accepted as a
-/// localhost-only limit for now rather than fixed — the moment this binds
-/// anything but loopback, that stall becomes a real remote DoS and needs a
-/// real fix (a read deadline on the underlying stream).
+/// and [`request_guard`] keeps out web pages open on this one. A client that
+/// stalls in the middle of a request loses its connection after a while (see
+/// [`listen::Limits`]).
 pub fn serve<S: Substrate + Send + 'static>(pager: Pager<S>, port: u16) -> (u16, ServerHandle) {
     serve_shared(Arc::new(Mutex::new(pager)), port)
 }
@@ -198,9 +192,9 @@ pub fn serve_shared<S: Substrate + Send + 'static>(
 ///
 /// The context is handed in already built but **its port is set here**: a
 /// candidate is probed through this daemon's own `/v1`, and the bound port is
-/// not knowable until `tiny_http` has bound it (`config.port = 0` lets the OS
-/// pick). Set before the first worker is spawned, so no request can observe
-/// the unset value.
+/// not knowable until the socket is bound (`config.port = 0` lets the OS
+/// pick). Set before the first request is taken, so none can observe the
+/// unset value.
 pub fn serve_shared_with_swap<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
@@ -220,7 +214,7 @@ pub fn serve_shared_with_swap<S: Substrate + Send + 'static>(
 /// [`serve_shared_with_swap`] for a daemon that also serves the memory
 /// organ (Task 8) — `main.rs`'s real boot path wires both a swap-candidate
 /// context and a memory context, so this is the one entry point that
-/// carries both down into [`worker_loop`].
+/// carries both.
 pub fn serve_shared_with_swap_and_memory<S: Substrate + Send + 'static>(
     pager: Arc<Mutex<Pager<S>>>,
     port: u16,
@@ -338,27 +332,20 @@ fn serve_inner<S: Substrate + Send + 'static>(
     native_gate: Option<SwapGateConfig>,
     http: HttpConfig,
 ) -> (u16, ServerHandle) {
-    let http = Arc::new(http);
-    let server = tiny_http::Server::http(("127.0.0.1", port))
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
         .unwrap_or_else(|e| panic!("bloomery-daemon: failed to bind 127.0.0.1:{port}: {e}"));
-    let bound_port = server
-        .server_addr()
-        .to_ip()
-        .unwrap_or_else(|| panic!("bloomery-daemon only binds TCP sockets"))
+    let bound_port = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("bloomery-daemon: no address on its socket: {e}"))
         .port();
 
     let passthrough = passthrough.map(|cfg| PassthroughRuntime {
         cfg,
-        port: bound_port,
-        gate: Arc::new(Mutex::new(())),
+        gate: Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    let server = Arc::new(server);
-    // One registry shared by every worker, exactly like `pager` — Task 5's
-    // task surface needs a place to look up an in-flight task's status
-    // regardless of which of the `WORKER_COUNT` workers services the poll.
-    let registry = Arc::new(TaskRegistry::new());
-    // Before any worker exists, so no request can read a port this daemon is
+    // Before any request is taken, so none can read a port this daemon is
     // not actually listening on — see `serve_shared_with_swap`.
     if let Some(swap) = &swap {
         swap.set_port(bound_port);
@@ -400,231 +387,158 @@ fn serve_inner<S: Substrate + Send + 'static>(
         (None, None)
     };
 
-    // Taken now, before any worker exists, so no request can hold the lock.
-    let lane = StatusLane {
-        board: pager.lock().ok().map(|mut p| {
-            if let Some(gate) = &native_gate {
-                p.set_swap_gate(gate.clone());
-            }
-            // Published once up front, so `/status` always has an answer.
-            p.publish_status(None);
-            p.status_board()
-        }),
-        pager_waiters: Arc::new(AtomicUsize::new(0)),
-        detached: Arc::new(AtomicUsize::new(0)),
-    };
-    let detached = Arc::clone(&lane.detached);
-
-    let workers = (0..WORKER_COUNT)
-        .map(|_| {
-            let server = Arc::clone(&server);
-            let pager = Arc::clone(&pager);
-            let lane = lane.clone();
-            let registry = Arc::clone(&registry);
-            let swap = swap.clone();
-            let memory = memory.clone();
-            let passthrough = passthrough.clone();
-            let native_gate = native_gate.clone();
-            let http = Arc::clone(&http);
-            std::thread::spawn(move || {
-                worker_loop(
-                    &server,
-                    &pager,
-                    &lane,
-                    &registry,
-                    swap.as_ref(),
-                    memory.as_ref(),
-                    passthrough.as_ref(),
-                    native_gate.as_ref(),
-                    &http,
-                )
-            })
-        })
-        .collect();
+    // Taken now, before any request is, so none can hold the lock.
+    let board = pager.lock().ok().map(|mut p| {
+        if let Some(gate) = &native_gate {
+            p.set_swap_gate(gate.clone());
+        }
+        // Published once up front, so `/status` always has an answer.
+        p.publish_status(None);
+        p.status_board()
+    });
+    let app = Arc::new(App {
+        pager,
+        board,
+        registry: Arc::new(TaskRegistry::new()),
+        swap,
+        memory,
+        passthrough,
+        native_gate,
+        http,
+    });
+    let (stop, stopped) = watch::channel(false);
+    let places = Arc::new(Semaphore::new(LIMITS.connections));
+    let server = std::thread::spawn({
+        let places = Arc::clone(&places);
+        move || run(listener, app, places, stopped)
+    });
 
     (
         bound_port,
         ServerHandle {
+            stop,
+            places,
             server,
-            workers,
             scratch_dir: None,
             restore_stop,
             restore_watch,
-            detached,
         },
     )
 }
 
-/// One worker's whole life: pull requests off the shared server until it is
-/// told to stop, dispatch each one against the shared pager, and respond.
-///
-/// Takes `pager` as the actual `&Arc<Mutex<Pager<S>>>` (not a bare
-/// `&Mutex<Pager<S>>>`) so `api_task::dispatch` can `Arc::clone` it into a
-/// background task-worker thread that outlives this request — the existing
-/// `api_native`/`api_v1` calls below still take it as `&Mutex<Pager<S>>>`
-/// unchanged, via the ordinary `&Arc<T> -> &T` deref coercion. `S: Send +
-/// 'static` is a new bound on this function specifically because that
-/// spawn requires it (`api_native`/`api_v1` never needed it).
-#[allow(clippy::too_many_arguments)]
-fn worker_loop<S: Substrate + Send + 'static>(
-    server: &tiny_http::Server,
-    pager: &Arc<Mutex<Pager<S>>>,
-    lane: &StatusLane,
-    registry: &Arc<TaskRegistry>,
-    swap: Option<&Arc<SwapContext>>,
-    memory: Option<&Arc<MemoryContext>>,
-    passthrough: Option<&PassthroughRuntime>,
-    native_gate: Option<&SwapGateConfig>,
-    http: &HttpConfig,
+/// The server's whole life, on a thread of its own: it starts the runtime,
+/// takes connections until told to stop, and lets the running ones finish.
+fn run<S: Substrate + Send + 'static>(
+    listener: std::net::TcpListener,
+    app: Arc<App<S>>,
+    places: Arc<Semaphore>,
+    stop: watch::Receiver<bool>,
 ) {
-    loop {
-        let mut request = match server.recv() {
-            Ok(r) => r,
-            Err(e) if is_shutdown_signal(&e) => return,
-            Err(e) => {
-                // A real connection/accept fault, not `ServerHandle::shutdown`'s
-                // deliberate `unblock()` — name it rather than letting this
-                // worker vanish into a silent black hole.
-                eprintln!("bloomery-daemon: http worker exiting on a fatal recv() error: {e}");
-                return;
-            }
-        };
-        let path = request.url().split('?').next().unwrap_or("");
-        let is_v1 = path.trim_start_matches('/').starts_with("v1/");
-        let is_health = path.trim_matches('/') == "health";
-        if let Err(refusal) = request_guard::check_headers(http, &request, is_health) {
-            respond_json(request, refusal.status(), &refusal.body(is_v1));
-            continue;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(RUNTIME_THREADS)
+        // A connection asks one thing at a time.
+        .max_blocking_threads(LIMITS.connections)
+        .thread_name("bloomery-http")
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("bloomery-daemon: could not start the HTTP runtime: {e}"));
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .unwrap_or_else(|e| panic!("bloomery-daemon: could not listen: {e}"));
+        let accept = async || listener.accept().await.map(|(stream, _)| stream);
+        let app = Router::new().fallback(answer::<S>).with_state(app);
+        listen(accept, app, LIMITS, Arc::clone(&places), stop).await;
+        drop(listener);
+        let all = u32::try_from(LIMITS.connections).unwrap_or(u32::MAX);
+        let _ = places.acquire_many(all).await;
+    });
+}
+
+/// One request: check it, then hand it to whoever answers it.
+///
+/// Once it is handed on it runs to its end, also when the client leaves:
+/// the job owns itself, and only the answer waits here.
+async fn answer<S: Substrate + Send + 'static>(
+    State(app): State<Arc<App<S>>>,
+    request: Request,
+) -> Response {
+    let (head, body) = request.into_parts();
+    let path = head.uri.path();
+    let is_v1 = path.trim_start_matches('/').starts_with("v1/");
+    let is_health = path.trim_matches('/') == "health";
+    if let Err(refusal) = request_guard::check_headers(&app.http, &head.headers, is_health) {
+        return json(refusal.status(), &refusal.body(is_v1));
+    }
+    let body = match read_body(body, MAX_BODY_BYTES, LIMITS.body).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => return json(413, &body_too_large(is_v1)),
+        // Nobody reads the answer to a client that left.
+        Err(BodyError::TooSlow | BodyError::Gone) => {
+            let mut answer = json(408, &body_too_slow(is_v1));
+            answer
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return answer;
         }
-        // Read before `read_request` consumes `request`'s body via a `&mut`
-        // reader — `headers()` only needs `&self`, so this borrow is over
-        // and done before that mutable one starts.
-        let agent_header = request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("X-Bloomery-Agent"))
-            .map(|h| h.value.as_str().to_string());
-        match read_request(&mut request) {
-            Ok((method, mut segments, body)) => {
-                let is_probe = crate::post::take_probe_mark(&mut segments);
-                if let Err(refusal) = request_guard::check_content_type(&request, &body) {
-                    respond_json(request, refusal.status(), &refusal.body(is_v1));
-                    continue;
-                }
-                if let Some(runtime) = passthrough {
-                    let cfg = &runtime.cfg;
-                    let is_pagers = cfg.stays_native(agent_header.is_some(), is_probe, &body);
-                    if !is_pagers && cfg.should_forward(&method, &segments, &body) {
-                        let path = format!("/{}", segments.join("/"));
-                        let serialize_chat = runtime.cfg.is_chat_forward(&method, &segments, &body);
-                        let runtime = runtime.clone();
-                        lane.detach(move || {
-                            let _guard = if serialize_chat {
-                                Some(
-                                    runtime
-                                        .gate
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                                )
-                            } else {
-                                None
-                            };
-                            runtime
-                                .cfg
-                                .forward(request, runtime.port, &method, &path, &body);
-                        });
-                        continue;
-                    }
-                }
-                if method == "GET" && segments.as_slice() == ["health"] {
-                    respond_json(request, 200, &native_health(native_gate));
-                    continue;
-                }
-                if let Some(gate) = native_gate {
-                    if swap_gate::native_inference_request(&method, &segments) {
-                        let pager = Arc::clone(pager);
-                        let registry = Arc::clone(registry);
-                        let swap = swap.cloned();
-                        let memory = memory.cloned();
-                        let gate = gate.clone();
-                        let board = lane.board.clone();
-                        lane.detach(move || {
-                            if let Err(err) = gate.wait_until_ready() {
-                                eprintln!("bloomery-daemon: native inference waited out: {err}");
-                                respond_json(
-                                    request,
-                                    502,
-                                    &swap_gate::unavailable_body(&err, gate.unavailable_code()),
-                                );
-                                return;
-                            }
-                            dispatch_local(
-                                request,
-                                DispatchCtx {
-                                    pager: &pager,
-                                    board: board.as_ref(),
-                                    registry: &registry,
-                                    swap: swap.as_ref(),
-                                    memory: memory.as_ref(),
-                                },
-                                &method,
-                                &segments,
-                                &body,
-                                agent_header.as_deref(),
-                            );
-                        });
-                        continue;
-                    }
-                }
-                let is_status = method == "GET" && segments.as_slice() == ["status"];
-                // `/status` never waits on the pager, so it is not counted.
-                let waiting = (!is_status).then(|| WaiterGuard::enter(&lane.pager_waiters));
-                if waiting.as_ref().is_some_and(|w| w.is_last_worker()) {
-                    drop(waiting);
-                    // Every other worker may already be parked on the pager:
-                    // run this one off the pool so a worker stays free.
-                    let pager = Arc::clone(pager);
-                    let registry = Arc::clone(registry);
-                    let swap = swap.cloned();
-                    let memory = memory.cloned();
-                    let board = lane.board.clone();
-                    lane.detach(move || {
-                        dispatch_local(
-                            request,
-                            DispatchCtx {
-                                pager: &pager,
-                                board: board.as_ref(),
-                                registry: &registry,
-                                swap: swap.as_ref(),
-                                memory: memory.as_ref(),
-                            },
-                            &method,
-                            &segments,
-                            &body,
-                            agent_header.as_deref(),
-                        );
-                    });
-                    continue;
-                }
-                let _waiting = waiting;
-                dispatch_local(
-                    request,
-                    DispatchCtx {
-                        pager,
-                        board: lane.board.as_ref(),
-                        registry,
-                        swap,
-                        memory,
-                    },
-                    &method,
-                    &segments,
-                    &body,
-                    agent_header.as_deref(),
-                );
-            }
-            Err(BodyTooLarge) => respond_json(request, 413, &body_too_large(is_v1)),
+    };
+    if let Err(refusal) = request_guard::check_content_type(&head.headers, body.len()) {
+        return json(refusal.status(), &refusal.body(is_v1));
+    }
+    let method = head.method.as_str().to_string();
+    let mut segments: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let is_probe = crate::post::take_probe_mark(&mut segments);
+    let agent_header = request_guard::header(&head.headers, "x-bloomery-agent");
+    let place = head.extensions.get::<Place>().cloned();
+    // A body that is not UTF-8 reads as empty: malformed JSON is a per-route
+    // 400, not a transport failure.
+    let body = String::from_utf8(body).unwrap_or_default();
+
+    if let Some(PassthroughRuntime { cfg, gate }) = &app.passthrough {
+        let is_pagers = cfg.stays_native(agent_header.is_some(), is_probe, &body);
+        if !is_pagers && cfg.should_forward(&method, &segments, &body) {
+            let path = format!("/{}", segments.join("/"));
+            let gate = cfg
+                .is_chat_forward(&method, &segments, &body)
+                .then(|| Arc::clone(gate));
+            let cfg = cfg.clone();
+            let (send, answer) = oneshot::channel();
+            tokio::spawn(async move {
+                let _place = place;
+                let _turn = match gate {
+                    Some(gate) => Some(gate.lock_owned().await),
+                    None => None,
+                };
+                cfg.forward(send, &method, &path, &body).await;
+            });
+            return answer.await.unwrap_or_else(|_| empty(500));
         }
     }
+
+    let job = move || {
+        let _place = place;
+        if method == "GET" && segments.as_slice() == ["health"] {
+            return json(200, &native_health(app.native_gate.as_ref()));
+        }
+        if let Some(gate) = &app.native_gate {
+            if swap_gate::native_inference_request(&method, &segments) {
+                if let Err(err) = gate.wait_until_ready() {
+                    eprintln!("bloomery-daemon: native inference waited out: {err}");
+                    let body = swap_gate::unavailable_body(&err, gate.unavailable_code());
+                    return json(502, &body);
+                }
+            }
+        }
+        dispatch_local(&app, &method, &segments, &body, agent_header.as_deref())
+    };
+    // An answer that panicked is a bare 500. The lock it held is poisoned,
+    // and every later request says so by name.
+    tokio::task::spawn_blocking(job)
+        .await
+        .unwrap_or_else(|_| empty(500))
 }
 
 fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
@@ -638,69 +552,47 @@ fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
     })
 }
 
-struct DispatchCtx<'a, S: Substrate> {
-    pager: &'a Arc<Mutex<Pager<S>>>,
-    board: Option<&'a Arc<StatusBoard>>,
-    registry: &'a Arc<TaskRegistry>,
-    swap: Option<&'a Arc<SwapContext>>,
-    memory: Option<&'a Arc<MemoryContext>>,
-}
-
 fn dispatch_local<S: Substrate + Send + 'static>(
-    request: Request,
-    ctx: DispatchCtx<'_, S>,
+    app: &App<S>,
     method: &str,
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
-) {
-    if segments.first().map(String::as_str) == Some("v1") {
-        let result = api_v1::dispatch(ctx.pager, method, segments, body, agent_header);
-        respond_v1(request, result);
-    } else if let Some((status, value)) =
-        api_task::dispatch(ctx.pager, ctx.registry, ctx.memory, method, segments, body)
-    {
-        match value {
-            Some(value) => respond_json(request, status, &value),
-            None => respond_empty(request, status),
-        }
-    } else if let Some((status, value)) = {
-        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        api_memory::dispatch(ctx.memory, method, &parts)
-    } {
-        match value {
-            Some(value) => respond_json(request, status, &value),
-            None => respond_empty(request, status),
-        }
-    } else {
-        match api_native::dispatch(
-            ctx.pager,
-            ctx.board.map(Arc::as_ref),
-            ctx.swap,
-            ctx.memory,
+) -> Response {
+    let memory = app.memory.as_ref();
+    let (status, value) = if segments.first().map(String::as_str) == Some("v1") {
+        return v1(api_v1::dispatch(
+            &app.pager,
             method,
             segments,
             body,
-        ) {
-            (status, Some(value)) => respond_json(request, status, &value),
-            (status, None) => respond_empty(request, status),
-        }
+            agent_header,
+        ));
+    } else if let Some(answer) =
+        api_task::dispatch(&app.pager, &app.registry, memory, method, segments, body)
+    {
+        answer
+    } else if let Some(answer) = {
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+        api_memory::dispatch(memory, method, &parts)
+    } {
+        answer
+    } else {
+        api_native::dispatch(
+            &app.pager,
+            app.board.as_deref(),
+            app.swap.as_ref(),
+            memory,
+            method,
+            segments,
+            body,
+        )
+    };
+    match value {
+        Some(value) => json(status, &value),
+        None => empty(status),
     }
 }
-
-/// True for the specific `io::Error` `tiny_http::Server::recv()` returns
-/// when `Server::unblock()` woke a blocked receiver on purpose (see
-/// `ServerHandle::shutdown`). tiny_http 0.12 collapses that deliberate
-/// signal and a real connection/accept fault into the same
-/// `io::Result<Request>::Err`; this exact kind + message (`messages_queue`'s
-/// `Control::Unblock` maps to `IoError::new(IoErrorKind::Other, "thread
-/// unblocked")`) is the only thing that tells them apart.
-fn is_shutdown_signal(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::Other && e.to_string() == "thread unblocked"
-}
-
-/// The request's declared or actual body exceeded [`MAX_BODY_BYTES`].
-struct BodyTooLarge;
 
 /// The refusal in the shape of the surface it was asked on: OpenAI clients
 /// show `error.message` and nothing else.
@@ -719,92 +611,77 @@ fn body_too_large(is_v1: bool) -> serde_json::Value {
     }
 }
 
-/// Method name, `/`-split non-empty path segments (query string dropped),
-/// and body — read off `req` without consuming it, since routing happens
-/// before `req.respond(..)` can be called.
-///
-/// `Content-Length` is client-controlled, so the read is bounded to
-/// [`MAX_BODY_BYTES`] `+ 1` regardless of what the client declared: reading
-/// one byte past the cap (rather than exactly at it) is what lets an
-/// exactly-at-cap body be told apart from a genuinely oversized one without
-/// ever buffering more than `MAX_BODY_BYTES + 1` bytes in memory.
-fn read_request(req: &mut Request) -> Result<(String, Vec<String>, String), BodyTooLarge> {
-    let method = req.method().as_str().to_string();
-    let path = req.url().split('?').next().unwrap_or("");
-    let segments = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut body = String::new();
-    // A client that sent non-UTF-8 bytes leaves `body` short or empty
-    // rather than hanging or panicking the worker — malformed JSON is a
-    // per-route 400, not a transport failure.
-    let _ = req
-        .as_reader()
-        .take(MAX_BODY_BYTES + 1)
-        .read_to_string(&mut body);
-    if body.len() as u64 > MAX_BODY_BYTES {
-        return Err(BodyTooLarge);
+fn body_too_slow(is_v1: bool) -> serde_json::Value {
+    let detail = format!(
+        "nothing more of the request came for {} seconds",
+        LIMITS.body.as_secs()
+    );
+    if is_v1 {
+        serde_json::json!({"error": {
+            "message": detail,
+            "type": "invalid_request_error",
+            "code": "request_timeout",
+        }})
+    } else {
+        serde_json::json!({"error": "request_timeout", "detail": detail})
     }
-    Ok((method, segments, body))
 }
 
-/// Serializes `value` as a JSON body and responds with `status`.
-fn respond_json(req: Request, status: u16, value: &serde_json::Value) {
+fn with_body(status: u16, content_type: &'static str, body: String) -> Response {
+    let mut response = empty(status);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    *response.body_mut() = Body::from(body);
+    response
+}
+
+/// Serializes `value` as a JSON body with `status`.
+pub(crate) fn json(status: u16, value: &serde_json::Value) -> Response {
     let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    let content_type = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-        .expect("static header is valid ASCII");
-    let mut response = Response::from_string(body)
-        .with_status_code(StatusCode(status))
-        .with_header(content_type);
+    let mut response = with_body(status, "application/json", body);
     if status == 409 {
-        if let Some(header) = value["retry_after_ms"].as_u64().map(retry_after_header) {
-            response = response.with_header(header);
+        if let Some(ms) = value["retry_after_ms"].as_u64() {
+            // Whole seconds, rounded up so a client that honours it is
+            // never early.
+            let secs = HeaderValue::from(ms.div_ceil(1000).max(1));
+            response.headers_mut().insert(header::RETRY_AFTER, secs);
         }
     }
-    let _ = req.respond(response);
+    response
 }
 
-/// `Retry-After` for a refusal that says when a retry can place it: whole
-/// seconds, rounded up so a client that honours it is never early.
-pub(crate) fn retry_after_header(ms: u64) -> Header {
-    let secs = ms.div_ceil(1000).max(1).to_string();
-    Header::from_bytes(&b"Retry-After"[..], secs.as_bytes()).expect("digits are valid ASCII")
+/// `status` and an empty body (the `204`s).
+fn empty(status: u16) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status.try_into().expect("a status this daemon chose");
+    response
 }
 
-/// Responds with `status` and an empty body (the `204`s).
-fn respond_empty(req: Request, status: u16) {
-    let _ = req.respond(Response::empty(StatusCode(status)));
-}
-
-/// Writes a `/v1` response: JSON gets `Content-Type: application/json`
-/// exactly like the native API, SSE gets `Content-Type: text/event-stream`
-/// (Task 15's `stream:true`, D3) — this is the one place that content type
-/// is chosen, so a route can never send SSE framing under a JSON header or
-/// vice versa. Any headers the route asked for (`X-Bloomery-Template`) are
-/// layered on afterward.
-fn respond_v1(req: Request, result: V1Result) {
-    let (content_type, body) = match result.body {
-        V1Body::Json(value) => (
+/// A `/v1` answer: JSON gets `Content-Type: application/json` exactly like
+/// the native API, SSE gets `Content-Type: text/event-stream` (Task 15's
+/// `stream:true`, D3) — this is the one place that content type is chosen,
+/// so a route can never send SSE framing under a JSON header or vice versa.
+/// Any headers the route asked for (`X-Bloomery-Template`) are layered on
+/// afterward.
+fn v1(result: V1Result) -> Response {
+    let mut response = match result.body {
+        V1Body::Json(value) => with_body(
+            result.status,
             "application/json",
             serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string()),
         ),
-        V1Body::Sse(body) => ("text/event-stream", body),
+        V1Body::Sse(body) => with_body(result.status, "text/event-stream", body),
     };
-    let content_type = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())
-        .expect("static header is valid ASCII");
-    let mut response = Response::from_string(body)
-        .with_status_code(StatusCode(result.status))
-        .with_header(content_type);
     for (name, value) in result.headers {
-        if let Ok(h) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
-            response = response.with_header(h);
+        // A header that cannot be sent is dropped rather than failing the
+        // whole answer. The routes name only static ASCII ones today.
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().append(name, value);
         }
-        // An invalid header value (non-ASCII) is dropped rather than
-        // failing the whole response — `X-Bloomery-Template` is always one
-        // of two static ASCII strings today, so this path is unreachable in
-        // practice, not a silent data loss risk.
     }
-    let _ = req.respond(response);
+    response
 }

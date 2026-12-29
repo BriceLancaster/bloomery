@@ -52,12 +52,8 @@ pub fn http(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
 /// Strips HTTP/1.1 chunked framing: `{hex-size}\r\n{data}\r\n` repeated, then
 /// a `0` chunk.
 ///
-/// tiny_http answers a response larger than its write buffer (8 KiB) with
-/// `Transfer-Encoding: chunked` instead of a `Content-Length`, so such a body
-/// is not JSON until the framing comes off — a `GET .../task/{id}` whose steps
-/// carry real file observations passes that size easily. Without this, a large
-/// response failed to parse with a bare `trailing characters` serde error that
-/// named neither chunking nor the size that caused it.
+/// A server may send any answer in chunks instead of with a
+/// `Content-Length`, and such a body is not JSON until the framing comes off.
 ///
 /// Byte-oriented on purpose: a chunk boundary may fall in the middle of a
 /// multi-byte UTF-8 character, so the chunks are concatenated as bytes and
