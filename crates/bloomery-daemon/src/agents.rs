@@ -9,6 +9,11 @@
 //! [`ImageFetch::StaleDigest`] is a distinct, non-error variant from
 //! [`ImageFetch::Missing`].
 //!
+//! A substrate that writes its images to a file itself
+//! (`Substrate::save_state_to`) skips the RAM tier: the file goes straight
+//! into the spill tier and is read from there, so an agent of any length
+//! takes no RAM while it is paged out.
+//!
 //! Every spilled image also records its exact byte length at spill time.
 //! `take` re-checks that length against what it actually reads off disk
 //! before handing the bytes to a caller: a substrate's `set_data_ext` call
@@ -142,13 +147,60 @@ struct RamEntry {
     bytes: Vec<u8>,
 }
 
-/// An NVMe-spilled image: where it lives on disk, which model digest it was
-/// saved under, and the byte length it was written with — the ground truth
-/// `take` checks a disk read against before trusting it.
+/// An image in the NVMe tier, and the byte length it was written with — the
+/// ground truth `take` checks the file against before trusting it. The file
+/// is deleted with this value: each is gigabytes at a large window, and
+/// nothing else refers to it.
+#[derive(Debug)]
+pub struct ImageFile {
+    path: PathBuf,
+    len: u64,
+}
+
+impl ImageFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ImageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// An NVMe-spilled image and the model digest it was saved under.
 struct SpillEntry {
     digest: String,
-    len: u64,
-    path: PathBuf,
+    file: ImageFile,
+}
+
+/// An image on its way from the store into a context.
+#[derive(Debug)]
+pub enum Image {
+    Ram(Vec<u8>),
+    Nvme(ImageFile),
+}
+
+impl Image {
+    pub fn len(&self) -> u64 {
+        match self {
+            Image::Ram(bytes) => bytes.len() as u64,
+            Image::Nvme(file) => file.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The tier's name in the journal.
+    pub fn tier(&self) -> &'static str {
+        match self {
+            Image::Ram(_) => "ram",
+            Image::Nvme(_) => "nvme",
+        }
+    }
 }
 
 /// The tokens a KV image holds, kept beside it (see [`ImageStore::put_tokens`]).
@@ -176,17 +228,16 @@ pub struct ImageStore {
 /// The result of [`ImageStore::take`].
 #[derive(Debug)]
 pub enum ImageFetch {
-    /// Found in the RAM tier.
-    Ram(Vec<u8>),
-    /// Found in the NVMe tier and read back intact.
-    Nvme(Vec<u8>),
+    /// Found in the tier the image says, whole. An image from the NVMe tier
+    /// is still in its file.
+    Found(Image),
     /// An image exists for this id, but under a different model digest —
     /// invalidation, not an error. The stale entry is dropped.
     StaleDigest,
     /// No image at all for this id.
     Missing,
-    /// An NVMe image was found under the expected digest, but the bytes
-    /// read off disk don't match the length recorded at spill time.
+    /// An NVMe image was found under the expected digest, but its file
+    /// doesn't have the length recorded at spill time.
     Corrupt,
 }
 
@@ -271,9 +322,7 @@ impl ImageStore {
     /// image the id's owner already moved past instead of reporting it
     /// gone.
     pub fn put_ram(&mut self, id: &str, digest: &str, bytes: Vec<u8>) {
-        if let Some(old) = self.spilled.remove(id) {
-            let _ = std::fs::remove_file(&old.path);
-        }
+        self.spilled.remove(id);
         self.ram.insert(
             id.to_string(),
             RamEntry {
@@ -283,10 +332,38 @@ impl ImageStore {
         );
     }
 
+    /// Where a new image of `id` belongs in the NVMe tier, for a substrate
+    /// that writes it itself. An image `id` already has is dropped: it holds
+    /// less than the context about to be saved.
+    pub fn new_file(&mut self, id: &str, digest: &str) -> PathBuf {
+        self.drop_image(id);
+        self.spill_dir.join(format!("{id}.{digest}.kvimg"))
+    }
+
+    /// Takes the image that was written, whole, to [`ImageStore::new_file`]'s
+    /// path into the NVMe tier, with the tokens it holds.
+    pub fn put_file(&mut self, id: &str, digest: &str, len: u64, tokens: Option<Vec<i32>>) {
+        let path = self.spill_dir.join(format!("{id}.{digest}.kvimg"));
+        self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
+        self.put_tokens(id, digest, tokens);
+        self.spill_tokens(id);
+    }
+
+    /// Puts an image that [`ImageStore::take`] gave out back into its tier.
+    pub fn put_back(&mut self, id: &str, digest: &str, image: Image) {
+        match image {
+            Image::Ram(bytes) => self.put_ram(id, digest, bytes),
+            Image::Nvme(file) => {
+                let digest = digest.to_string();
+                self.spilled
+                    .insert(id.to_string(), SpillEntry { digest, file });
+            }
+        }
+    }
+
     /// Moves `id`'s RAM image to the NVMe tier, writing
-    /// `{id}.{digest}.kvimg` under the spill dir. Any previously spilled
-    /// file for `id` under a different digest is removed so re-spilling
-    /// after a model change doesn't leak orphaned files.
+    /// `{id}.{digest}.kvimg` under the spill dir. An older spilled file for
+    /// `id` cannot exist here: [`ImageStore::put_ram`] removed it.
     ///
     /// The RAM entry is only removed once the disk write has actually
     /// succeeded: if the write fails (out of space, I/O error, permission
@@ -308,19 +385,7 @@ impl ImageStore {
         let entry = self.ram.remove(id).expect("checked present above");
         let len = entry.bytes.len() as u64;
 
-        let old = self.spilled.insert(
-            id.to_string(),
-            SpillEntry {
-                digest: entry.digest,
-                len,
-                path: path.clone(),
-            },
-        );
-        if let Some(old) = old {
-            if old.path != path {
-                let _ = std::fs::remove_file(&old.path);
-            }
-        }
+        self.put_back(id, &entry.digest, Image::Nvme(ImageFile { path, len }));
         self.spill_tokens(id);
         Ok(())
     }
@@ -335,9 +400,7 @@ impl ImageStore {
     /// so a stray image never outlives the agent id it was tagged for.
     pub fn drop_image(&mut self, id: &str) {
         self.ram.remove(id);
-        if let Some(spilled) = self.spilled.remove(id) {
-            let _ = std::fs::remove_file(&spilled.path);
-        }
+        self.spilled.remove(id);
         self.put_tokens(id, "", None);
     }
 
@@ -345,33 +408,32 @@ impl ImageStore {
     ///
     /// Checks the RAM tier first, then NVMe. A digest mismatch in either
     /// tier drops the stale entry and returns [`ImageFetch::StaleDigest`].
-    /// An NVMe hit is only trusted once the bytes actually read back match
-    /// the length recorded at [`ImageStore::spill`] time; a mismatch
-    /// returns [`ImageFetch::Corrupt`] instead of handing back a
-    /// truncated or padded image.
+    /// An NVMe hit is only trusted once its file has the length recorded when
+    /// it was written; a mismatch returns [`ImageFetch::Corrupt`] instead of
+    /// handing back a truncated or padded image.
     ///
-    /// The file goes with its entry whatever the outcome: nothing refers to
-    /// it afterwards, and each is gigabytes at a large window.
+    /// The entry is gone whatever the outcome, and the file goes with the
+    /// [`ImageFile`]. A caller that could not use the image yet gives it back
+    /// with [`ImageStore::put_back`].
     pub fn take(&mut self, id: &str, expect_digest: &str) -> ImageFetch {
         if let Some(entry) = self.ram.remove(id) {
             if entry.digest != expect_digest {
                 return ImageFetch::StaleDigest;
             }
-            return ImageFetch::Ram(entry.bytes);
+            return ImageFetch::Found(Image::Ram(entry.bytes));
         }
 
         if let Some(spilled) = self.spilled.remove(id) {
-            let fetched = if spilled.digest != expect_digest {
-                ImageFetch::StaleDigest
-            } else {
-                match std::fs::read(&spilled.path) {
-                    Ok(bytes) if bytes.len() as u64 == spilled.len => ImageFetch::Nvme(bytes),
-                    Ok(_) => ImageFetch::Corrupt,
-                    Err(_) => ImageFetch::Missing,
+            if spilled.digest != expect_digest {
+                return ImageFetch::StaleDigest;
+            }
+            return match std::fs::metadata(&spilled.file.path) {
+                Ok(on_disk) if on_disk.len() == spilled.file.len => {
+                    ImageFetch::Found(Image::Nvme(spilled.file))
                 }
+                Ok(_) => ImageFetch::Corrupt,
+                Err(_) => ImageFetch::Missing,
             };
-            let _ = std::fs::remove_file(&spilled.path);
-            return fetched;
         }
 
         ImageFetch::Missing
