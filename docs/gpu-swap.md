@@ -269,6 +269,10 @@ agent_memory_lost` once, and the one after it starts empty. Suspended agents
 load back from their saved image, and chats without an agent header are not
 affected.
 
+Restart the daemon whenever you change the Basalt version. Basalt refuses an
+image that a version with another image format saved, and an agent whose image
+is refused starts empty. That is said only in the journal.
+
 A Basalt whose engine crashed or was unloaded still answers, without a model.
 The next native request has it load the model, under the swap lock, so a swap
 asked for meanwhile is told that the GPU is busy. A Basalt that is not running

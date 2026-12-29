@@ -645,11 +645,12 @@ impl Template {
         }
     }
 
-    /// Drops what the format leaves around the answer: an end-of-turn token,
-    /// and for the fallback also leaked turns and the space after the colon.
+    /// Drops what the format leaves around the answer: an end-of-turn token, a
+    /// thinking block nobody asked for, and for the fallback also leaked turns
+    /// and the space after the colon.
     fn clean_reply(self, text: &str, turns: &[ChatTurn<'_>]) -> String {
         match self {
-            Template::Model => chat_stops::strip_eos(text).to_string(),
+            Template::Model => chat_stops::strip_thinking(chat_stops::strip_eos(text)).to_string(),
             Template::Fallback => {
                 let pairs: Vec<_> = turns.iter().map(|t| (t.role, t.content)).collect();
                 let text = text.strip_prefix(' ').unwrap_or(text);
