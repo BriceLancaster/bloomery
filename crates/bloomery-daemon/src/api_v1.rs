@@ -15,13 +15,12 @@
 //! trailing `"assistant:"`, and says `fallback`. A template that refuses the
 //! messages is a `400`, never a quiet switch to the fallback.
 //!
-//! **Streaming (D3):** `stream:true` gets real SSE wire format
-//! (`Content-Type: text/event-stream`, `data: ...` lines, terminal
-//! `data: [DONE]`), but Phase 1 buffers: the whole reply is generated
-//! first, then emitted as one delta chunk followed by a final chunk
-//! carrying `usage`. Token-incremental streaming needs a streaming
-//! `Substrate::infer`, which does not exist yet — a documented Phase 1
-//! limit, not a hidden one.
+//! **Streaming (D3):** `stream:true` answers with server-sent events, one
+//! for each piece of the reply as the model makes it, then a final chunk
+//! that carries `usage`, then `data: [DONE]`. The answer starts with the
+//! first piece, so a refusal before it keeps its own status. A failure after
+//! it is an `error` event, and no `[DONE]` follows. What the shim cuts from a
+//! reply is never sent first and missed later ([`CleanStream`]).
 //!
 //! **Session binding:** `X-Bloomery-Agent: <id>` must name an agent that
 //! already exists (created via the native `POST /agents`, Task 14) — this
@@ -52,10 +51,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use bloomery_substrate::{ChatTurn, InferOptions, StopFlag, Substrate};
+use bloomery_substrate::contract::VerifiedReply;
+use bloomery_substrate::{ChatTurn, InferOptions, Substrate};
 
 use crate::api_native::lock_pager;
-use crate::chat_stops;
+use crate::chat_stops::{self, CleanStream};
+use crate::http::client::{Client, Events};
 use crate::pager::{Pager, PagerError};
 use crate::swap_gate::{self, LockFault};
 
@@ -65,24 +66,11 @@ use crate::swap_gate::{self, LockFault};
 /// `prompt_too_large` refusal driven entirely by a field they never set.
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
-/// The wire's terminal SSE event, verbatim (D3): a bare `data: [DONE]`
-/// line, blank-line terminated like every other SSE event.
-const SSE_DONE: &str = "data: [DONE]\n\n";
-
-/// One `/v1` response body: either a JSON document or a pre-rendered SSE
-/// event stream. `http.rs` picks the `Content-Type` from which variant this
-/// is — the one place that decision is made, so a route can't accidentally
-/// send SSE framing with a JSON content type or vice versa.
-pub(crate) enum V1Body {
-    Json(Value),
-    Sse(String),
-}
-
-/// `dispatch`'s result: a status, a body, and any headers this route wants
-/// set (`X-Bloomery-Template`, currently the only one).
+/// `dispatch`'s result: a status, a JSON body, and any headers this route
+/// wants set (`X-Bloomery-Template`, currently the only one).
 pub(crate) struct V1Result {
     pub status: u16,
-    pub body: V1Body,
+    pub body: Value,
     pub headers: Vec<(&'static str, String)>,
 }
 
@@ -90,7 +78,7 @@ impl V1Result {
     fn json(status: u16, value: Value) -> Self {
         Self {
             status,
-            body: V1Body::Json(value),
+            body: value,
             headers: Vec::new(),
         }
     }
@@ -302,7 +290,7 @@ pub(crate) fn dispatch<S: Substrate>(
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
-    client: &StopFlag,
+    client: &Client,
 ) -> V1Result {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
@@ -380,7 +368,7 @@ fn chat_completions<S: Substrate>(
     pager: &Mutex<Pager<S>>,
     body: &str,
     agent_header: Option<&str>,
-    client: &StopFlag,
+    client: &Client,
 ) -> V1Result {
     let req: ChatCompletionReq = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -423,7 +411,7 @@ fn chat_completions<S: Substrate>(
     };
     // Its turn came after the client had left: no agent is made for it, and
     // none is moved out of the way.
-    if client.is_stopped() {
+    if client.left().is_stopped() {
         let (status, value) = map_error(&PagerError::Stopped, None);
         return V1Result::json(status, value);
     }
@@ -489,19 +477,37 @@ fn chat_completions<S: Substrate>(
     // `\nuser:` boundary so a completion cannot run on into another turn;
     // other leaks are stripped after infer; see `chat_stops`.
     let mut template = Template::Fallback;
+    let created = unix_now();
+    let mut stream = req.stream.unwrap_or(false).then(|| ChatStream {
+        client,
+        id: format!("chatcmpl-{agent_id}-{created}"),
+        created,
+        model: &req.model,
+        template,
+        clean: CleanStream::of_fallback(),
+        events: None,
+    });
     let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
         Some(prompt) => {
             template = Template::Model;
-            let opts = InferOptions::new(max_tokens).with_stop_flag(client);
+            if let Some(stream) = &mut stream {
+                stream.template = template;
+                stream.clean = CleanStream::of_template();
+            }
+            let mut opts = InferOptions::new(max_tokens).with_stop_flag(client.left());
+            let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
+            opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
             p.infer_with(&agent_id, &prompt, opts)
         }
         // The fallback prompt is built here, so its message text is
         // defused here: the substrate tokenizes control tokens in it, and a
         // message must not be able to open a turn of its own.
         None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
-            let opts = InferOptions::new(max_tokens)
+            let mut opts = InferOptions::new(max_tokens)
                 .with_stop(Some(chat_stops::DEFAULT_CHAT_STOP))
-                .with_stop_flag(client);
+                .with_stop_flag(client.left());
+            let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
+            opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
             p.infer_with(&agent_id, &fallback_prompt(&turns, &vocab), opts)
         }),
     });
@@ -540,31 +546,16 @@ fn chat_completions<S: Substrate>(
 
     match infer_result {
         Ok(reply) => {
-            let created = unix_now();
-            let completion_id = format!("chatcmpl-{agent_id}-{created}");
-            let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
-            let headers = vec![("X-Bloomery-Template", template.name().to_string())];
             let content = template.clean_reply(&reply.text, &turns);
             let finish = finish_reason(&reply.text, reply.completion_tokens, max_tokens, template);
-            if req.stream.unwrap_or(false) {
-                let sse = render_sse(
-                    &completion_id,
-                    created,
-                    &req.model,
-                    &content,
-                    finish,
-                    reply.prompt_tokens,
-                    reply.completion_tokens,
-                    total_tokens,
-                );
-                V1Result {
-                    status: 200,
-                    body: V1Body::Sse(sse),
-                    headers,
-                }
-            } else {
-                let value = json!({
-                    "id": completion_id,
+            if let Some(stream) = stream {
+                stream.finish(&reply, &content, finish);
+                return V1Result::json(200, Value::Null); // answered already
+            }
+            V1Result {
+                status: 200,
+                body: json!({
+                    "id": format!("chatcmpl-{agent_id}-{created}"),
                     "object": "chat.completion",
                     "created": created,
                     "model": req.model,
@@ -573,21 +564,18 @@ fn chat_completions<S: Substrate>(
                         "message": {"role": "assistant", "content": content},
                         "finish_reason": finish,
                     }],
-                    "usage": {
-                        "prompt_tokens": reply.prompt_tokens,
-                        "completion_tokens": reply.completion_tokens,
-                        "total_tokens": total_tokens,
-                    },
-                });
-                V1Result {
-                    status: 200,
-                    body: V1Body::Json(value),
-                    headers,
-                }
+                    "usage": usage(&reply),
+                }),
+                headers: vec![("X-Bloomery-Template", template.name().to_string())],
             }
         }
         Err(e) => {
             let (status, value) = map_error(&e, bound_by.as_deref());
+            // The status is out once the stream has begun.
+            if let Some(events) = stream.and_then(|s| s.events) {
+                events.event(&value);
+                events.finish();
+            }
             let mut result = V1Result::json(status, value);
             // The residency refusal's retry hint, as the header OpenAI
             // clients already honour on a 503.
@@ -680,49 +668,75 @@ fn fallback_prompt(turns: &[ChatTurn<'_>], vocab: &[String]) -> String {
     out
 }
 
-/// Renders the buffered-SSE wire format D3 calls for: one delta chunk
-/// carrying the whole reply, one final chunk carrying real `usage`, then
-/// the terminal `data: [DONE]`. See the module doc's "Streaming" note for
-/// why this is buffered rather than token-incremental in Phase 1.
-#[allow(clippy::too_many_arguments)]
-fn render_sse(
-    id: &str,
+/// A `stream:true` answer. It begins with the first text there is.
+struct ChatStream<'a> {
+    client: &'a Client,
+    /// The fields every chunk repeats.
+    id: String,
     created: u64,
-    model: &str,
-    text: &str,
-    finish: &str,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    total_tokens: u64,
-) -> String {
-    let delta_chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {"role": "assistant", "content": text},
-            "finish_reason": Value::Null,
-        }],
-    });
-    let final_chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish,
-        }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        },
-    });
-    format!("data: {delta_chunk}\n\ndata: {final_chunk}\n\n{SSE_DONE}")
+    model: &'a str,
+    template: Template,
+    clean: CleanStream,
+    events: Option<Events>,
+}
+
+impl ChatStream<'_> {
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        })
+    }
+
+    /// A piece of the reply as the model made it.
+    fn hear(&mut self, text: &str) {
+        let piece = self.clean.push(text).to_string();
+        if !piece.is_empty() {
+            self.say(&piece);
+        }
+    }
+
+    fn say(&mut self, content: &str) {
+        let first = self.events.is_none();
+        let delta = if first {
+            json!({"role": "assistant", "content": content})
+        } else {
+            json!({"content": content})
+        };
+        let chunk = self.chunk(delta, None);
+        self.events
+            .get_or_insert_with(|| {
+                self.client
+                    .stream(&[("x-bloomery-template", self.template.name())])
+            })
+            .event(&chunk);
+    }
+
+    fn finish(mut self, reply: &VerifiedReply, content: &str, finish: &str) {
+        let rest = self.clean.rest(content);
+        // Every stream has one chunk that names the role.
+        if self.events.is_none() || !rest.is_empty() {
+            self.say(rest);
+        }
+        let mut last = self.chunk(json!({}), Some(finish));
+        last["usage"] = usage(reply);
+        if let Some(events) = self.events {
+            events.event(&last);
+            events.line("[DONE]");
+            events.finish();
+        }
+    }
+}
+
+fn usage(reply: &VerifiedReply) -> Value {
+    json!({
+        "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "total_tokens": u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens),
+    })
 }
 
 fn unix_now() -> u64 {

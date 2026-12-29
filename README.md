@@ -148,7 +148,10 @@ semantic store, appliance boot) is not built. See
   inside a message are passed on as plain text. Other substrates get a
   plain `role: content` prompt (`X-Bloomery-Template: fallback`), and
   turns the model leaks in that format are stripped from the reply, as
-  are EOS tokens such as `<|endoftext|>`. A `.basalt` pack can also sit
+  are EOS tokens such as `<|endoftext|>`. With `stream: true` both `/v1`
+  and `/agents/{id}/infer` send the reply while it is made: `/v1` in
+  OpenAI's events, `infer` as `{"text"}` pieces and a last
+  `{"done": true}` with the counts. A `.basalt` pack can also sit
   in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
   by the pager. Native inference waits on the GPU-swap lock, and
@@ -320,9 +323,6 @@ Limits after Phase 2a, all known and none hidden:
   so every turn re-reads all of it: kvpress measured one session growing to
   8k tokens at 130 s on `/v1` against 33 s on the native API, where an agent
   keeps its KV and each infer adds only the new turn.
-* **`/v1` streaming is buffered.** `stream: true` returns real SSE framing, but
-  the whole completion is generated first and then written. The shape is
-  compatible, the latency benefit is not there.
 * **POST costs ~110 s per model per boot**, sequentially, and the daemon
   provisionally admits unprofiled models for that whole window (journaled).
   Set `assay.enabled = false` to skip it, and `allow_unprofiled = true` if you
@@ -354,7 +354,8 @@ Limits after Phase 2a, all known and none hidden:
   `infer` closes, the reply stops within a moment, its turn is undone and no
   budget is charged. One that was still waiting never starts. Every other
   route runs to its end. A Basalt that does not stream native replies
-  finishes the reply it has started, and that turn stays.
+  finishes the reply it has started, and that turn stays. It also gives a
+  streamed reply in one piece.
 * **Localhost only.** It binds `127.0.0.1` and nothing else. A client that
   stops in the middle of a request loses its connection: after 30 s inside a
   body, after 120 s inside the head or between two requests. At most 128

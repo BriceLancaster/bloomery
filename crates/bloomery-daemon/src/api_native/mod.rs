@@ -42,8 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde_json::{json, Value};
 
-use bloomery_substrate::{StopFlag, Substrate};
+use bloomery_substrate::Substrate;
 
+use crate::http::client::Client;
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, PagerError, StatusBoard};
 use crate::swap::SwapContext;
@@ -76,8 +77,8 @@ pub(crate) type ApiResult = (u16, Option<Value>);
 /// `/status` can answer while inference holds the pager's lock. `None` makes
 /// `/status` wait for the lock, as it always used to.
 ///
-/// `client` is set once the client has left, which ends an `infer`. The other
-/// routes run to their end.
+/// `client` says when the client has left, which ends an `infer`, and takes
+/// the reply of a streamed one. The other routes run to their end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     pager: &Arc<Mutex<Pager<S>>>,
@@ -87,7 +88,7 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     method: &str,
     segments: &[String],
     body: &str,
-    client: &StopFlag,
+    client: &Client,
 ) -> ApiResult {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {

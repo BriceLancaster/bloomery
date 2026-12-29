@@ -8,7 +8,9 @@ use axum::body::Body;
 use hyper::body::{Bytes, Frame};
 use tokio::sync::mpsc;
 
-type Piece = io::Result<Bytes>;
+use super::client::Leaving;
+
+pub(super) type Piece = io::Result<Bytes>;
 
 /// The writing end. Dropping it ends the body.
 pub(crate) struct Pieces(mpsc::Sender<Piece>);
@@ -21,6 +23,16 @@ pub(crate) struct ClientLeft;
 pub(crate) fn body() -> (Pieces, Body) {
     let (send, receive) = mpsc::channel(1);
     (Pieces(send), Body::new(Receiver(receive)))
+}
+
+/// A body whose writer never waits. `leaving` goes when the body does.
+pub(super) fn unbounded(leaving: Leaving) -> (mpsc::UnboundedSender<Piece>, Body) {
+    let (send, receive) = mpsc::unbounded_channel();
+    let body = Unbounded {
+        receive,
+        _leaving: leaving,
+    };
+    (send, Body::new(body))
 }
 
 impl Pieces {
@@ -55,6 +67,24 @@ impl hyper::body::Body for Receiver {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let piece = ready!(self.0.poll_recv(cx));
+        Poll::Ready(piece.map(|piece| piece.map(Frame::data)))
+    }
+}
+
+struct Unbounded {
+    receive: mpsc::UnboundedReceiver<Piece>,
+    _leaving: Leaving,
+}
+
+impl hyper::body::Body for Unbounded {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let piece = ready!(self.receive.poll_recv(cx));
         Poll::Ready(piece.map(|piece| piece.map(Frame::data)))
     }
 }

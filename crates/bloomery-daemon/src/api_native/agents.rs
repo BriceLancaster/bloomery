@@ -8,8 +8,10 @@ use std::sync::Mutex;
 
 use serde_json::json;
 
-use bloomery_substrate::{InferOptions, KvCacheType, StopFlag, Substrate};
+use bloomery_substrate::{InferOptions, KvCacheType, Substrate};
 
+use crate::chat_stops::{strip_eos, CleanStream};
+use crate::http::client::{Client, Events};
 use crate::pager::Pager;
 
 use super::{
@@ -34,6 +36,10 @@ struct CreateAgentReq {
 struct InferReq {
     prompt: String,
     max_tokens: u32,
+    /// Answers with server-sent events: `{"text": ...}` for each piece, then
+    /// `{"done": true, ...}` with the counts, or `{"error": ...}`.
+    #[serde(default)]
+    stream: bool,
 }
 
 pub(super) fn create_agent<S: Substrate>(pager: &Mutex<Pager<S>>, body: &str) -> ApiResult {
@@ -77,7 +83,7 @@ pub(super) fn infer<S: Substrate>(
     pager: &Mutex<Pager<S>>,
     id: &str,
     body: &str,
-    client: &StopFlag,
+    client: &Client,
 ) -> ApiResult {
     let req: InferReq = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -89,19 +95,50 @@ pub(super) fn infer<S: Substrate>(
     };
     // Protocol §11: the native `/agents/{id}/infer` surface is POST-related
     // and untouched by envelope-v3 — always `stop: None`.
-    let opts = InferOptions::new(req.max_tokens).with_stop_flag(client);
-    match p.infer_with(id, &req.prompt, opts) {
-        Ok(reply) => (
-            200,
-            Some(json!({
-                "text": reply.text,
+    let mut events: Option<Events> = None;
+    let mut clean = CleanStream::of_text();
+    let mut say = |text: &str| {
+        if !text.is_empty() {
+            let events = events.get_or_insert_with(|| client.stream(&[]));
+            events.event(&json!({ "text": text }));
+        }
+    };
+    let mut hear = |text: &str| say(clean.push(text));
+    let mut opts = InferOptions::new(req.max_tokens).with_stop_flag(client.left());
+    if req.stream {
+        opts.on_text = Some(&mut hear);
+    }
+    let result = p.infer_with(id, &req.prompt, opts);
+    drop(p);
+    let last = match result {
+        Ok(reply) if req.stream => {
+            say(clean.rest(strip_eos(&reply.text)));
+            json!({
+                "done": true,
                 "prompt_tokens": reply.prompt_tokens,
                 "completion_tokens": reply.completion_tokens,
                 "duration_ms": reply.duration_ms,
-            })),
-        ),
-        Err(e) => map_error(&e),
-    }
+            })
+        }
+        Ok(reply) => {
+            return (
+                200,
+                Some(json!({
+                    "text": strip_eos(&reply.text),
+                    "prompt_tokens": reply.prompt_tokens,
+                    "completion_tokens": reply.completion_tokens,
+                    "duration_ms": reply.duration_ms,
+                })),
+            )
+        }
+        Err(e) if events.is_none() => return map_error(&e),
+        // The status is out already.
+        Err(e) => map_error(&e).1.unwrap_or_default(),
+    };
+    let events = events.unwrap_or_else(|| client.stream(&[]));
+    events.event(&last);
+    events.finish();
+    (200, None)
 }
 
 pub(super) fn suspend<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {

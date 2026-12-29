@@ -26,14 +26,16 @@ use tokio::sync::{oneshot, watch, Semaphore};
 
 use bloomery_substrate::{StopFlag, Substrate};
 
+pub(crate) mod client;
 mod listen;
 pub(crate) mod stream;
 
+use self::client::{Client, Leaving};
 use self::listen::{listen, read_body, BodyError, Place, LIMITS};
 use crate::api_memory;
 use crate::api_native;
 use crate::api_task;
-use crate::api_v1::{self, V1Body, V1Result};
+use crate::api_v1::{self, V1Result};
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, StatusBoard};
 use crate::passthrough::PassthroughConfig;
@@ -523,10 +525,11 @@ async fn answer<S: Substrate + Send + 'static>(
         }
     }
 
-    let leaving = Leaving(StopFlag::new());
-    let client = leaving.0.clone();
-    let job = move || {
-        let _place = place;
+    let left = StopFlag::new();
+    let leaving = Leaving::new(left.clone());
+    let (send, answer) = oneshot::channel();
+    let client = Client::new(left, send);
+    let respond = move |client: &Client| {
         if method == "GET" && segments.as_slice() == ["health"] {
             return json(200, &native_health(app.native_gate.as_ref()));
         }
@@ -545,24 +548,18 @@ async fn answer<S: Substrate + Send + 'static>(
             &segments,
             &body,
             agent_header.as_deref(),
-            &client,
+            client,
         )
     };
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        client.answer(respond(&client));
+    });
     // An answer that panicked is a bare 500. The lock it held is poisoned,
     // and every later request says so by name.
-    tokio::task::spawn_blocking(job)
-        .await
-        .unwrap_or_else(|_| empty(500))
-}
-
-/// Stops the inference of a client that is gone. hyper drops the future that
-/// makes an answer once the connection it is for has ended.
-struct Leaving(StopFlag);
-
-impl Drop for Leaving {
-    fn drop(&mut self) {
-        self.0.stop();
-    }
+    let answer = answer.await.unwrap_or_else(|_| empty(500));
+    leaving.answered();
+    answer
 }
 
 fn native_health(native_gate: Option<&SwapGateConfig>) -> serde_json::Value {
@@ -582,7 +579,7 @@ fn dispatch_local<S: Substrate + Send + 'static>(
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
-    client: &StopFlag,
+    client: &Client,
 ) -> Response {
     let memory = app.memory.as_ref();
     let (status, value) = if segments.first().map(String::as_str) == Some("v1") {
@@ -685,21 +682,11 @@ fn empty(status: u16) -> Response {
     response
 }
 
-/// A `/v1` answer: JSON gets `Content-Type: application/json` exactly like
-/// the native API, SSE gets `Content-Type: text/event-stream` (Task 15's
-/// `stream:true`, D3) — this is the one place that content type is chosen,
-/// so a route can never send SSE framing under a JSON header or vice versa.
-/// Any headers the route asked for (`X-Bloomery-Template`) are layered on
-/// afterward.
+/// A `/v1` answer, with any headers the route asked for
+/// (`X-Bloomery-Template`).
 fn v1(result: V1Result) -> Response {
-    let mut response = match result.body {
-        V1Body::Json(value) => with_body(
-            result.status,
-            "application/json",
-            serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string()),
-        ),
-        V1Body::Sse(body) => with_body(result.status, "text/event-stream", body),
-    };
+    let body = serde_json::to_string(&result.body).unwrap_or_else(|_| "{}".to_string());
+    let mut response = with_body(result.status, "application/json", body);
     for (name, value) in result.headers {
         // A header that cannot be sent is dropped rather than failing the
         // whole answer. The routes name only static ASCII ones today.
