@@ -288,6 +288,31 @@ pub trait Substrate {
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError>;
 
+    /// [`Self::save_state`] straight into a new file at `path`, for an image
+    /// that never has to be in RAM as a whole. Returns its length. `None`
+    /// means that this substrate hands its images over in RAM, and nothing
+    /// was done. An `Err` leaves no file and the context as it was.
+    fn save_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        let _ = (c, path);
+        Ok(None)
+    }
+
+    /// [`Self::load_state`] from the file at `path`, which stays as it is
+    /// whatever comes of the load.
+    fn load_state_from(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<(), SubstrateError> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| SubstrateError::State(format!("reading the image: {e}")))?;
+        self.load_state(c, &bytes)
+    }
+
     /// The device memory context `c` actually took when it was created —
     /// KV cache, compute buffers and any recurrent state together — as the
     /// backend itself reported it, or `None` when this substrate cannot say.

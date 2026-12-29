@@ -28,7 +28,7 @@ struct ListedSession {
 /// The start time tells the process from a later one with the same id. The
 /// boot and the PID namespace say where the id means anything at all: Basalt
 /// may serve daemons in containers and on other machines.
-fn own_label() -> Option<String> {
+pub(super) fn own_label() -> Option<String> {
     let pid = std::process::id();
     Some(format!("{}:{pid}-{}", place()?, start_time(pid)?))
 }
@@ -56,7 +56,7 @@ fn start_time(pid: u32) -> Option<u64> {
 
 /// Whether `owner` names a process of this machine that has ended. Anything
 /// that cannot be told, another program's label included, is not.
-fn is_gone(owner: &str) -> bool {
+pub(super) fn is_gone(owner: &str) -> bool {
     let Some(process) = place().and_then(|p| owner.strip_prefix(&p)?.strip_prefix(':')) else {
         return false;
     };

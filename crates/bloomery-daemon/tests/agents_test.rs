@@ -1,4 +1,4 @@
-use bloomery_daemon::agents::{model_digest, ImageFetch, ImageStore};
+use bloomery_daemon::agents::{model_digest, Image, ImageFetch, ImageStore};
 
 #[test]
 fn image_ram_then_spill_then_take() {
@@ -7,13 +7,15 @@ fn image_ram_then_spill_then_take() {
     let mut st = ImageStore::new(&dir).unwrap();
     st.put_ram("a1", "digestX", vec![1, 2, 3]);
     match st.take("a1", "digestX") {
-        ImageFetch::Ram(b) => assert_eq!(b, vec![1, 2, 3]),
+        ImageFetch::Found(Image::Ram(b)) => assert_eq!(b, vec![1, 2, 3]),
         o => panic!("{o:?}"),
     }
     st.put_ram("a1", "digestX", vec![1, 2, 3]);
     st.spill("a1").unwrap();
     match st.take("a1", "digestX") {
-        ImageFetch::Nvme(b) => assert_eq!(b, vec![1, 2, 3]),
+        ImageFetch::Found(Image::Nvme(f)) => {
+            assert_eq!(std::fs::read(f.path()).unwrap(), vec![1, 2, 3])
+        }
         o => panic!("{o:?}"),
     }
 }
@@ -106,7 +108,7 @@ fn spill_write_failure_preserves_ram_copy() {
     assert!(result.is_err(), "spill should report the write failure");
 
     match st.take("a1", "digestX") {
-        ImageFetch::Ram(b) => assert_eq!(b, vec![1, 2, 3]),
+        ImageFetch::Found(Image::Ram(b)) => assert_eq!(b, vec![1, 2, 3]),
         o => panic!("spill failure must not lose the only copy: {o:?}"),
     }
 
@@ -133,7 +135,7 @@ fn put_ram_invalidates_previously_spilled_entry_for_same_id() {
 
     st.put_ram("a1", "D2", vec![2, 2, 2]);
     match st.take("a1", "D2") {
-        ImageFetch::Ram(b) => assert_eq!(b, vec![2, 2, 2]),
+        ImageFetch::Found(Image::Ram(b)) => assert_eq!(b, vec![2, 2, 2]),
         o => panic!("{o:?}"),
     }
 
@@ -251,7 +253,13 @@ fn an_image_taken_back_leaves_no_file() {
         let tokens = st.take_tokens("a1", digest);
         assert_eq!(tokens.is_some(), digest == "same");
         let image = st.take("a1", digest);
-        assert_eq!(matches!(image, ImageFetch::Nvme(_)), digest == "same");
+        assert_eq!(
+            matches!(image, ImageFetch::Found(Image::Nvme(_))),
+            digest == "same"
+        );
+        // An image from disk is read from its file, which goes when it is done.
+        assert_eq!(saved_files(&dir).len(), usize::from(digest == "same"));
+        drop(image);
         assert_eq!(saved_files(&dir), [""; 0]);
     }
 
@@ -285,4 +293,38 @@ fn a_start_clears_what_an_earlier_daemon_left_and_never_a_running_ones() {
     let _next = ImageStore::new(&dir).unwrap();
     assert_eq!(saved_files(&dir), ["notes.txt"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An image that a substrate wrote itself: whole in the file, given out as
+/// the file, kept when it is put back and deleted once it was used.
+#[test]
+fn a_file_image_lives_as_long_as_it_is_needed() {
+    let dir = std::env::temp_dir().join("bloomery-img-test-file");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut st = ImageStore::new(&dir).unwrap();
+
+    let path = st.new_file("a1", "digestX");
+    std::fs::write(&path, [1, 2, 3]).unwrap();
+    st.put_file("a1", "digestX", 3, Some(vec![7]));
+    let ImageFetch::Found(image) = st.take("a1", "digestX") else {
+        panic!("the image is there");
+    };
+    assert_eq!((image.len(), image.tier()), (3, "nvme"));
+    assert!(path.exists());
+    assert!(matches!(st.take("a1", "digestX"), ImageFetch::Missing));
+
+    st.put_back("a1", "digestX", image);
+    assert!(path.exists());
+    let ImageFetch::Found(image) = st.take("a1", "digestX") else {
+        panic!("the image is back");
+    };
+    drop(image);
+    assert!(!path.exists());
+
+    // A shorter file than was written is no image.
+    let path = st.new_file("a1", "digestX");
+    std::fs::write(&path, [1, 2]).unwrap();
+    st.put_file("a1", "digestX", 3, None);
+    assert!(matches!(st.take("a1", "digestX"), ImageFetch::Corrupt));
+    assert!(!path.exists());
 }
