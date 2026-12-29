@@ -80,6 +80,10 @@ impl Default for BasaltConfig {
 /// Measured geometry from `GET /v1/native/geometry`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct NativeGeometry {
+    /// The folder on Basalt's machine where it saves a session under a name
+    /// and loads it back. A Basalt without one sends images over HTTP only.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default)]
     pub arch: String,
     #[serde(default)]
@@ -107,10 +111,6 @@ pub struct NativeGeometry {
     /// The largest context a session can be created with, likewise.
     #[serde(default)]
     pub window: Option<u32>,
-    /// The folder on Basalt's machine where it saves a session under a name
-    /// and loads it back. A Basalt without one sends images over HTTP only.
-    #[serde(default)]
-    pub state_dir: Option<PathBuf>,
 }
 
 /// The parts of `GET /props` that [`NativeGeometry`] falls back on.
