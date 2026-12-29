@@ -34,8 +34,24 @@ pub fn strip_chat_stops(text: &str, turns: &[(&str, &str)]) -> String {
 /// model's own template needs: its turns are control tokens, so `user:` in
 /// such a reply is always ordinary text.
 pub fn strip_eos(text: &str) -> &str {
-    match CHAT_EOS_TOKENS.iter().filter_map(|t| text.find(t)).min() {
-        Some(idx) => text[..idx].trim_end(),
+    if let Some(idx) = CHAT_EOS_TOKENS.iter().filter_map(|t| text.find(t)).min() {
+        return text[..idx].trim_end();
+    }
+    // Mistral's EOS is also how HTML ends struck-out text, so it counts only
+    // as the last thing in a reply, and only where it closes nothing.
+    match text.strip_suffix("</s>") {
+        Some(body) if text.matches("</s>").count() > text.matches("<s>").count() => body.trim_end(),
+        _ => text,
+    }
+}
+
+/// Drops the thinking block that Mistral 5 opens itself, also when the
+/// template asked for none. One the token limit cut has no answer after it.
+pub fn strip_thinking(text: &str) -> &str {
+    match text.trim_start().strip_prefix("[THINK]") {
+        Some(block) => block
+            .split_once("[/THINK]")
+            .map_or("", |(_, answer)| answer.trim_start()),
         None => text,
     }
 }
@@ -142,6 +158,24 @@ mod tests {
             "web:\nuser: root"
         );
         assert_eq!(strip_eos("hello "), "hello ");
+    }
+
+    #[test]
+    fn mistrals_eos_goes_and_struck_out_text_stays() {
+        assert_eq!(strip_eos("hello</s>"), "hello");
+        assert_eq!(strip_eos("<s>old</s> new</s>"), "<s>old</s> new");
+        for html in ["now <s>old</s>", "a </s> b"] {
+            assert_eq!(strip_eos(html), html);
+        }
+    }
+
+    #[test]
+    fn a_thinking_block_is_no_part_of_the_answer() {
+        assert_eq!(strip_thinking("[THINK]Hm.[/THINK]\nParis."), "Paris.");
+        assert_eq!(strip_thinking("[THINK]Hm, the capital"), "");
+        for plain in ["Paris.", " see [THINK]x[/THINK]"] {
+            assert_eq!(strip_thinking(plain), plain);
+        }
     }
 
     #[test]
