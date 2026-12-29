@@ -10,7 +10,9 @@ mod common;
 use bloomery_core::journal::{replay, Event, Journal, PagerOpKind};
 use bloomery_daemon::agents::ImageStore;
 use bloomery_daemon::pager::*;
-use bloomery_substrate::{fake::FakeSubstrate, CtxHandle, ModelHandle, Reply, SubstrateError};
+use bloomery_substrate::{
+    fake::FakeSubstrate, CtxHandle, InferOptions, ModelHandle, Reply, SubstrateError,
+};
 use common::pager::{fresh_dir, meta, ok, pager_in, write_gguf};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -356,12 +358,11 @@ impl bloomery_substrate::Substrate for ScriptedSubstrate {
         self.history.remove(&c);
         Ok(())
     }
-    fn infer(
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        _max: u32,
-        _stop: Option<&str>,
+        _opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         self.calls.push(format!("infer:c{c}"));
         if let Some(msg) = &self.infer_failure {

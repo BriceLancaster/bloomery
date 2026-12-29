@@ -24,7 +24,9 @@ fn live_infer_reports_stats_and_state_round_trips() {
         eprintln!("SKIPPED: BLOOMERY_LIVE unset");
         return;
     }
-    use bloomery_substrate::{llama::LlamaSubstrate, Substrate};
+    use bloomery_substrate::{
+        llama::LlamaSubstrate, InferOptions, StopFlag, Substrate, SubstrateError,
+    };
     let gguf = std::env::var("BLOOMERY_TEST_GGUF").expect("set BLOOMERY_TEST_GGUF");
     let mut s = LlamaSubstrate::new().unwrap();
     let m = s.load_model(std::path::Path::new(&gguf), 99).unwrap();
@@ -41,4 +43,26 @@ fn live_infer_reports_stats_and_state_round_trips() {
     s.load_state(c2, &img).unwrap();
     let r2 = s.infer(c2, " Again: OK", 8, None).unwrap(); // continues on restored KV
     assert!(r2.completion_tokens.unwrap() > 0);
+
+    // A reply ended early is undone, so asking again gives the same reply,
+    // and its pieces join to the text.
+    let c3 = s.create_context(m, 2048).unwrap();
+    s.load_state(c3, &img).unwrap();
+    let flag = StopFlag::new();
+    let mut hear = |_: &str| flag.stop();
+    let mut opts = InferOptions::new(8);
+    opts.on_text = Some(&mut hear);
+    opts.stop_flag = Some(&flag);
+    let stopped = s.infer_with(c3, " Again: OK", opts);
+    assert!(
+        matches!(stopped, Err(SubstrateError::Stopped)),
+        "{stopped:?}"
+    );
+    let mut heard = String::new();
+    let mut hear = |t: &str| heard.push_str(t);
+    let mut opts = InferOptions::new(8);
+    opts.on_text = Some(&mut hear);
+    let r3 = s.infer_with(c3, " Again: OK", opts).unwrap();
+    assert_eq!(r3.text, r2.text);
+    assert_eq!(heard, r3.text);
 }

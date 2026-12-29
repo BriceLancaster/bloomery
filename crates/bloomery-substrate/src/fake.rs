@@ -8,7 +8,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
-    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
+    ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
+    SESSION_GONE,
 };
 
 /// A scripted, in-process [`Substrate`] implementation.
@@ -354,15 +355,16 @@ impl Substrate for FakeSubstrate {
         self.check_gone(c).is_ok()
     }
 
-    fn infer(
+    /// The reply is said a word at a time, and the stop flag is looked at
+    /// before each, the way a real engine does with tokens.
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        _max_tokens: u32,
-        stop: Option<&str>,
+        mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         self.log(format!("infer:c{c}"));
-        self.infer_stops.push(stop.map(str::to_string));
+        self.infer_stops.push(opts.stop.map(str::to_string));
         self.check_gone(c).map_err(SubstrateError::Infer)?;
         if !self.contexts.contains_key(&c) {
             return Err(SubstrateError::Context(format!(
@@ -378,10 +380,19 @@ impl Substrate for FakeSubstrate {
         // generation loop, so a GPU-free test can exercise real truncation
         // behavior against a scripted reply rather than trusting the script
         // writer to have pre-truncated it by hand.
-        if let Some(stop) = stop {
+        if let Some(stop) = opts.stop {
             if let Some(idx) = reply.text.find(stop) {
                 reply.text.truncate(idx + stop.len());
             }
+        }
+        for word in reply.text.split_inclusive(' ') {
+            if opts.is_stopped() {
+                return Err(SubstrateError::Stopped);
+            }
+            opts.say(word);
+        }
+        if opts.is_stopped() {
+            return Err(SubstrateError::Stopped);
         }
         let entry = self.history.entry(c).or_default();
         if entry.is_empty() {

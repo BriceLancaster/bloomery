@@ -370,12 +370,11 @@ impl bloomery_substrate::Substrate for PanicSubstrate {
         Ok(())
     }
 
-    fn infer(
+    fn infer_with(
         &mut self,
         _c: bloomery_substrate::CtxHandle,
         _prompt: &str,
-        _max_tokens: u32,
-        _stop: Option<&str>,
+        _opts: bloomery_substrate::InferOptions<'_>,
     ) -> Result<bloomery_substrate::Reply, bloomery_substrate::SubstrateError> {
         panic!("scripted panic: proves the task registry's catch_unwind keeps the daemon healthy");
     }

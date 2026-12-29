@@ -1,4 +1,6 @@
-use bloomery_substrate::{contract::*, fake::FakeSubstrate, Reply, Substrate};
+use bloomery_substrate::{
+    contract::*, fake::FakeSubstrate, InferOptions, Reply, StopFlag, Substrate, SubstrateError,
+};
 
 fn ok_reply(text: &str) -> Reply {
     Reply {
@@ -122,4 +124,50 @@ fn contract_rejects_missing_stats() {
     assert_eq!(enforce_contract(bad), Err(ContractViolation::MissingStats));
     let good = enforce_contract(ok_reply("x")).unwrap();
     assert_eq!((good.prompt_tokens, good.completion_tokens), (10, 3));
+}
+
+// ---------------------------------------------------------------------------
+// `infer_with`: hearing the text as it is made, and ending it early.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_pieces_join_to_the_reply_and_end_where_the_stop_string_does() {
+    let mut s = FakeSubstrate::new();
+    s.script_reply(ok_reply("one two </action> and more"));
+    let m = s.load_model(std::path::Path::new("/f.gguf"), 0).unwrap();
+    let c = s.create_context(m, 4096).unwrap();
+    let mut pieces = Vec::new();
+    let mut hear = |t: &str| pieces.push(t.to_string());
+    let mut opts = InferOptions::new(64).with_stop(Some("</action>"));
+    opts.on_text = Some(&mut hear);
+    let r = s.infer_with(c, "go", opts).unwrap();
+    assert_eq!(pieces, ["one ", "two ", "</action>"]);
+    assert_eq!(pieces.concat(), r.text);
+}
+
+#[test]
+fn a_stopped_turn_leaves_the_context_as_it_was() {
+    let mut s = FakeSubstrate::new();
+    s.script_reply(ok_reply("hello"));
+    s.script_reply(ok_reply("one two three"));
+    let m = s.load_model(std::path::Path::new("/f.gguf"), 0).unwrap();
+    let c = s.create_context(m, 4096).unwrap();
+    s.infer(c, "first", 64, None).unwrap();
+
+    let flag = StopFlag::new();
+    let mut heard = String::new();
+    let mut hear = |t: &str| {
+        heard.push_str(t);
+        flag.stop();
+    };
+    let mut opts = InferOptions::new(64);
+    opts.on_text = Some(&mut hear);
+    opts.stop_flag = Some(&flag);
+    let stopped = s.infer_with(c, "second", opts);
+    assert!(
+        matches!(stopped, Err(SubstrateError::Stopped)),
+        "{stopped:?}"
+    );
+    assert_eq!(heard, "one ", "nothing after the stop");
+    assert_eq!(s.ctx_history(c), Some("first"));
 }
