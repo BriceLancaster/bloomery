@@ -357,6 +357,7 @@ fn map_error(e: &PagerError) -> ApiResult {
         ),
         // Nobody is there to read this one; 499 is nginx's code for that.
         PagerError::Stopped => (499, json!({"error": "stopped"})),
+        PagerError::NoReply => (422, json!({"error": "empty_reply"})),
         PagerError::ChatTemplate(reason) => (
             400,
             json!({"error": "chat_template_rejected", "message": reason}),

@@ -110,6 +110,28 @@ fn the_boot_probe_is_answered_greedily_whatever_it_sends() {
     daemon.handle.shutdown();
 }
 
+/// A chat without the model's template refuses one: the probe scores it.
+#[test]
+fn the_boot_probe_hears_of_a_reply_without_a_word() {
+    let daemon = serve(false, false, "");
+    let mut p = daemon.pager.lock().unwrap();
+    p.substrate_mut().clear_script();
+    for _ in 0..2 {
+        p.substrate_mut().script_reply(Reply {
+            text: String::new(),
+            prompt_tokens: Some(5),
+            completion_tokens: Some(0),
+            duration_ms: 1,
+        });
+    }
+    drop(p);
+    let (st, body) = daemon.chat("/v1/probe/chat/completions", json!({}));
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = daemon.chat(CHAT, json!({}));
+    assert_eq!(st, 422, "{body}");
+    daemon.handle.shutdown();
+}
+
 #[test]
 fn a_stop_string_ends_the_reply_and_is_no_part_of_it() {
     for template in [true, false] {

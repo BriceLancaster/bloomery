@@ -156,6 +156,9 @@ pub enum SubstrateError {
     /// The caller's [`StopFlag`] ended the generation. The context holds
     /// what it held before the call.
     Stopped,
+    /// The model ended its reply before the first word of it. Only for a
+    /// [`InferOptions::plain_chat`]; the context holds what it held before.
+    NoReply,
 }
 
 /// The kernel/inference boundary.

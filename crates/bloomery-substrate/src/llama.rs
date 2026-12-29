@@ -403,12 +403,17 @@ impl Substrate for LlamaSubstrate {
     ) -> Result<Reply, SubstrateError> {
         let started = Instant::now();
         self.read_again(c)?;
+        let last = self.ctx_tokens.get(&c).map(|log| log.last().copied());
         let arena = self.ctx_arena(c)?;
         let generated = arena.with_dependent_mut(|model, contexts| {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            Ok(generate(model, ctx, prompt, &mut opts))
+            let end = opts
+                .plain_chat
+                .then(|| open_reply_end(model, last))
+                .flatten();
+            Ok(generate(model, ctx, prompt, end, &mut opts))
         })?;
         let generated = match generated {
             Ok(generated) => generated,
@@ -651,6 +656,18 @@ struct Generated {
     fed: Vec<LlamaToken>,
 }
 
+/// The token that ends the reply a context stands in, or `None` when `last`,
+/// the last one in its log, already does or the log is empty. Without a log
+/// nobody can say, and a reply is never fed its end. A model without a chat
+/// template has no replies to end.
+fn open_reply_end(model: &LlamaModel, last: Option<Option<LlamaToken>>) -> Option<LlamaToken> {
+    let is_ended = |last: Option<LlamaToken>| last.is_none_or(|t| model.is_eog_token(t));
+    if last.is_some_and(is_ended) || model.chat_template(None).is_err() {
+        return None;
+    }
+    Some(model.token_eos()).filter(|&t| model.is_eog_token(t))
+}
+
 /// Run one prompt to completion, leaving the KV cache untouched on failure.
 ///
 /// A decode that fails partway through does **not** unwind itself: llama.cpp
@@ -663,13 +680,14 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
+    end: Option<LlamaToken>,
     opts: &mut InferOptions<'_>,
 ) -> Result<Generated, Failure> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
-    match generate_from(model, ctx, prompt, opts, entry_pos, &mut wrote_cache) {
+    match generate_from(model, ctx, prompt, end, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
         Err(why) => {
             let stuck = wrote_cache.then(|| roll_back(ctx, entry_pos)).flatten();
@@ -704,6 +722,7 @@ fn generate_from(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     prompt: &str,
+    end: Option<LlamaToken>,
     opts: &mut InferOptions<'_>,
     entry_pos: i32,
     wrote_cache: &mut bool,
@@ -720,9 +739,13 @@ fn generate_from(
         AddBos::Never
     };
 
-    let tokens = model
-        .str_to_token(prompt, add_bos)
+    let end = end.filter(|_| pos > 0);
+    // Templates put a line break after the end of a turn.
+    let after_end = end.map(|_| format!("\n{prompt}"));
+    let mut tokens = model
+        .str_to_token(after_end.as_deref().unwrap_or(prompt), add_bos)
         .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
+    tokens.splice(0..0, end);
     if tokens.is_empty() {
         return Err(SubstrateError::Infer(
             "prompt tokenized to zero tokens".to_string(),
@@ -793,6 +816,9 @@ fn generate_from(
         }
         let token = sampler.sample(ctx, logits_idx);
         if model.is_eog_token(token) {
+            if opts.plain_chat && completion_tokens == 0 {
+                return Err(SubstrateError::NoReply);
+            }
             break;
         }
         bytes.extend_from_slice(&token_bytes(model, token)?);

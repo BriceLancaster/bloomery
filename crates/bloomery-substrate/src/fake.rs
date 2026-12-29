@@ -413,6 +413,9 @@ impl Substrate for FakeSubstrate {
                 reply.text.truncate(idx + stop.len());
             }
         }
+        if opts.plain_chat && reply.completion_tokens == Some(0) {
+            return Err(SubstrateError::NoReply);
+        }
         for word in reply.text.split_inclusive(' ') {
             if opts.is_stopped() {
                 return Err(SubstrateError::Stopped);

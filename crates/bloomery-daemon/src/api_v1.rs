@@ -473,6 +473,8 @@ fn chat_completions<S: Substrate>(
             let mut opts = InferOptions::new(max_tokens)
                 .with_stop(Some(stop))
                 .with_stop_flag(client.left());
+            // An empty answer is an answer to the boot probe.
+            opts.plain_chat = !client.is_probe();
             opts.sampling = sampling;
             let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
             opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
@@ -799,6 +801,12 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
         PagerError::Stopped => (
             499,
             error_envelope("invalid_request_error", "stopped", e.to_string(), None),
+        ),
+        // Not a 5xx, which clients send again by themselves: the engine takes
+        // the likeliest token, so the same message ends the same way.
+        PagerError::NoReply => (
+            422,
+            error_envelope("server_error", "empty_reply", e.to_string(), None),
         ),
         PagerError::ChatTemplate(reason) => (
             400,

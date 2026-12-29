@@ -6,7 +6,7 @@
 //! `cargo test -- --ignored` can run them by accident.
 //!
 //! Requires: `BLOOMERY_LIVE=1`, `BLOOMERY_TEST_GGUF=/path/to/model.gguf`,
-//! and `--features llama` (add `,vulkan` for GPU offload).
+//! with a chat template, and `--features llama` (add `,vulkan` for GPU offload).
 //!
 //! The semantic test lives in a *separate* file on purpose: `LlamaBackend`
 //! initialisation is process-global, so two live tests in one binary race and
@@ -70,4 +70,28 @@ fn live_infer_reports_stats_and_state_round_trips() {
     let r3 = s.infer_with(c3, " Again: OK", opts).unwrap();
     assert_eq!(r3.text, r2.text);
     assert_eq!(heard, r3.text);
+
+    // In a plain chat what the model said before is ended first: a line
+    // break and the token for it come on top of the prompt. A reply without
+    // a word is undone.
+    let c4 = s.create_context(m, 2048).unwrap();
+    s.load_state(c4, &img).unwrap();
+    s.adopt_tokens(c4, &log).unwrap();
+    let mut opts = InferOptions::new(8);
+    opts.plain_chat = true;
+    match s.infer_with(c4, " Again: OK", opts) {
+        Ok(r4) => {
+            assert!(r4.prompt_tokens.unwrap() > r2.prompt_tokens.unwrap());
+            let now = s.context_tokens(c4).unwrap();
+            assert_eq!(now[..log.len()], log);
+        }
+        Err(SubstrateError::NoReply) => assert_eq!(s.context_tokens(c4).unwrap(), log),
+        Err(e) => panic!("{e:?}"),
+    }
+    let c5 = s.create_context(m, 2048).unwrap();
+    let mut first = InferOptions::new(8);
+    first.plain_chat = true;
+    if let Ok(r5) = s.infer_with(c5, "Reply with exactly: OK", first) {
+        assert_eq!(r5.prompt_tokens, r.prompt_tokens, "nothing to end yet");
+    }
 }

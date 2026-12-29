@@ -144,14 +144,20 @@ semantic store, appliance boot) is not built. See
   passes sampling options on to native Basalt, and takes one `stop` string.
   An option that would not be applied is a `400` that names it. The one
   exception is a `temperature` on llama.cpp, which decodes greedily: it is
-  accepted, since clients send one by habit. The boot probe is always
+  accepted, since clients send one by habit. A `seed` fixes the draws and
+  not the engine's arithmetic: with experts in RAM, Basalt moves them to the
+  card as it works, and a reply with the same seed (or with no sampling at
+  all) can differ until that has settled. Start Basalt with `--reproducible`
+  to compare replies. The boot probe is always
   answered greedily. On native Basalt
   it renders the model's own chat template, with thinking off, and the
   response says `X-Bloomery-Template: model`; control tokens written
   inside a message are passed on as plain text. Other substrates get a
   plain `role: content` prompt (`X-Bloomery-Template: fallback`), and
   turns the model leaks in that format are stripped from the reply, as
-  are EOS tokens such as `<|endoftext|>`. With `stream: true` both `/v1`
+  are EOS tokens such as `<|endoftext|>`. On llama.cpp such a prompt first
+  ends what the model said before, and a reply without a word is a `422`
+  (`empty_reply`) whose message the agent does not keep. With `stream: true` both `/v1`
   and `/agents/{id}/infer` send the reply while it is made: `/v1` in
   OpenAI's events, `infer` as `{"text"}` pieces and a last
   `{"done": true}` with the counts. A `.basalt` pack can also sit

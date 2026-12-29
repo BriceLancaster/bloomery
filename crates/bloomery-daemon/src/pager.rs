@@ -1006,6 +1006,7 @@ impl<S: Substrate> Pager<S> {
             sampling,
             mut on_text,
             stop_flag,
+            plain_chat,
         } = opts;
         let requested = u64::from(max_tokens);
         let (window_tokens, budget_check, model) = {
@@ -1078,6 +1079,7 @@ impl<S: Substrate> Pager<S> {
                 sampling,
                 on_text: Some(&mut say),
                 stop_flag,
+                plain_chat,
             },
         );
         self.republish_status(None);
@@ -1098,6 +1100,7 @@ impl<S: Substrate> Pager<S> {
                         sampling,
                         on_text: Some(&mut say),
                         stop_flag,
+                        plain_chat,
                     },
                 );
                 self.republish_status(None);

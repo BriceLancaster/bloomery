@@ -55,6 +55,12 @@ pub struct InferOptions<'a> {
     pub on_text: Option<&'a mut dyn FnMut(&str)>,
     /// Ends the generation early with [`crate::SubstrateError::Stopped`].
     pub stop_flag: Option<&'a StopFlag>,
+    /// The prompt is a chat's next message in plain words, not in the
+    /// model's own format, so nothing in it ends what the model said before.
+    /// llama.cpp then ends that first, or the model may do only that and
+    /// say nothing. A reply with nothing in it is undone, and is a
+    /// [`crate::SubstrateError::NoReply`].
+    pub plain_chat: bool,
 }
 
 impl<'a> InferOptions<'a> {
@@ -66,6 +72,7 @@ impl<'a> InferOptions<'a> {
             sampling: None,
             on_text: None,
             stop_flag: None,
+            plain_chat: false,
         }
     }
 
