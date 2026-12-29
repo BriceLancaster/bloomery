@@ -141,14 +141,30 @@ semantic store, appliance boot) is not built. See
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
-  accepts a non-negative `temperature` (decoding stays greedy, which is
-  what lets assay's pinned `0.2` probe this endpoint). On native Basalt
-  it renders the model's own chat template, with thinking off, and the
-  response says `X-Bloomery-Template: model`; control tokens written
-  inside a message are passed on as plain text. Other substrates get a
-  plain `role: content` prompt (`X-Bloomery-Template: fallback`), and
-  turns the model leaks in that format are stripped from the reply, as
-  are EOS tokens such as `<|endoftext|>`. A `.basalt` pack can also sit
+  passes sampling options on to native Basalt, and takes one `stop` string.
+  An option that would not be applied is a `400` that names it. The one
+  exception is a `temperature` on llama.cpp, which decodes greedily: it is
+  accepted, since clients send one by habit. A `seed` fixes the draws and
+  not the engine's arithmetic: with experts in RAM, Basalt moves them to the
+  card as it works, and a reply with the same seed (or with no sampling at
+  all) can differ until that has settled. To compare replies, start Basalt
+  with `--reproducible --adapt-swaps 0`, for that comparison only: it runs
+  slower, and the boot check can report the difference as drift. The boot
+  probe is always answered greedily. Chats go out in the model's own format,
+  with thinking off, and the response says `X-Bloomery-Template: model`;
+  control tokens written inside a message are passed on as plain text.
+  Native Basalt renders its template. For llama.cpp the format is the
+  template in the GGUF, as far as llama.cpp's own engine knows it, or ChatML
+  when the file has no template but has ChatML's tokens. A chat there first
+  ends the agent's last reply, which llama.cpp leaves open. A model with
+  neither gets a plain `role: content` prompt
+  (`X-Bloomery-Template: fallback`): turns it leaks in that format are
+  stripped from the reply, and a reply without a word is a `422`
+  (`empty_reply`) whose message the agent does not keep. EOS tokens such as
+  `<|endoftext|>` are stripped in both. With `stream: true` both `/v1`
+  and `/agents/{id}/infer` send the reply while it is made: `/v1` in
+  OpenAI's events, `infer` as `{"text"}` pieces and a last
+  `{"done": true}` with the counts. A `.basalt` pack can also sit
   in `[models]` and load through the native
   Basalt substrate (`--features basalt`), with KV suspend and resume owned
   by the pager. Native inference waits on the GPU-swap lock, and
@@ -160,8 +176,8 @@ semantic store, appliance boot) is not built. See
   `GET /health`, `GET /props`, `GET /slots`, and `GET /metrics` are
   forwarded as well. Those read endpoints answer without waiting behind a
   held or in-flight chat. Bloomery keeps its own routes, including
-  `GET /status`. Held or forwarded chats do not occupy the daemon
-  HTTP workers. See
+  `GET /status`. Held or forwarded chats do not keep other requests
+  waiting. See
   [GPU swap and inference passthrough](docs/gpu-swap.md) and
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
@@ -305,7 +321,7 @@ Limits after Phase 2a, all known and none hidden:
 * **The VRAM probe is `nvidia-smi`-only.** Anywhere else it reports
   *unmeasured* (`None`, never zero) and residency falls back to a cap of one
   resident agent, journaled as a degradation.
-* **One coarse lock.** Four HTTP workers share one `Mutex<Pager>`, so
+* **One coarse lock.** Every request shares one `Mutex<Pager>`, so
   inference is serialized daemon-wide. That is deliberate for one GPU and will
   not survive two. Phase 2b/2c P3's task loop makes this coarser still: a
   running task holds that same lock for its *whole* duration (see "Task loop"
@@ -320,9 +336,6 @@ Limits after Phase 2a, all known and none hidden:
   so every turn re-reads all of it: kvpress measured one session growing to
   8k tokens at 130 s on `/v1` against 33 s on the native API, where an agent
   keeps its KV and each infer adds only the new turn.
-* **`/v1` streaming is buffered.** `stream: true` returns real SSE framing, but
-  the whole completion is generated first and then written. The shape is
-  compatible, the latency benefit is not there.
 * **POST costs ~110 s per model per boot**, sequentially, and the daemon
   provisionally admits unprofiled models for that whole window (journaled).
   Set `assay.enabled = false` to skip it, and `allow_unprofiled = true` if you
@@ -350,9 +363,16 @@ Limits after Phase 2a, all known and none hidden:
   longer fitting is rebuilt by re-prefilling those tokens instead of starting
   the agent cold, journaled as a `Degraded` that says so. Across a restart the
   log does not help yet, because agents themselves do not survive one.
-* **Localhost only, no read timeout.** It binds `127.0.0.1` and nothing
-  else, and a client that opens a socket and stops talking stalls the worker
-  that accepted it. That is fine on loopback and unacceptable off it.
+* **A client that leaves ends its work.** When the connection of a chat or an
+  `infer` closes, the reply stops within a moment, its turn is undone and no
+  budget is charged. One that was still waiting never starts. Every other
+  route runs to its end. A Basalt that does not stream native replies
+  finishes the reply it has started, and that turn stays. It also gives a
+  streamed reply in one piece.
+* **Localhost only.** It binds `127.0.0.1` and nothing else. A client that
+  stops in the middle of a request loses its connection: after 30 s inside a
+  body, after 120 s inside the head or between two requests. At most 128
+  connections are open at once, and the next one waits for a free place.
 * **Web pages are refused; other local users are not, unless you set a
   token.** A browser on the same machine can reach a loopback port, so a
   request whose `Host` is not a loopback name, or whose `Origin` is a web
@@ -591,7 +611,7 @@ conversation_cache_mib = 0
 ple_io = "direct"                  # `--ple-io direct`: keep the n-gram table off RAM
 max_running = 1                    # `--max-running 1`
 extra_args = ["--fit-max-tokens", "4096"]  # optional extra `basalt serve` flags
-reply_timeout_secs = 900           # longest one agent reply may take
+reply_timeout_secs = 900           # longest an agent reply may show no sign of life
 
 [gpu_swap]
 lock_path = "/tmp/bloomery-swap.lock"

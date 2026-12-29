@@ -46,7 +46,7 @@ use bloomery_daemon::memory::render::render_memory_block;
 use bloomery_daemon::pager::Pager;
 use bloomery_daemon::task::task_loop::render_task_prompt;
 use bloomery_daemon::task::{run_task, ExecBounds, TaskSpec, TaskStatus};
-use bloomery_substrate::{CtxHandle, ModelHandle, Reply, Substrate, SubstrateError};
+use bloomery_substrate::{CtxHandle, InferOptions, ModelHandle, Reply, Substrate, SubstrateError};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -138,12 +138,11 @@ impl Substrate for RecordingSubstrate {
         Ok(())
     }
 
-    fn infer(
+    fn infer_with(
         &mut self,
         _c: CtxHandle,
         prompt: &str,
-        _max_tokens: u32,
-        _stop: Option<&str>,
+        _opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         self.prompts.lock().unwrap().push(prompt.to_string());
         // Script exhaustion is a hard error, never a default reply — the

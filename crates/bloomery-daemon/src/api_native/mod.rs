@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 
 use bloomery_substrate::Substrate;
 
+use crate::http::client::Client;
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, PagerError, StatusBoard};
 use crate::swap::SwapContext;
@@ -75,6 +76,10 @@ pub(crate) type ApiResult = (u16, Option<Value>);
 /// `board` is the pager's [`StatusBoard`], taken once at startup, so
 /// `/status` can answer while inference holds the pager's lock. `None` makes
 /// `/status` wait for the lock, as it always used to.
+///
+/// `client` says when the client has left, which ends an `infer`, and takes
+/// the reply of a streamed one. The other routes run to their end.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     pager: &Arc<Mutex<Pager<S>>>,
     board: Option<&StatusBoard>,
@@ -83,11 +88,12 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     method: &str,
     segments: &[String],
     body: &str,
+    client: &Client,
 ) -> ApiResult {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("POST", ["agents"]) => create_agent(pager, body),
-        ("POST", ["agents", id, "infer"]) => infer(pager, id, body),
+        ("POST", ["agents", id, "infer"]) => infer(pager, id, body, client),
         ("POST", ["agents", id, "suspend"]) => suspend(pager, id),
         ("POST", ["agents", id, "resume"]) => resume(pager, id),
         ("DELETE", ["agents", id]) => delete_agent(pager, id),
@@ -349,6 +355,9 @@ fn map_error(e: &PagerError) -> ApiResult {
                 "requested": requested,
             }),
         ),
+        // Nobody is there to read this one; 499 is nginx's code for that.
+        PagerError::Stopped => (499, json!({"error": "stopped"})),
+        PagerError::NoReply => (422, json!({"error": "empty_reply"})),
         PagerError::ChatTemplate(reason) => (
             400,
             json!({"error": "chat_template_rejected", "message": reason}),

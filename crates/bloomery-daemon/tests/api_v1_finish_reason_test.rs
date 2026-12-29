@@ -107,3 +107,44 @@ fn a_stop_string_on_the_last_token_is_still_stop() {
     assert_eq!(finish_of(&body), "stop");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Without the model's own template, a reply without a word means that the
+/// model took the message for no question. With it, it is the model's answer.
+#[test]
+fn a_reply_without_a_word_is_an_error_only_without_the_models_template() {
+    for template in [false, true] {
+        for stream in [false, true] {
+            let (dir, pager) = fake_pager_for_v1();
+            let agent = {
+                let mut p = pager.lock().unwrap();
+                let s = p.substrate_mut();
+                if template {
+                    s.script_chat_template(Ok("<user>hi"));
+                }
+                s.clear_script();
+                s.script_reply(Reply {
+                    text: String::new(),
+                    prompt_tokens: Some(3),
+                    completion_tokens: Some(0),
+                    duration_ms: 1,
+                });
+                p.create_agent("qwen", 0, None, 1000).unwrap().id
+            };
+            let (st, body) = dispatch_v1_fake(
+                &pager,
+                "POST",
+                "/v1/chat/completions",
+                &chat(8, stream),
+                Some(&agent),
+            );
+            let spent = pager.lock().unwrap().status().agents[0].budget_spent;
+            if template {
+                assert_eq!((st, spent), (200, 3), "{body}");
+            } else {
+                assert_eq!((st, spent), (422, 0), "{body}");
+                assert!(body.contains(r#""code":"empty_reply""#), "{body}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

@@ -27,15 +27,19 @@
 
 #[cfg(feature = "basalt")]
 pub mod basalt;
+pub(crate) mod chat_format;
 pub mod contract;
 pub mod defuse;
 pub mod fake;
+pub mod infer;
 #[cfg(feature = "llama")]
 pub mod llama;
 /// The envelope-v3 stop-sequence scan (protocol §11), split out so it can be
 /// unit-tested GPU-free even though its only caller (`llama::generate_from`)
 /// is compiled solely under the `llama` feature — see its own doc comment.
 pub(crate) mod stop_scan;
+
+pub use infer::{InferOptions, Sampling, StopFlag};
 
 /// The substring every KV-image rejection carries in its
 /// [`SubstrateError::State`] message.
@@ -140,6 +144,15 @@ pub struct ChatTurn<'a> {
     pub content: &'a str,
 }
 
+/// Chat messages in a model's own format, from [`Substrate::format_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPrompt {
+    pub text: String,
+    /// The same where the context stands in a reply that nothing ended: its
+    /// end comes first. For [`InferOptions::after_reply`].
+    pub after_reply: Option<String>,
+}
+
 /// Errors a [`Substrate`] implementation can raise.
 #[derive(Debug)]
 pub enum SubstrateError {
@@ -150,6 +163,12 @@ pub enum SubstrateError {
     /// The model's chat template refused these messages, for example an
     /// unknown role. The request is at fault, not the substrate.
     Template(String),
+    /// The caller's [`StopFlag`] ended the generation. The context holds
+    /// what it held before the call.
+    Stopped,
+    /// The model ended its reply before the first word of it. Only for a
+    /// [`InferOptions::plain_chat`]; the context holds what it held before.
+    NoReply,
 }
 
 /// The kernel/inference boundary.
@@ -223,7 +242,9 @@ pub trait Substrate {
         true
     }
 
-    /// `stop`, when `Some`, is a literal stop string (protocol §11's
+    /// Continues context `c` with `prompt` and generates a reply.
+    ///
+    /// `opts.stop`, when `Some`, is a literal stop string (protocol §11's
     /// action-terminated envelope-v3, Amendment 3): generation terminates at
     /// the first occurrence of `stop` in the accumulated completion, the
     /// occurrence is INCLUDED in the returned text, and `completion_tokens`
@@ -235,13 +256,34 @@ pub trait Substrate {
     /// constraint* — the model's distribution is untouched up to the tag,
     /// the same class as `max_tokens` and chat-template stop tokens, never
     /// grammar-forced decoding.
+    ///
+    /// `opts.stop_flag` ends it early: the call answers
+    /// [`SubstrateError::Stopped`] and the unfinished turn is undone, so the
+    /// context is as it was before. A backend looks at the flag as often as
+    /// it can, at least before it starts.
+    fn infer_with(
+        &mut self,
+        c: CtxHandle,
+        prompt: &str,
+        opts: InferOptions<'_>,
+    ) -> Result<Reply, SubstrateError>;
+
+    /// Whether [`Self::infer_with`] applies [`InferOptions::sampling`]. One
+    /// that does not always takes the likeliest token.
+    fn samples(&self) -> bool {
+        false
+    }
+
+    /// [`Self::infer_with`] with nobody listening and nothing to end it early.
     fn infer(
         &mut self,
         c: CtxHandle,
         prompt: &str,
         max_tokens: u32,
         stop: Option<&str>,
-    ) -> Result<Reply, SubstrateError>;
+    ) -> Result<Reply, SubstrateError> {
+        self.infer_with(c, prompt, InferOptions::new(max_tokens).with_stop(stop))
+    }
 
     /// Renders `turns` with the served model's own chat template, ready for
     /// [`Self::infer`]. `Ok(None)` means this substrate has no template and
@@ -251,6 +293,17 @@ pub trait Substrate {
     /// text: a message must not be able to open a turn of its own.
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         Ok(None)
+    }
+
+    /// Writes `turns` in the format of the loaded model `m`, with thinking
+    /// off where the model can skip it. `None` means the model has no chat
+    /// format this substrate knows. For one that reads the model file
+    /// itself; a server that renders is [`Self::render_chat`].
+    ///
+    /// Control tokens in a message are taken as such, so the caller defuses
+    /// them first ([`defuse::defuse_control_tokens`]).
+    fn format_chat(&self, _m: ModelHandle, _turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        None
     }
 
     /// How many tokens `text` is for model `m`, counted by the model's own

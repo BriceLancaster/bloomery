@@ -4,12 +4,20 @@
 //! the body. Streaming SSE is copied incrementally. While a GPU swap holds
 //! the swap lock, chat requests wait until Basalt is reachable again.
 
-use serde::Deserialize;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tiny_http::Request;
+
+use axum::http::{header, HeaderValue, Request};
+use axum::response::Response;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+use crate::http::stream::{self, ClientLeft};
 
 mod summary;
 mod thinking;
@@ -124,77 +132,156 @@ impl PassthroughConfig {
                 .unwrap_or(false)
     }
 
-    /// `port` is the port `request` arrived on, which with the client's
-    /// address names its connection (see [`close_client_connection`]).
-    pub fn forward(&self, request: Request, port: u16, method: &str, path: &str, body: &str) {
+    /// Asks Basalt and sends its answer on through `answer`, then reads it
+    /// to its end. When the client leaves, the connection to Basalt is
+    /// closed, and Basalt stops.
+    pub(crate) async fn forward(
+        &self,
+        mut answer: oneshot::Sender<Response>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) {
         let mut summary = ChatSummary::new(request_model(body).unwrap_or_default());
         let body = if self.chats_only {
             thinking::off_unless_asked(body)
         } else {
             body.into()
         };
-        let reachable = if is_read_path(path) {
-            self.probe_upstream()
-        } else {
-            self.wait_for_upstream()
+        let ask = async {
+            if is_read_path(path) {
+                self.probe_upstream().await?;
+            } else {
+                self.wait_for_upstream().await?;
+            }
+            self.ask(method, path, &body).await
         };
-        let done = match reachable {
-            Ok(()) => self.forward_inner(request, port, method, path, &body, &mut summary),
+        let asked = tokio::select! {
+            asked = ask => asked,
+            () = answer.closed() => Err(CLIENT_LEFT.to_string()),
+        };
+        let done = match asked {
+            Ok((response, _upstream)) => {
+                summary.status(response.status().as_u16());
+                self.relay(response, answer, &mut summary).await
+            }
             Err(err) => {
-                write_error(request, port, 502, &err);
+                let _ = answer.send(unavailable(&err));
                 Err(err)
             }
         };
         if let Err(err) = &done {
             eprintln!("bloomery-daemon: passthrough failed: {err}");
         }
-        if let (Some(journal), "POST") = (&self.journal, method) {
-            summary.write(journal, done.err());
+        if let (Some(journal), "POST") = (self.journal.clone(), method) {
+            let write = move || summary.write(&journal, done.err());
+            let _ = tokio::task::spawn_blocking(write).await;
         }
     }
 
-    fn probe_upstream(&self) -> Result<(), String> {
+    async fn probe_upstream(&self) -> Result<(), String> {
         let (host, port, _) = parse_base_url(&self.base_url)?;
         TcpStream::connect((host.as_str(), port))
+            .await
             .map(|_| ())
             .map_err(|e| format!("Basalt at {host}:{port} is not reachable: {e}"))
     }
 
-    fn forward_inner(
+    /// How long Basalt may say nothing.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(self.hold_secs.max(30))
+    }
+
+    /// Sends the request on, and returns once the head of the answer is
+    /// there. The connection ends with what comes back beside it.
+    async fn ask(
         &self,
-        request: Request,
-        arrived_on: u16,
         method: &str,
         path: &str,
         body: &str,
-        summary: &mut ChatSummary,
-    ) -> Result<(), String> {
+    ) -> Result<(hyper::Response<Incoming>, Upstream), String> {
         let (host, port, prefix) = parse_base_url(&self.base_url)?;
-        let upstream_path = join_path(&prefix, path);
-        let mut upstream = TcpStream::connect((host.as_str(), port))
+        let stream = TcpStream::connect((host.as_str(), port))
+            .await
             .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-        upstream
-            .set_read_timeout(Some(Duration::from_secs(self.hold_secs.max(30))))
-            .ok();
-        let req = format!(
-            "{method} {upstream_path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        upstream
-            .write_all(req.as_bytes())
+        let (mut send, connection) = hyper::client::conn::http1::Builder::new()
+            .title_case_headers(true)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        let upstream = Upstream(tokio::spawn(async move {
+            // Its errors reach whoever reads the answer.
+            let _ = connection.await;
+        }));
+        let request = Request::builder()
+            .method(method)
+            .uri(join_path(&prefix, path))
+            .header(header::HOST, format!("{host}:{port}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close")
+            .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
             .map_err(|e| format!("write upstream: {e}"))?;
-
-        let client = request.remote_addr().copied();
-        let mut writer = request.into_writer();
-        let copied = copy_stream(&mut upstream, &mut writer, summary);
-        writer.flush().ok();
-        drop(writer);
-        close_client_connection(client, arrived_on);
-        let _ = upstream.shutdown(Shutdown::Both);
-        copied
+        let response = timeout(self.patience(), send.send_request(request))
+            .await
+            .map_err(|_| "read upstream: timed out".to_string())?
+            .map_err(|e| format!("read upstream: {e}"))?;
+        Ok((response, upstream))
     }
 
-    fn wait_for_upstream(&self) -> Result<(), String> {
+    /// Hands the answer to the client, each piece as it comes.
+    async fn relay(
+        &self,
+        response: hyper::Response<Incoming>,
+        answer: oneshot::Sender<Response>,
+        summary: &mut ChatSummary,
+    ) -> Result<(), String> {
+        let (mut head, mut upstream) = response.into_parts();
+        let mut end = StreamEnd::new(&head.headers);
+        // These are about the connection to Basalt, not about the answer.
+        for name in [
+            header::CONNECTION,
+            header::TRANSFER_ENCODING,
+            header::TRAILER,
+            header::UPGRADE,
+            axum::http::HeaderName::from_static("keep-alive"),
+        ] {
+            head.headers.remove(name);
+        }
+        // Basalt ends its connection with the answer. So does this daemon,
+        // for the client that takes that as the sign of its end.
+        head.headers
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        head.version = axum::http::Version::HTTP_11;
+        let (client, body) = stream::body();
+        let _ = answer.send(Response::from_parts(head, body));
+        while !end.reached() {
+            let frame = tokio::select! {
+                frame = timeout(self.patience(), upstream.frame()) => frame,
+                () = client.closed() => return Err(CLIENT_LEFT.to_string()),
+            };
+            let frame = frame
+                .map_err(|_| "timed out".to_string())
+                .and_then(|frame| frame.transpose().map_err(|e| e.to_string()));
+            let data = match frame {
+                Ok(None) => break,
+                Ok(Some(frame)) => frame.into_data().unwrap_or_default(),
+                Err(e) => {
+                    let e = format!("read upstream: {e}");
+                    client.break_off(&e).await;
+                    return Err(e);
+                }
+            };
+            summary.see(&data);
+            end.see(&data);
+            client
+                .send(data)
+                .await
+                .map_err(|ClientLeft| CLIENT_LEFT.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_upstream(&self) -> Result<(), String> {
         let (host, port, _) = parse_base_url(&self.base_url)?;
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
@@ -203,7 +290,7 @@ impl PassthroughConfig {
             let restoring = restore_pending(&self.lock_path);
             // Hold new chats for the whole swap, including the drain window
             // while Basalt is still up and finishing an earlier reply.
-            if !swapping && TcpStream::connect((host.as_str(), port)).is_ok() {
+            if !swapping && TcpStream::connect((host.as_str(), port)).await.is_ok() {
                 return Ok(());
             }
             if !swapping && !restoring && start.elapsed() > Duration::from_secs(2) {
@@ -214,8 +301,19 @@ impl PassthroughConfig {
                     "timed out holding request until Basalt at {host}:{port} returned"
                 ));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+const CLIENT_LEFT: &str = "the client left";
+
+/// The connection to Basalt. Dropped, it hangs up, and Basalt stops.
+struct Upstream(tokio::task::JoinHandle<()>);
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -268,315 +366,78 @@ fn restore_pending(lock_path: &std::path::Path) -> bool {
     bloomery_swap::restore_pending(lock_path)
 }
 
-fn write_error(request: Request, port: u16, status: u16, detail: &str) {
+fn unavailable(detail: &str) -> Response {
     let body = serde_json::json!({
         "error": {
             "message": detail,
             "type": "server_error",
             "code": "basalt_unavailable"
         }
-    })
-    .to_string();
-    let client = request.remote_addr().copied();
-    let mut writer = request.into_writer();
-    let response = format!(
-        "HTTP/1.1 {status} Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = writer.write_all(response.as_bytes());
-    let _ = writer.flush();
-    drop(writer);
-    close_client_connection(client, port);
+    });
+    crate::http::json(502, &body)
 }
 
-/// tiny_http keeps an HTTP/1.1 connection open after `into_writer` unless the
-/// client asked to close. Basalt replies are often HTTP/1.0 with no
-/// Content-Length and no chunking, so curl waits for EOF. Closing the client
-/// socket after the copied response lets every client finish, including
-/// HTTP/1.1 keep-alive.
+/// Finds the end of an event stream that nothing else marks.
 ///
-/// The connection is found by both of its ends. The client's address alone
-/// is not enough: the system gives the same local port to connections that
-/// go to different places, so it can also be the far end of some other
-/// connection of this process, whose client would lose its reply.
-fn close_client_connection(client: Option<SocketAddr>, port: u16) {
-    let Some(peer) = client else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if fd_addr(fd, libc::getpeername) == Some(peer)
-            && fd_addr(fd, libc::getsockname).map(|a| a.port()) == Some(port)
-        {
-            unsafe {
-                libc::shutdown(fd, libc::SHUT_RDWR);
-            }
-        }
-    }
+/// Basalt answers as HTTP/1.0, where the end of the connection is the end of
+/// the answer, and can leave the connection open after the last event. Any
+/// answer with a length or in chunks ends by itself.
+struct StreamEnd {
+    unmarked: bool,
+    window: Vec<u8>,
+    reached: bool,
 }
 
-/// `getpeername` or `getsockname`.
-type NameOf =
-    unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+const DONE: &[u8] = b"data: [DONE]";
 
-/// The address of one end of `fd`, or `None` when it is not a TCP socket.
-fn fd_addr(fd: i32, name_of: NameOf) -> Option<SocketAddr> {
-    unsafe {
-        let mut storage: libc::sockaddr_storage = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let rc = name_of(
-            fd,
-            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-            &mut len,
-        );
-        if rc != 0 {
-            return None;
-        }
-        match i32::from(storage.ss_family) {
-            libc::AF_INET => {
-                let addr =
-                    &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in);
-                Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
-                    u16::from_be(addr.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                let addr =
-                    &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(addr.sin6_addr.s6_addr),
-                    u16::from_be(addr.sin6_port),
-                    u32::from_be(addr.sin6_flowinfo),
-                    addr.sin6_scope_id,
-                )))
-            }
-            _ => None,
-        }
-    }
-}
-
-fn copy_stream(
-    upstream: &mut TcpStream,
-    writer: &mut dyn Write,
-    summary: &mut ChatSummary,
-) -> Result<(), String> {
-    let mut progress = ResponseProgress::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if progress.complete() {
-            break;
-        }
-        let n = upstream
-            .read(&mut buf)
-            .map_err(|e| format!("read upstream: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        summary.see(&buf[..n]);
-        writer
-            .write_all(&buf[..n])
-            .map_err(|e| format!("write client: {e}"))?;
-        writer.flush().map_err(|e| format!("flush client: {e}"))?;
-        progress.push(&buf[..n]);
-    }
-    Ok(())
-}
-
-/// Tracks whether the upstream HTTP response body is complete.
-///
-/// Streaming Basalt replies are often chunked and may keep the TCP
-/// connection open after the last chunk. Copying until EOF would then
-/// leave the client waiting. Completing on chunked end, Content-Length,
-/// or an unframed SSE `[DONE]` lets the passthrough finish the client
-/// response as soon as Basalt has finished it.
-struct ResponseProgress {
-    header_buf: Vec<u8>,
-    headers_done: bool,
-    chunked: bool,
-    sse: bool,
-    content_length: Option<usize>,
-    body_seen: usize,
-    chunk: ChunkParse,
-    sse_window: Vec<u8>,
-    sse_done: bool,
-}
-
-impl ResponseProgress {
-    fn new() -> Self {
-        Self {
-            header_buf: Vec::new(),
-            headers_done: false,
-            chunked: false,
-            sse: false,
-            content_length: None,
-            body_seen: 0,
-            chunk: ChunkParse::new(),
-            sse_window: Vec::new(),
-            sse_done: false,
+impl StreamEnd {
+    fn new(headers: &axum::http::HeaderMap) -> Self {
+        let is_events = headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+        let marked = headers.contains_key(header::CONTENT_LENGTH)
+            || headers.contains_key(header::TRANSFER_ENCODING);
+        StreamEnd {
+            unmarked: is_events && !marked,
+            window: Vec::new(),
+            reached: false,
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
-        if !self.headers_done {
-            self.header_buf.extend_from_slice(bytes);
-            if let Some(end) = find_header_end(&self.header_buf) {
-                self.parse_headers(end);
-                let body = self.header_buf[end..].to_vec();
-                self.headers_done = true;
-                self.header_buf.clear();
-                self.push_body(&body);
-            }
+    fn see(&mut self, bytes: &[u8]) {
+        if !self.unmarked {
             return;
         }
-        self.push_body(bytes);
+        self.window.extend_from_slice(bytes);
+        self.reached |= self.window.windows(DONE.len()).any(|w| w == DONE);
+        // What is left can be the start of it.
+        let over = self.window.len().saturating_sub(DONE.len() - 1);
+        self.window.drain(..over);
     }
 
-    fn parse_headers(&mut self, end: usize) {
-        let headers = String::from_utf8_lossy(&self.header_buf[..end]);
-        for line in headers.lines().skip(1) {
-            let lower = line.to_ascii_lowercase();
-            if let Some(value) = lower.strip_prefix("transfer-encoding:") {
-                if value.contains("chunked") {
-                    self.chunked = true;
-                }
-            } else if let Some(value) = lower.strip_prefix("content-length:") {
-                self.content_length = value.trim().parse().ok();
-            } else if let Some(value) = lower.strip_prefix("content-type:") {
-                if value.contains("text/event-stream") {
-                    self.sse = true;
-                }
-            }
-        }
-    }
-
-    fn push_body(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.body_seen = self.body_seen.saturating_add(bytes.len());
-        if self.chunked {
-            self.chunk.feed(bytes);
-        }
-        if self.sse {
-            self.sse_window.extend_from_slice(bytes);
-            if self.sse_window.len() > 64 {
-                let drain = self.sse_window.len() - 64;
-                self.sse_window.drain(..drain);
-            }
-            if find_sse_done(&self.sse_window) {
-                self.sse_done = true;
-            }
-        }
-    }
-
-    fn complete(&self) -> bool {
-        if !self.headers_done {
-            return false;
-        }
-        if self.chunked {
-            return self.chunk.done;
-        }
-        if let Some(len) = self.content_length {
-            return self.body_seen >= len;
-        }
-        self.sse && self.sse_done
+    fn reached(&self) -> bool {
+        self.reached
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn find_sse_done(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    text.contains("data: [DONE]")
-}
-
-struct ChunkParse {
-    phase: ChunkPhase,
-    line: Vec<u8>,
-    trailer_line_empty: bool,
-    done: bool,
-}
-
-#[derive(Clone, Copy)]
-enum ChunkPhase {
-    Size,
-    Data(usize),
-    DataCr,
-    DataLf,
-    Trailer,
-}
-
-impl ChunkParse {
-    fn new() -> Self {
-        Self {
-            phase: ChunkPhase::Size,
-            line: Vec::new(),
-            trailer_line_empty: true,
-            done: false,
+    #[test]
+    fn an_unmarked_stream_ends_at_its_last_event_wherever_it_is_cut() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+        let text = b"data: {}\n\ndata: [DONE]\n\n";
+        for cut in 0..text.len() {
+            let mut end = StreamEnd::new(&headers);
+            end.see(&text[..cut]);
+            end.see(&text[cut..]);
+            assert!(end.reached(), "cut at {cut}");
         }
+        headers.insert(header::CONTENT_LENGTH, "40".parse().unwrap());
+        let mut end = StreamEnd::new(&headers);
+        end.see(text);
+        assert!(!end.reached());
     }
-
-    fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.done {
-                return;
-            }
-            match self.phase {
-                ChunkPhase::Size => {
-                    self.line.push(b);
-                    if self.line.ends_with(b"\r\n") {
-                        let size = chunk_size(&self.line[..self.line.len() - 2]);
-                        self.line.clear();
-                        if size == 0 {
-                            self.phase = ChunkPhase::Trailer;
-                            self.trailer_line_empty = true;
-                        } else {
-                            self.phase = ChunkPhase::Data(size);
-                        }
-                    }
-                }
-                ChunkPhase::Data(remaining) => {
-                    if remaining <= 1 {
-                        self.phase = ChunkPhase::DataCr;
-                    } else {
-                        self.phase = ChunkPhase::Data(remaining - 1);
-                    }
-                }
-                ChunkPhase::DataCr => {
-                    self.phase = ChunkPhase::DataLf;
-                }
-                ChunkPhase::DataLf => {
-                    self.phase = ChunkPhase::Size;
-                }
-                ChunkPhase::Trailer => {
-                    if b == b'\n' {
-                        if self.trailer_line_empty {
-                            self.done = true;
-                        }
-                        self.trailer_line_empty = true;
-                    } else if b != b'\r' {
-                        self.trailer_line_empty = false;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn chunk_size(line: &[u8]) -> usize {
-    let hex = line.split(|b| *b == b';').next().unwrap_or(line);
-    let text = std::str::from_utf8(hex).unwrap_or("").trim();
-    usize::from_str_radix(text, 16).unwrap_or(0)
 }

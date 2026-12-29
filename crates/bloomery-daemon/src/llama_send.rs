@@ -55,7 +55,8 @@ use std::path::Path;
 
 use bloomery_substrate::llama::LlamaSubstrate;
 use bloomery_substrate::{
-    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
+    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate,
+    SubstrateError,
 };
 
 /// See the module doc for the full soundness argument behind this type's
@@ -116,18 +117,25 @@ impl Substrate for SendLlama {
         self.0.destroy_context(c)
     }
 
-    fn infer(
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        max_tokens: u32,
-        stop: Option<&str>,
+        opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
-        self.0.infer(c, prompt, max_tokens, stop)
+        self.0.infer_with(c, prompt, opts)
+    }
+
+    fn samples(&self) -> bool {
+        self.0.samples()
     }
 
     fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.0.render_chat(turns)
+    }
+
+    fn format_chat(&self, m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        self.0.format_chat(m, turns)
     }
 
     fn count_tokens(&self, m: ModelHandle, text: &str) -> Result<Option<u32>, SubstrateError> {

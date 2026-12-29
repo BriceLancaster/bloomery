@@ -47,7 +47,7 @@ struct SwapCandidateReq {
 /// **202, not 200, and never the verdict itself.** The job registers the
 /// candidate, probes it through this daemon's own `/v1`, covers the pair and
 /// unloads it — ~10 minutes holding VRAM (design §4). A request handler that
-/// waited for that would hold an HTTP worker (one of four) for the whole run,
+/// waited for that would keep its client waiting for the whole run,
 /// and the boot watch's own rule — a probe never rides a request — applies
 /// unchanged. So the handler claims the slot, spawns the worker, and answers
 /// what it started; `GET` on the same path is where the answer appears.

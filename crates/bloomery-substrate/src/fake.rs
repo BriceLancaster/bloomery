@@ -6,9 +6,11 @@
 //! and [`FakeSubstrate::ctx_history`] (per-context conversation state).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use crate::{
-    ChatTurn, CtxHandle, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError, SESSION_GONE,
+    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Sampling,
+    Substrate, SubstrateError, SESSION_GONE,
 };
 
 /// A scripted, in-process [`Substrate`] implementation.
@@ -48,9 +50,15 @@ pub struct FakeSubstrate {
     /// to pin that the `/v1` surface always records `None` (protocol §11:
     /// "the `/v1` chat surface is untouched").
     infer_stops: Vec<Option<String>>,
+    infer_sampling: Vec<Option<Sampling>>,
+    samples: bool,
+    /// See [`FakeSubstrate::set_word_takes`].
+    word_takes: Duration,
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
+    /// See [`FakeSubstrate::set_chat_format`].
+    chat_format: bool,
     /// What every context created from now on reports as its measured
     /// device footprint ([`Substrate::context_device_bytes`]). `None` by
     /// default, so the fake measures nothing unless a test asks it to —
@@ -98,7 +106,11 @@ impl FakeSubstrate {
             next_ctx_handle: 0,
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
+            infer_sampling: Vec::new(),
+            samples: false,
+            word_takes: Duration::ZERO,
             chat_template: Ok(None),
+            chat_format: false,
             next_ctx_device_bytes: None,
             ctx_device_bytes: HashMap::new(),
             create_n_ctx: Vec::new(),
@@ -194,6 +206,12 @@ impl FakeSubstrate {
         &self.create_n_ctx
     }
 
+    /// Whether models have a format of their own for
+    /// [`Substrate::format_chat`]: `<role>content</role>`.
+    pub fn set_chat_format(&mut self, has: bool) {
+        self.chat_format = has;
+    }
+
     /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
     /// rendered for every request, `Err(reason)` refuses every request.
     pub fn script_chat_template(&mut self, rendered: Result<&str, &str>) {
@@ -227,6 +245,11 @@ impl FakeSubstrate {
         self.user_defined_tokens = tokens;
     }
 
+    /// Makes a reply take `takes` for each of its words.
+    pub fn set_word_takes(&mut self, takes: Duration) {
+        self.word_takes = takes;
+    }
+
     /// Drops every reply still scripted, so a test can replace a fixture's
     /// generic replies with its own.
     pub fn clear_script(&mut self) {
@@ -249,6 +272,16 @@ impl FakeSubstrate {
     /// index-aligned with the `"infer:cN"` entries in [`Self::calls`].
     pub fn infer_stops(&self) -> &[Option<String>] {
         &self.infer_stops
+    }
+
+    /// The sampling each infer was asked for, in order.
+    pub fn infer_sampling(&self) -> &[Option<Sampling>] {
+        &self.infer_sampling
+    }
+
+    /// Makes [`Substrate::samples`] answer `samples`.
+    pub fn set_samples(&mut self, samples: bool) {
+        self.samples = samples;
     }
 
     /// The accumulated prompt history for context `c`, if it is currently
@@ -362,15 +395,21 @@ impl Substrate for FakeSubstrate {
         self.check_gone(c).is_ok()
     }
 
-    fn infer(
+    fn samples(&self) -> bool {
+        self.samples
+    }
+
+    /// The reply is said a word at a time, and the stop flag is looked at
+    /// before each, the way a real engine does with tokens.
+    fn infer_with(
         &mut self,
         c: CtxHandle,
         prompt: &str,
-        _max_tokens: u32,
-        stop: Option<&str>,
+        mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         self.log(format!("infer:c{c}"));
-        self.infer_stops.push(stop.map(str::to_string));
+        self.infer_stops.push(opts.stop.map(str::to_string));
+        self.infer_sampling.push(opts.sampling.cloned());
         self.check_gone(c).map_err(SubstrateError::Infer)?;
         if !self.contexts.contains_key(&c) {
             return Err(SubstrateError::Context(format!(
@@ -386,12 +425,28 @@ impl Substrate for FakeSubstrate {
         // generation loop, so a GPU-free test can exercise real truncation
         // behavior against a scripted reply rather than trusting the script
         // writer to have pre-truncated it by hand.
-        if let Some(stop) = stop {
+        if let Some(stop) = opts.stop {
             if let Some(idx) = reply.text.find(stop) {
                 reply.text.truncate(idx + stop.len());
             }
         }
+        if opts.plain_chat && reply.completion_tokens == Some(0) {
+            return Err(SubstrateError::NoReply);
+        }
+        for word in reply.text.split_inclusive(' ') {
+            if opts.is_stopped() {
+                return Err(SubstrateError::Stopped);
+            }
+            opts.say(word);
+            std::thread::sleep(self.word_takes);
+        }
+        if opts.is_stopped() {
+            return Err(SubstrateError::Stopped);
+        }
         let entry = self.history.entry(c).or_default();
+        // As on llama.cpp, no reply is fed its end.
+        let after_reply = opts.after_reply.filter(|_| !entry.is_empty());
+        let prompt = after_reply.unwrap_or(prompt);
         if entry.is_empty() {
             entry.push_str(prompt);
         } else {
@@ -403,6 +458,15 @@ impl Substrate for FakeSubstrate {
 
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
+    }
+
+    fn format_chat(&self, _m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        let turn = |t: &ChatTurn<'_>| format!("<{0}>{1}</{0}>", t.role, t.content);
+        let text = turns.iter().map(turn).collect::<String>() + "<assistant>";
+        self.chat_format.then(|| ChatPrompt {
+            after_reply: Some(format!("</assistant>{text}")),
+            text,
+        })
     }
 
     fn control_tokens(&self, _m: ModelHandle) -> Vec<String> {

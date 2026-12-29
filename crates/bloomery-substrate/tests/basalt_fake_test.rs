@@ -10,19 +10,30 @@ use std::time::Duration;
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 use bloomery_substrate::{
-    exceeding_tokens, ChatTurn, Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
-    WINDOW_EXCEEDED,
+    exceeding_tokens, ChatTurn, InferOptions, StopFlag, Substrate, SubstrateError, SESSION_GONE,
+    STATE_SIZE_MISMATCH, WINDOW_EXCEEDED,
 };
 
-/// What live Basalt answers for a session its engine does not have.
-const UNKNOWN_SESSION: &[u8] =
-    br#"{"error":{"type":"server_error","message":"unknown native session"}}"#;
+/// What Basalt answers for a session its engine does not have.
+const UNKNOWN_SESSION: (u16, &str) = (
+    404,
+    r#"{"error":{"type":"invalid_request_error","code":"session_not_found","message":"unknown native session"}}"#,
+);
 
 /// What Basalt answers when every slot has a session.
-const NO_SLOT: &[u8] = br#"{"error":{"type":"server_error","message":"no free native slot"}}"#;
+const NO_SLOT: (u16, &str) = (
+    429,
+    r#"{"error":{"type":"invalid_request_error","code":"no_free_slot","message":"no free native slot"}}"#,
+);
+
+/// What Basalt answers for an image of another format, pack or window.
+const OTHER_FORMAT: (u16, &str) = (
+    409,
+    r#"{"error":{"type":"invalid_request_error","code":"size_mismatch","message":"size mismatch: version"}}"#,
+);
 
 /// What live Basalt answers for a prompt that does not fit its session.
-const LIVE_OVERFLOW: &str = r#"{"error":{"type":"invalid_request_error","message":"WINDOW_EXCEEDED: WINDOW_EXCEEDED context_overflow prompt=900 max_new=8 context=64: WINDOW_EXCEEDED"}}"#;
+const LIVE_OVERFLOW: &str = r#"{"error":{"type":"invalid_request_error","code":"window_exceeded","message":"WINDOW_EXCEEDED: WINDOW_EXCEEDED context_overflow prompt=900 max_new=8 context=64: WINDOW_EXCEEDED"}}"#;
 
 #[derive(Default)]
 struct FakeState {
@@ -33,6 +44,8 @@ struct FakeState {
     /// Ends the connection after this many bytes of a saved image, the way
     /// stopping Basalt in the middle of a save does.
     cut_state_at: Option<usize>,
+    /// Status and body every save and load answers instead of running.
+    state_answer: Option<(u16, &'static str)>,
     /// Status and body every infer answers instead of running.
     infer_answer: Option<(u16, &'static str)>,
     /// How long every infer takes.
@@ -192,7 +205,7 @@ fn route(
     if method == "POST" && path == "/v1/native/sessions" {
         let mut st = state.lock().unwrap();
         if st.slots.is_some_and(|slots| st.sessions.len() >= slots) {
-            return (500, "application/json", NO_SLOT.to_vec());
+            return refusal(NO_SLOT);
         }
         st.next_session += 1;
         let id = format!("s{}", st.next_session);
@@ -212,7 +225,7 @@ fn route(
                 return (status, "application/json", text.as_bytes().to_vec());
             }
             if st.sessions.remove(rest).is_none() {
-                return (500, "application/json", UNKNOWN_SESSION.to_vec());
+                return refusal(UNKNOWN_SESSION);
             }
             return (204, "text/plain", Vec::new());
         }
@@ -224,7 +237,7 @@ fn route(
                 return (status, "application/json", text.as_bytes().to_vec());
             }
             if !st.sessions.contains_key(id) {
-                return (500, "application/json", UNKNOWN_SESSION.to_vec());
+                return refusal(UNKNOWN_SESSION);
             }
             let req: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::json!({}));
@@ -242,22 +255,21 @@ fn route(
         }
         if let Some(id) = rest.strip_suffix("/state") {
             let mut st = state.lock().unwrap();
+            if let Some(answer) = st.state_answer {
+                return refusal(answer);
+            }
             if method == "GET" {
                 return match st.sessions.get(id) {
                     Some(bytes) => (200, "application/octet-stream", bytes.clone()),
-                    None => (500, "application/json", UNKNOWN_SESSION.to_vec()),
+                    None => refusal(UNKNOWN_SESSION),
                 };
             }
             if method == "PUT" {
                 if !st.sessions.contains_key(id) {
-                    return (500, "application/json", UNKNOWN_SESSION.to_vec());
+                    return refusal(UNKNOWN_SESSION);
                 }
                 if st.reject_restore || body == b"bad-image" {
-                    return (
-                        409,
-                        "text/plain",
-                        b"state size mismatch: image does not fit this session".to_vec(),
-                    );
+                    return refusal(OTHER_FORMAT);
                 }
                 st.sessions.insert(id.to_string(), body.to_vec());
                 return (204, "text/plain", Vec::new());
@@ -265,6 +277,10 @@ fn route(
         }
     }
     (404, "text/plain", b"not found".to_vec())
+}
+
+fn refusal((status, body): (u16, &str)) -> (u16, &'static str, Vec<u8>) {
+    (status, "application/json", body.as_bytes().to_vec())
 }
 
 fn substrate(server: &FakeBasalt) -> BasaltSubstrate {
@@ -314,6 +330,31 @@ fn load_infer_save_destroy_restore_round_trip() {
     assert_eq!(again, image);
 }
 
+#[test]
+fn a_reply_comes_in_one_piece_and_an_unwanted_one_is_never_asked_for() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    let flag = StopFlag::new();
+    let mut pieces = Vec::new();
+    let mut hear = |t: &str| pieces.push(t.to_string());
+    let mut opts = InferOptions::new(8);
+    opts.on_text = Some(&mut hear);
+    opts.stop_flag = Some(&flag);
+    let reply = s.infer_with(ctx, "hello", opts).unwrap();
+    assert_eq!(pieces, [reply.text]);
+
+    flag.stop();
+    server.state.lock().unwrap().last_infer = None;
+    let mut opts = InferOptions::new(8);
+    opts.stop_flag = Some(&flag);
+    let stopped = s.infer_with(ctx, "again", opts);
+    assert!(
+        matches!(stopped, Err(SubstrateError::Stopped)),
+        "{stopped:?}"
+    );
+    assert!(server.state.lock().unwrap().last_infer.is_none());
+}
+
 /// Half an image must not be stored as a whole one: it would restore as a
 /// different conversation, or not at all, long after the original is gone.
 #[test]
@@ -344,6 +385,39 @@ fn restore_size_mismatch_is_marked() {
             assert!(msg.contains(STATE_SIZE_MISMATCH), "{msg}");
         }
         other => panic!("expected size mismatch, got {other:?}"),
+    }
+}
+
+/// An image Basalt has no room for now, or never, is still the agent's
+/// memory: only a mismatch may cost it, and the session itself is fine.
+#[test]
+fn an_image_refused_for_its_size_is_neither_a_mismatch_nor_a_lost_session() {
+    for answer in [
+        (
+            500,
+            r#"{"error":{"type":"server_error","code":"engine_error","message":"RAM is short for the session image"}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"type":"invalid_request_error","code":"state_too_large","message":"the session image takes 34359738369 bytes, more than the 34359738368 an export or import may hold"}}"#,
+        ),
+    ] {
+        let server = FakeBasalt::start();
+        let (mut s, _, ctx) = with_context(&server);
+        let image = s.save_state(ctx).unwrap();
+        server.state.lock().unwrap().state_answer = Some(answer);
+        for refused in [
+            s.load_state(ctx, &image).unwrap_err(),
+            s.save_state(ctx).unwrap_err(),
+        ] {
+            let SubstrateError::State(msg) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(!msg.contains(STATE_SIZE_MISMATCH), "{msg}");
+            assert!(!msg.contains(SESSION_GONE), "{msg}");
+        }
+        server.state.lock().unwrap().state_answer = None;
+        s.load_state(ctx, &image).expect("a retry loads it");
     }
 }
 
@@ -454,6 +528,22 @@ fn a_lost_session_is_reported_and_never_replaced() {
     assert!(!s.context_alive(ctx));
     assert!(server.state.lock().unwrap().sessions.is_empty());
     s.destroy_context(ctx).expect("a lost session still closes");
+}
+
+/// Basalt answered a lost session with a 500 until it gave its errors codes.
+#[test]
+fn an_older_basalt_is_understood_by_its_wording() {
+    let server = FakeBasalt::start();
+    let (mut s, _, ctx) = with_context(&server);
+    server.state.lock().unwrap().infer_answer = Some((
+        500,
+        r#"{"error":{"type":"server_error","message":"unknown native session"}}"#,
+    ));
+    assert!(!s.context_alive(ctx));
+    match s.infer(ctx, "hi", 8, None) {
+        Err(SubstrateError::Infer(msg)) => assert!(msg.contains(SESSION_GONE), "{msg}"),
+        other => panic!("expected a lost session, got {other:?}"),
+    }
 }
 
 #[test]

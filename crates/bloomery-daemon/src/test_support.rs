@@ -274,10 +274,17 @@ pub fn dispatch_v1_fake(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let result = crate::api_v1::dispatch(pager, method, &segments, body, agent_header);
-    let body = match result.body {
-        crate::api_v1::V1Body::Json(v) => v.to_string(),
-        crate::api_v1::V1Body::Sse(s) => s,
+    let (send, mut answer) = tokio::sync::oneshot::channel();
+    let client = crate::http::client::Client::new(bloomery_substrate::StopFlag::new(), false, send);
+    let result = crate::api_v1::dispatch(pager, method, &segments, body, agent_header, &client);
+    let Ok(streamed) = answer.try_recv() else {
+        return (result.status, result.body.to_string());
     };
-    (result.status, body)
+    let body = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime")
+        .block_on(http_body_util::BodyExt::collect(streamed.into_body()))
+        .expect("a finished stream")
+        .to_bytes();
+    (200, String::from_utf8_lossy(&body).into_owned())
 }

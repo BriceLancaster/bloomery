@@ -316,9 +316,10 @@ const PROBE_MARK: &str = "probe";
 /// Takes the probe's mark out of `segments`, so that the request is routed
 /// like any other `/v1` one, and says whether it was there.
 ///
-/// The mark only decides where a chat is answered (see
+/// The mark decides where a chat is answered (see
 /// [`PassthroughConfig::stays_native`](crate::passthrough::PassthroughConfig::stays_native)),
-/// so a client that uses the address gains nothing.
+/// that it is answered without sampling, and that an option nobody applies
+/// does not refuse it. A client that uses the address gains nothing.
 pub(crate) fn take_probe_mark(segments: &mut Vec<String>) -> bool {
     let marked = segments.len() > 2 && segments[0] == "v1" && segments[1] == PROBE_MARK;
     if marked {

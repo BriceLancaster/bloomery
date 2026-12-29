@@ -16,7 +16,7 @@ const TAIL_BYTES: usize = 4096;
 pub(super) struct ChatSummary {
     model: String,
     started: Instant,
-    head: Vec<u8>,
+    status: Option<u16>,
     tail: Vec<u8>,
 }
 
@@ -25,31 +25,28 @@ impl ChatSummary {
         ChatSummary {
             model,
             started: Instant::now(),
-            head: Vec::new(),
+            status: None,
             tail: Vec::new(),
         }
     }
 
-    /// Takes in the next bytes of the engine's answer, headers included.
+    pub(super) fn status(&mut self, status: u16) {
+        self.status = Some(status);
+    }
+
+    /// Takes in the next bytes of the answer's body.
     pub(super) fn see(&mut self, bytes: &[u8]) {
-        // `HTTP/1.1 200`, which no engine sends in more than a few pieces.
-        let missing = 12usize.saturating_sub(self.head.len());
-        self.head
-            .extend_from_slice(&bytes[..missing.min(bytes.len())]);
         self.tail.extend_from_slice(bytes);
         let over = self.tail.len().saturating_sub(TAIL_BYTES);
         self.tail.drain(..over);
     }
 
     fn event(self, error: Option<String>) -> Event {
-        let status = std::str::from_utf8(&self.head)
-            .ok()
-            .and_then(|line| line.get(9..12)?.parse().ok());
         let tail = String::from_utf8_lossy(&self.tail);
         let usage = tail.rfind("\"usage\"").map(|at| &tail[at..]);
         let count = |key| usage.and_then(|usage| number_after(usage, key));
         Event::ChatForwarded {
-            status,
+            status: self.status,
             prompt_tokens: count("\"prompt_tokens\""),
             completion_tokens: count("\"completion_tokens\""),
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -86,8 +83,11 @@ fn number_after(text: &str, key: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn event_of(pieces: &[&str], error: Option<String>) -> serde_json::Value {
+    fn event_of(status: Option<u16>, pieces: &[&str], error: Option<String>) -> serde_json::Value {
         let mut summary = ChatSummary::new("m".into());
+        if let Some(status) = status {
+            summary.status(status);
+        }
         for piece in pieces {
             summary.see(piece.as_bytes());
         }
@@ -100,9 +100,8 @@ mod tests {
     fn a_reply_leaves_its_counts_and_none_of_its_text() {
         let long = "secret ".repeat(2_000);
         let row = event_of(
+            Some(200),
             &[
-                "HTTP/1.",
-                "1 200 OK\r\n\r\n",
                 &long,
                 "data: {\"choices\":[],\"usage\": {\"prompt_tokens\": 4210,",
                 "\"completion_tokens\":17,\"total_tokens\":4227}}\n\ndata: [DONE]\n\n",
@@ -120,11 +119,11 @@ mod tests {
 
     #[test]
     fn what_the_engine_did_not_say_stays_unknown() {
-        let row = event_of(&["HTTP/1.1 503 X\r\n\r\n{\"usage\":null}"], None);
+        let row = event_of(Some(503), &["{\"usage\":null}"], None);
         assert_eq!(row["status"], 503);
         assert_eq!(row["prompt_tokens"], serde_json::Value::Null);
 
-        let row = event_of(&[], Some("Basalt is not reachable".into()));
+        let row = event_of(None, &[], Some("Basalt is not reachable".into()));
         assert_eq!(row["status"], serde_json::Value::Null);
         assert_eq!(row["error"], "Basalt is not reachable");
     }

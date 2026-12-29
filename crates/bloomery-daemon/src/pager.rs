@@ -54,7 +54,7 @@ use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
 use bloomery_substrate::contract::{enforce_contract, ContractViolation, VerifiedReply};
-use bloomery_substrate::{ChatTurn, KvCacheType, ModelHandle, Substrate};
+use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, KvCacheType, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
 use crate::{config::EnvelopeLens, task::ExecBounds};
@@ -583,6 +583,12 @@ impl<S: Substrate> Pager<S> {
         )
     }
 
+    /// Whether a sampling option is applied; see
+    /// [`bloomery_substrate::Substrate::samples`].
+    pub fn samples(&self) -> bool {
+        self.substrate.samples()
+    }
+
     /// Read-only view of the substrate, for inspection and tests.
     pub fn substrate(&self) -> &S {
         &self.substrate
@@ -975,7 +981,34 @@ impl<S: Substrate> Pager<S> {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<VerifiedReply, PagerError> {
+        self.infer_with(id, prompt, InferOptions::new(max_tokens).with_stop(stop))
+    }
+
+    /// [`Self::infer`] with somebody to hear the text as it is made, or a
+    /// flag that ends the reply early ([`PagerError::Stopped`]). A stopped
+    /// turn is undone: the agent remembers what it did before, and no budget
+    /// is charged.
+    pub fn infer_with(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        opts: InferOptions<'_>,
+    ) -> Result<VerifiedReply, PagerError> {
+        // Before anything is paged in or out for a reply nobody waits for,
+        // and before a refusal that is given only once.
+        if opts.is_stopped() {
+            return Err(PagerError::Stopped);
+        }
         self.refuse_lost_memory(id)?;
+        let InferOptions {
+            max_tokens,
+            stop,
+            sampling,
+            mut on_text,
+            stop_flag,
+            after_reply,
+            plain_chat,
+        } = opts;
         let requested = u64::from(max_tokens);
         let (window_tokens, budget_check, model) = {
             let a = self
@@ -1031,16 +1064,50 @@ impl<S: Substrate> Pager<S> {
         };
         jrnl::infer_started(&mut self.journal, id, prompt)?;
         self.republish_status(Some(format!("infer {id}")));
-        let mut result = self.substrate.infer(ctx, prompt, max_tokens, stop);
+        let heard = std::cell::Cell::new(false);
+        let mut say = |text: &str| {
+            heard.set(true);
+            if let Some(on_text) = on_text.as_mut() {
+                on_text(text);
+            }
+        };
+        let mut result = self.substrate.infer_with(
+            ctx,
+            prompt,
+            InferOptions {
+                max_tokens,
+                stop,
+                sampling,
+                on_text: Some(&mut say),
+                stop_flag,
+                after_reply,
+                plain_chat,
+            },
+        );
         self.republish_status(None);
         if let Some(why) = result.as_ref().err().filter(|e| is_context_gone(e)) {
             let why = substrate_msg(why);
             self.lose_context(id, &why)?;
             self.refuse_lost_memory(id)?;
             // The context held nothing yet, so a new one is the same agent.
-            let ctx = self.ensure_resident(id)?;
-            result = self.substrate.infer(ctx, prompt, max_tokens, stop);
-            self.republish_status(None);
+            // Whoever has heard the start of a reply cannot be given another.
+            if !heard.get() {
+                let ctx = self.ensure_resident(id)?;
+                result = self.substrate.infer_with(
+                    ctx,
+                    prompt,
+                    InferOptions {
+                        max_tokens,
+                        stop,
+                        sampling,
+                        on_text: Some(&mut say),
+                        stop_flag,
+                        after_reply,
+                        plain_chat,
+                    },
+                );
+                self.republish_status(None);
+            }
         }
         let reply = match result {
             Ok(reply) => reply,
@@ -1157,6 +1224,16 @@ impl<S: Substrate> Pager<S> {
     /// the substrate has none. See [`Substrate::render_chat`].
     pub fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, PagerError> {
         self.substrate.render_chat(turns).map_err(sub)
+    }
+
+    /// Writes chat messages in the format of `id`'s model, or `None` when
+    /// that is not known or the model is not loaded
+    /// ([`Pager::chat_control_tokens`] loads it). See
+    /// [`Substrate::format_chat`].
+    pub fn format_chat(&self, id: &str, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+        let model = &self.table.get(id)?.model;
+        let handle = self.models.get(model)?.handle?;
+        self.substrate.format_chat(handle, turns)
     }
 
     /// Pages `id` out to NVMe: save its image, spill it, drop the context.

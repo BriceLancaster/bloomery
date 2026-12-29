@@ -8,20 +8,20 @@
 //! envelope here, same discipline as [`map_error`] in `api_native.rs`, just
 //! against OpenAI's shape instead of the native one.
 //!
-//! **Chat templating (D4):** a substrate that can render the model's own
-//! chat template does so (`Substrate::render_chat`), and the response says
+//! **Chat templating (D4):** a chat goes out in the model's own format,
+//! rendered by the engine (`Substrate::render_chat`) or from the loaded
+//! model file (`Substrate::format_chat`), and the response says
 //! `X-Bloomery-Template: model`. Every other request uses D4's documented
 //! fallback concatenation, `"{role}: {content}\n"` per message plus a
 //! trailing `"assistant:"`, and says `fallback`. A template that refuses the
 //! messages is a `400`, never a quiet switch to the fallback.
 //!
-//! **Streaming (D3):** `stream:true` gets real SSE wire format
-//! (`Content-Type: text/event-stream`, `data: ...` lines, terminal
-//! `data: [DONE]`), but Phase 1 buffers: the whole reply is generated
-//! first, then emitted as one delta chunk followed by a final chunk
-//! carrying `usage`. Token-incremental streaming needs a streaming
-//! `Substrate::infer`, which does not exist yet — a documented Phase 1
-//! limit, not a hidden one.
+//! **Streaming (D3):** `stream:true` answers with server-sent events, one
+//! for each piece of the reply as the model makes it, then a final chunk
+//! that carries `usage`, then `data: [DONE]`. The answer starts with the
+//! first piece, so a refusal before it keeps its own status. A failure after
+//! it is an `error` event, and no `[DONE]` follows. What the shim cuts from a
+//! reply is never sent first and missed later ([`CleanStream`]).
 //!
 //! **Session binding:** `X-Bloomery-Agent: <id>` must name an agent that
 //! already exists (created via the native `POST /agents`, Task 14) — this
@@ -50,12 +50,16 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use bloomery_substrate::{ChatTurn, Substrate};
+use bloomery_substrate::contract::VerifiedReply;
+use bloomery_substrate::defuse::defuse_control_tokens;
+use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, Substrate};
 
 use crate::api_native::lock_pager;
-use crate::chat_stops;
+use crate::chat_options;
+use crate::chat_stops::{self, CleanStream};
+use crate::http::client::{Client, Events};
 use crate::pager::{Pager, PagerError};
 use crate::swap_gate::{self, LockFault};
 
@@ -65,24 +69,11 @@ use crate::swap_gate::{self, LockFault};
 /// `prompt_too_large` refusal driven entirely by a field they never set.
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
-/// The wire's terminal SSE event, verbatim (D3): a bare `data: [DONE]`
-/// line, blank-line terminated like every other SSE event.
-const SSE_DONE: &str = "data: [DONE]\n\n";
-
-/// One `/v1` response body: either a JSON document or a pre-rendered SSE
-/// event stream. `http.rs` picks the `Content-Type` from which variant this
-/// is — the one place that decision is made, so a route can't accidentally
-/// send SSE framing with a JSON content type or vice versa.
-pub(crate) enum V1Body {
-    Json(Value),
-    Sse(String),
-}
-
-/// `dispatch`'s result: a status, a body, and any headers this route wants
-/// set (`X-Bloomery-Template`, currently the only one).
+/// `dispatch`'s result: a status, a JSON body, and any headers this route
+/// wants set (`X-Bloomery-Template`, currently the only one).
 pub(crate) struct V1Result {
     pub status: u16,
-    pub body: V1Body,
+    pub body: Value,
     pub headers: Vec<(&'static str, String)>,
 }
 
@@ -90,7 +81,7 @@ impl V1Result {
     fn json(status: u16, value: Value) -> Self {
         Self {
             status,
-            body: V1Body::Json(value),
+            body: value,
             headers: Vec::new(),
         }
     }
@@ -115,8 +106,6 @@ struct ChatCompletionReq {
     model: String,
     messages: Vec<ChatMessage>,
     #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
     stream: Option<bool>,
     // Every field below is declared so it can be *refused*, never honored.
     // See [`reject_unsupported`].
@@ -128,22 +117,13 @@ struct ChatCompletionReq {
     functions: Option<Vec<Value>>,
     #[serde(default)]
     function_call: Option<Value>,
-    #[serde(default)]
-    temperature: Option<f64>,
-    #[serde(default)]
-    top_p: Option<f64>,
-    #[serde(default)]
-    n: Option<u32>,
-    #[serde(default)]
-    stop: Option<Value>,
-    #[serde(default)]
-    response_format: Option<Value>,
-    #[serde(default)]
-    logprobs: Option<bool>,
+    /// The rest, for [`chat_options`].
+    #[serde(flatten)]
+    options: Map<String, Value>,
 }
 
 /// One refusal, in the envelope law 2 requires.
-fn unsupported(param: &'static str, detail: &str) -> V1Result {
+fn unsupported(param: &str, detail: &str) -> V1Result {
     V1Result::json(
         400,
         error_envelope(
@@ -219,63 +199,11 @@ pub(crate) fn needs_tools(body: &str) -> bool {
 /// The rule is *accept the no-op value, refuse the meaningful one*: a field
 /// whose value happens to describe what bloomery already does is honest to
 /// accept (an empty `tools` array asks for nothing), while any value that
-/// would change the reply is refused by name rather than ignored.
+/// would change the reply is refused by name rather than ignored. The options
+/// that are no message and no tool are [`chat_options`]' to judge.
 fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
     if let Some(refusal) = refuse_tools(req) {
         return Some(refusal);
-    }
-
-    // --- sampling: every substrate behind this shim decodes greedily
-    // --- (llama.cpp uses `LlamaSampler::greedy()`; Basalt native infer
-    // --- pins `temperature: 0`). Temperature is accepted anyway: assay
-    // --- 0.14 pins `0.2` on every probe call and has no CLI override, so
-    // --- refusing non-zero made boot POST fail with HTTP 400. The
-    // --- requested value is not applied. Negative temperature is not a
-    // --- sampler setting and is refused.
-    if req.temperature.is_some_and(|t| t < 0.0) {
-        return Some(unsupported(
-            "temperature",
-            "temperature must be >= 0; decoding is greedy and the requested value is not applied",
-        ));
-    }
-    if req.top_p.is_some_and(|p| p != 1.0) {
-        return Some(unsupported(
-            "top_p",
-            "decoding is greedy; only `1` is honest here",
-        ));
-    }
-    if req.n.is_some_and(|n| n != 1) {
-        return Some(unsupported(
-            "n",
-            "this endpoint returns exactly one choice; only `1` is honest here",
-        ));
-    }
-
-    // --- everything else this shim would silently discard.
-    let stop_requested = match req.stop.as_ref() {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(_) => true,
-    };
-    if stop_requested {
-        return Some(unsupported(
-            "stop",
-            "the substrate's infer takes no stop sequence on this path, so a stop string \
-             would be accepted and never applied",
-        ));
-    }
-    if req
-        .response_format
-        .as_ref()
-        .is_some_and(|v| v.get("type").and_then(Value::as_str) != Some("text"))
-    {
-        return Some(unsupported(
-            "response_format",
-            "only `{\"type\":\"text\"}` is implemented; structured output is not",
-        ));
-    }
-    if req.logprobs == Some(true) {
-        return Some(unsupported("logprobs", "logprobs are not implemented"));
     }
 
     // --- message shapes this shim cannot render.
@@ -302,11 +230,14 @@ pub(crate) fn dispatch<S: Substrate>(
     segments: &[String],
     body: &str,
     agent_header: Option<&str>,
+    client: &Client,
 ) -> V1Result {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("GET", ["v1", "models"]) => models(pager),
-        ("POST", ["v1", "chat", "completions"]) => chat_completions(pager, body, agent_header),
+        ("POST", ["v1", "chat", "completions"]) => {
+            chat_completions(pager, body, agent_header, client)
+        }
         _ => V1Result::json(
             404,
             error_envelope(
@@ -377,6 +308,7 @@ fn chat_completions<S: Substrate>(
     pager: &Mutex<Pager<S>>,
     body: &str,
     agent_header: Option<&str>,
+    client: &Client,
 ) -> V1Result {
     let req: ChatCompletionReq = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -411,12 +343,42 @@ fn chat_completions<S: Substrate>(
             content: m.content.as_ref().and_then(Value::as_str).unwrap_or(""),
         })
         .collect();
-    let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let options = match chat_options::read(&req.options) {
+        Ok(options) => options,
+        // The boot probe measures how this daemon answers, and must not stop
+        // at a field that assay adds.
+        Err(refused) if client.is_probe() => {
+            eprintln!(
+                "bloomery-daemon: the boot probe's `{}` is not applied: {}",
+                refused.param, refused.why
+            );
+            chat_options::read_for_probe(&req.options)
+        }
+        Err(refused) => return unsupported(&refused.param, &refused.why),
+    };
+    let max_tokens = options.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
 
     let mut p = match lock_pager_for_chat(pager) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // Its turn came after the client had left: no agent is made for it, and
+    // none is moved out of the way.
+    if client.left().is_stopped() {
+        let (status, value) = map_error(&PagerError::Stopped, None);
+        return V1Result::json(status, value);
+    }
+
+    // A temperature alone passes on an engine that does not sample: clients
+    // send one by habit, and the likeliest token is never a wrong answer to
+    // it. The probe stays greedy, so that two boots measure the same.
+    let sampling = Some(&options.sampling).filter(|_| p.samples() && !client.is_probe());
+    if let (Some(param), None, false) = (options.needs_sampling, sampling, client.is_probe()) {
+        return unsupported(
+            param,
+            "the engine behind this endpoint always takes the likeliest token and would drop it",
+        );
+    }
 
     // Ephemeral agents only: a header-named agent must already exist —
     // this shim never mints its own id namespace on top of the pager's
@@ -475,26 +437,43 @@ fn chat_completions<S: Substrate>(
 
     // Protocol §11: the `/v1` chat surface never passes the task-loop
     // `</action>` stop. A templated reply ends on the model's own
-    // end-of-turn token and takes no stop string. The fallback passes the
-    // `\nuser:` boundary so a completion cannot run on into another turn;
-    // other leaks are stripped after infer; see `chat_stops`.
+    // end-of-turn token, or on the request's stop string. The fallback
+    // passes the `\nuser:` boundary where the request has none, so a
+    // completion cannot run on into another turn; other leaks are stripped
+    // after infer; see `chat_stops`.
+    let stop = (options.stop.as_deref()).unwrap_or(chat_stops::DEFAULT_CHAT_STOP);
     let mut template = Template::Fallback;
-    let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
-        Some(prompt) => {
-            template = Template::Model;
-            p.infer(&agent_id, &prompt, max_tokens, None)
+    let created = unix_now();
+    let mut stream = req.stream.unwrap_or(false).then(|| ChatStream {
+        client,
+        id: format!("chatcmpl-{agent_id}-{created}"),
+        created,
+        model: &req.model,
+        template,
+        clean: CleanStream::of_fallback().ending_at(options.stop.as_deref()),
+        events: None,
+    });
+    let infer_result = chat_prompt(&mut p, &agent_id, &turns).and_then(|(kind, prompt)| {
+        template = kind;
+        let is_plain = matches!(kind, Template::Fallback);
+        if let Some(stream) = stream.as_mut().filter(|_| !is_plain) {
+            stream.template = kind;
+            stream.clean = CleanStream::of_template().ending_at(options.stop.as_deref());
         }
-        // The fallback prompt is built here, so its message text is
-        // defused here: the substrate tokenizes control tokens in it, and a
-        // message must not be able to open a turn of its own.
-        None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
-            p.infer(
-                &agent_id,
-                &fallback_prompt(&turns, &vocab),
-                max_tokens,
-                Some(chat_stops::DEFAULT_CHAT_STOP),
-            )
-        }),
+        let mut opts = InferOptions::new(max_tokens)
+            .with_stop(if is_plain {
+                Some(stop)
+            } else {
+                options.stop.as_deref()
+            })
+            .with_stop_flag(client.left());
+        opts.after_reply = prompt.after_reply.as_deref();
+        // An empty answer is an answer to the boot probe.
+        opts.plain_chat = is_plain && !client.is_probe();
+        opts.sampling = sampling;
+        let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
+        opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
+        p.infer_with(&agent_id, &prompt.text, opts)
     });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -531,31 +510,20 @@ fn chat_completions<S: Substrate>(
 
     match infer_result {
         Ok(reply) => {
-            let created = unix_now();
-            let completion_id = format!("chatcmpl-{agent_id}-{created}");
-            let total_tokens = u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens);
-            let headers = vec![("X-Bloomery-Template", template.name().to_string())];
-            let content = template.clean_reply(&reply.text, &turns);
-            let finish = finish_reason(&reply.text, reply.completion_tokens, max_tokens, template);
-            if req.stream.unwrap_or(false) {
-                let sse = render_sse(
-                    &completion_id,
-                    created,
-                    &req.model,
-                    &content,
-                    finish,
-                    reply.prompt_tokens,
-                    reply.completion_tokens,
-                    total_tokens,
-                );
-                V1Result {
-                    status: 200,
-                    body: V1Body::Sse(sse),
-                    headers,
-                }
-            } else {
-                let value = json!({
-                    "id": completion_id,
+            // The engines leave the stop string in, and OpenAI does not.
+            let asked = options.stop.as_deref();
+            let text = asked.and_then(|stop| Some(reply.text.split_once(stop)?.0));
+            let content = template.clean_reply(text.unwrap_or(&reply.text), &turns);
+            let ended = text.is_some() || template.ends(&reply.text);
+            let finish = finish_reason(ended, reply.completion_tokens, max_tokens);
+            if let Some(stream) = stream {
+                stream.finish(&reply, &content, finish);
+                return V1Result::json(200, Value::Null); // answered already
+            }
+            V1Result {
+                status: 200,
+                body: json!({
+                    "id": format!("chatcmpl-{agent_id}-{created}"),
                     "object": "chat.completion",
                     "created": created,
                     "model": req.model,
@@ -564,21 +532,18 @@ fn chat_completions<S: Substrate>(
                         "message": {"role": "assistant", "content": content},
                         "finish_reason": finish,
                     }],
-                    "usage": {
-                        "prompt_tokens": reply.prompt_tokens,
-                        "completion_tokens": reply.completion_tokens,
-                        "total_tokens": total_tokens,
-                    },
-                });
-                V1Result {
-                    status: 200,
-                    body: V1Body::Json(value),
-                    headers,
-                }
+                    "usage": usage(&reply),
+                }),
+                headers: vec![("X-Bloomery-Template", template.name().to_string())],
             }
         }
         Err(e) => {
             let (status, value) = map_error(&e, bound_by.as_deref());
+            // The status is out once the stream has begun.
+            if let Some(events) = stream.and_then(|s| s.events) {
+                events.event(&value);
+                events.finish();
+            }
             let mut result = V1Result::json(status, value);
             // The residency refusal's retry hint, as the header OpenAI
             // clients already honour on a 503.
@@ -602,18 +567,10 @@ fn chat_completions<S: Substrate>(
 /// Every substrate stops its loop at `max_tokens`, and counts only the tokens
 /// it actually generated (an end-of-generation token is never counted), so a
 /// count that reached the cap is a reply the cap cut off. The one exception
-/// is a stop string that landed on the very last token: the fallback
-/// template's turn boundary is still in the raw text then, and that reply
-/// ended on its own. `kvpress` found every cut reply labelled `"stop"`
+/// is a stop string that landed on the very last token (`hit_stop`): that
+/// reply ended on its own. `kvpress` found every cut reply labelled `"stop"`
 /// (Dec 25, 2026), so a client could not tell a cut reply from a whole one.
-fn finish_reason(
-    raw_text: &str,
-    completion_tokens: u32,
-    max_tokens: u32,
-    template: Template,
-) -> &'static str {
-    let hit_stop =
-        matches!(template, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP);
+fn finish_reason(hit_stop: bool, completion_tokens: u32, max_tokens: u32) -> &'static str {
     if !hit_stop && completion_tokens >= max_tokens {
         "length"
     } else {
@@ -636,11 +593,17 @@ impl Template {
         }
     }
 
-    /// Drops what the format leaves around the answer: an end-of-turn token,
-    /// and for the fallback also leaked turns and the space after the colon.
+    /// Whether `raw_text` holds the string that ends a turn in this format.
+    fn ends(self, raw_text: &str) -> bool {
+        matches!(self, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP)
+    }
+
+    /// Drops what the format leaves around the answer: an end-of-turn token, a
+    /// thinking block nobody asked for, and for the fallback also leaked turns
+    /// and the space after the colon.
     fn clean_reply(self, text: &str, turns: &[ChatTurn<'_>]) -> String {
         match self {
-            Template::Model => chat_stops::strip_eos(text).to_string(),
+            Template::Model => chat_stops::strip_thinking(chat_stops::strip_eos(text)).to_string(),
             Template::Fallback => {
                 let pairs: Vec<_> = turns.iter().map(|t| (t.role, t.content)).collect();
                 let text = text.strip_prefix(' ').unwrap_or(text);
@@ -650,69 +613,124 @@ impl Template {
     }
 }
 
+/// The prompt for `turns`: what the engine renders, else the format of the
+/// loaded model, else the fallback.
+///
+/// The last two are written here, so their message text is defused here: the
+/// substrate tokenizes control tokens in it, and a message must not be able
+/// to open a turn of its own.
+fn chat_prompt<S: Substrate>(
+    p: &mut Pager<S>,
+    agent_id: &str,
+    turns: &[ChatTurn<'_>],
+) -> Result<(Template, ChatPrompt), PagerError> {
+    let whole = |text| ChatPrompt {
+        text,
+        after_reply: None,
+    };
+    if let Some(text) = p.render_chat(turns)? {
+        return Ok((Template::Model, whole(text)));
+    }
+    let vocab = p.chat_control_tokens(agent_id)?;
+    let defuse = |text| defuse_control_tokens(text, &vocab);
+    let defused: Vec<_> = turns
+        .iter()
+        .map(|t| (defuse(t.role), defuse(t.content)))
+        .collect();
+    let turns: Vec<_> = defused
+        .iter()
+        .map(|(role, content)| ChatTurn { role, content })
+        .collect();
+    Ok(match p.format_chat(agent_id, &turns) {
+        Some(prompt) => (Template::Model, prompt),
+        None => (Template::Fallback, whole(fallback_prompt(&turns))),
+    })
+}
+
 /// D4's documented fallback template: `"{role}: {content}\n"` per message,
 /// plus a trailing `"assistant:"` to prompt the completion.
 ///
 /// No space follows that colon. English words carry their own leading space
 /// as part of the token, so a prompt that already ends in one steers the
 /// model away from them: Qwen4 answered English prompts in Chinese.
-///
-/// Each message's text is defused against `vocab`, the model's control
-/// tokens, and the known shapes
-/// ([`bloomery_substrate::defuse::defuse_control_tokens`]).
-fn fallback_prompt(turns: &[ChatTurn<'_>], vocab: &[String]) -> String {
+fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
     let mut out = String::new();
     for t in turns {
-        let content = bloomery_substrate::defuse::defuse_control_tokens(t.content, vocab);
-        out.push_str(&format!("{}: {}\n", t.role, content));
+        out.push_str(&format!("{}: {}\n", t.role, t.content));
     }
     out.push_str("assistant:");
     out
 }
 
-/// Renders the buffered-SSE wire format D3 calls for: one delta chunk
-/// carrying the whole reply, one final chunk carrying real `usage`, then
-/// the terminal `data: [DONE]`. See the module doc's "Streaming" note for
-/// why this is buffered rather than token-incremental in Phase 1.
-#[allow(clippy::too_many_arguments)]
-fn render_sse(
-    id: &str,
+/// A `stream:true` answer. It begins with the first text there is.
+struct ChatStream<'a> {
+    client: &'a Client,
+    /// The fields every chunk repeats.
+    id: String,
     created: u64,
-    model: &str,
-    text: &str,
-    finish: &str,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    total_tokens: u64,
-) -> String {
-    let delta_chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {"role": "assistant", "content": text},
-            "finish_reason": Value::Null,
-        }],
-    });
-    let final_chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish,
-        }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        },
-    });
-    format!("data: {delta_chunk}\n\ndata: {final_chunk}\n\n{SSE_DONE}")
+    model: &'a str,
+    template: Template,
+    clean: CleanStream,
+    events: Option<Events>,
+}
+
+impl ChatStream<'_> {
+    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        })
+    }
+
+    /// A piece of the reply as the model made it.
+    fn hear(&mut self, text: &str) {
+        let piece = self.clean.push(text).to_string();
+        if !piece.is_empty() {
+            self.say(&piece);
+        }
+    }
+
+    fn say(&mut self, content: &str) {
+        let first = self.events.is_none();
+        let delta = if first {
+            json!({"role": "assistant", "content": content})
+        } else {
+            json!({"content": content})
+        };
+        let chunk = self.chunk(delta, None);
+        self.events
+            .get_or_insert_with(|| {
+                self.client
+                    .stream(&[("x-bloomery-template", self.template.name())])
+            })
+            .event(&chunk);
+    }
+
+    fn finish(mut self, reply: &VerifiedReply, content: &str, finish: &str) {
+        let rest = self.clean.rest(content);
+        // Every stream has one chunk that names the role.
+        if self.events.is_none() || !rest.is_empty() {
+            self.say(rest);
+        }
+        let mut last = self.chunk(json!({}), Some(finish));
+        last["usage"] = usage(reply);
+        if let Some(events) = self.events {
+            events.event(&last);
+            events.line("[DONE]");
+            events.finish();
+        }
+    }
+}
+
+fn usage(reply: &VerifiedReply) -> Value {
+    json!({
+        "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "total_tokens": u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens),
+    })
 }
 
 fn unix_now() -> u64 {
@@ -801,6 +819,17 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 format!("substrate reply omitted token stats ({kind})"),
                 None,
             ),
+        ),
+        // Nobody is there to read this one; 499 is nginx's code for that.
+        PagerError::Stopped => (
+            499,
+            error_envelope("invalid_request_error", "stopped", e.to_string(), None),
+        ),
+        // Not a 5xx, which clients send again by themselves: the engine takes
+        // the likeliest token, so the same message ends the same way.
+        PagerError::NoReply => (
+            422,
+            error_envelope("server_error", "empty_reply", e.to_string(), None),
         ),
         PagerError::ChatTemplate(reason) => (
             400,
