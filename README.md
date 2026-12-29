@@ -147,9 +147,9 @@ semantic store, appliance boot) is not built. See
   accepted, since clients send one by habit. A `seed` fixes the draws and
   not the engine's arithmetic: with experts in RAM, Basalt moves them to the
   card as it works, and a reply with the same seed (or with no sampling at
-  all) can differ until that has settled. Start Basalt with `--reproducible`
-  to compare replies. The boot probe is always
-  answered greedily. On native Basalt
+  all) can differ until that has settled. To compare replies, start Basalt
+  with `--reproducible --adapt-swaps 0`. The boot probe is always answered
+  greedily. On native Basalt
   it renders the model's own chat template, with thinking off, and the
   response says `X-Bloomery-Template: model`; control tokens written
   inside a message are passed on as plain text. Other substrates get a
