@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use crate::{
-    ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate, SubstrateError,
-    SESSION_GONE,
+    ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Sampling, Substrate,
+    SubstrateError, SESSION_GONE,
 };
 
 /// A scripted, in-process [`Substrate`] implementation.
@@ -50,6 +50,8 @@ pub struct FakeSubstrate {
     /// to pin that the `/v1` surface always records `None` (protocol §11:
     /// "the `/v1` chat surface is untouched").
     infer_stops: Vec<Option<String>>,
+    infer_sampling: Vec<Option<Sampling>>,
+    samples: bool,
     /// See [`FakeSubstrate::set_word_takes`].
     word_takes: Duration,
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
@@ -100,6 +102,8 @@ impl FakeSubstrate {
             next_ctx_handle: 0,
             load_n_gpu_layers: Vec::new(),
             infer_stops: Vec::new(),
+            infer_sampling: Vec::new(),
+            samples: false,
             word_takes: Duration::ZERO,
             chat_template: Ok(None),
             next_ctx_device_bytes: None,
@@ -253,6 +257,16 @@ impl FakeSubstrate {
         &self.infer_stops
     }
 
+    /// The sampling each infer was asked for, in order.
+    pub fn infer_sampling(&self) -> &[Option<Sampling>] {
+        &self.infer_sampling
+    }
+
+    /// Makes [`Substrate::samples`] answer `samples`.
+    pub fn set_samples(&mut self, samples: bool) {
+        self.samples = samples;
+    }
+
     /// The accumulated prompt history for context `c`, if it is currently
     /// known (created and not yet destroyed).
     pub fn ctx_history(&self, c: CtxHandle) -> Option<&str> {
@@ -364,6 +378,10 @@ impl Substrate for FakeSubstrate {
         self.check_gone(c).is_ok()
     }
 
+    fn samples(&self) -> bool {
+        self.samples
+    }
+
     /// The reply is said a word at a time, and the stop flag is looked at
     /// before each, the way a real engine does with tokens.
     fn infer_with(
@@ -374,6 +392,7 @@ impl Substrate for FakeSubstrate {
     ) -> Result<Reply, SubstrateError> {
         self.log(format!("infer:c{c}"));
         self.infer_stops.push(opts.stop.map(str::to_string));
+        self.infer_sampling.push(opts.sampling.cloned());
         self.check_gone(c).map_err(SubstrateError::Infer)?;
         if !self.contexts.contains_key(&c) {
             return Err(SubstrateError::Context(format!(

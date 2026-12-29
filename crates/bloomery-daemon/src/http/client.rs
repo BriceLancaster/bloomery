@@ -38,13 +38,15 @@ impl Drop for Leaving {
 /// dispatch began before it returned.
 pub(crate) struct Client {
     left: StopFlag,
+    is_probe: bool,
     answer: Cell<Option<oneshot::Sender<Response>>>,
 }
 
 impl Client {
-    pub(crate) fn new(left: StopFlag, answer: oneshot::Sender<Response>) -> Self {
+    pub(crate) fn new(left: StopFlag, is_probe: bool, answer: oneshot::Sender<Response>) -> Self {
         Client {
             left,
+            is_probe,
             answer: Cell::new(Some(answer)),
         }
     }
@@ -52,6 +54,11 @@ impl Client {
     /// Set once the client has left. It ends an inference.
     pub(crate) fn left(&self) -> &StopFlag {
         &self.left
+    }
+
+    /// Whether it is the boot probe, by the address it used.
+    pub(crate) fn is_probe(&self) -> bool {
+        self.is_probe
     }
 
     /// Sends `response`, unless the answer was streamed.

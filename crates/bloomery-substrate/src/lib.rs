@@ -38,7 +38,7 @@ pub mod llama;
 /// is compiled solely under the `llama` feature — see its own doc comment.
 pub(crate) mod stop_scan;
 
-pub use infer::{InferOptions, StopFlag};
+pub use infer::{InferOptions, Sampling, StopFlag};
 
 /// The substring every KV-image rejection carries in its
 /// [`SubstrateError::State`] message.
@@ -254,6 +254,12 @@ pub trait Substrate {
         prompt: &str,
         opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError>;
+
+    /// Whether [`Self::infer_with`] applies [`InferOptions::sampling`]. One
+    /// that does not always takes the likeliest token.
+    fn samples(&self) -> bool {
+        false
+    }
 
     /// [`Self::infer_with`] with nobody listening and nothing to end it early.
     fn infer(

@@ -75,6 +75,7 @@ pub struct CleanStream {
     /// How far into `raw` the parts given go.
     given: usize,
     cut: bool,
+    is_fallback: bool,
 }
 
 impl CleanStream {
@@ -86,6 +87,7 @@ impl CleanStream {
             start: Some(0),
             given: 0,
             cut: false,
+            is_fallback: false,
         }
     }
 
@@ -105,7 +107,14 @@ impl CleanStream {
         let markers = CHAT_ROLES.iter().map(|role| format!("{role}:"));
         stream.cuts.extend(markers);
         stream.start = None;
+        stream.is_fallback = true;
         stream
+    }
+
+    /// Ends at `stop` too, which is cut off with what follows it.
+    pub fn ending_at(mut self, stop: Option<&str>) -> Self {
+        self.cuts.extend(stop.map(str::to_string));
+        self
     }
 
     /// Takes the next piece, and returns what is certain by now and was not
@@ -113,8 +122,7 @@ impl CleanStream {
     pub fn push(&mut self, piece: &str) -> &str {
         self.raw.push_str(piece);
         if self.start.is_none() {
-            let is_fallback = self.cuts.len() > CHAT_EOS_TOKENS.len();
-            self.start = if is_fallback {
+            self.start = if self.is_fallback {
                 (!self.raw.is_empty()).then(|| usize::from(self.raw.starts_with(' ')))
             } else {
                 answer_start(&self.raw)

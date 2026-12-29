@@ -4,10 +4,10 @@
 //! The governing rule is **accept the no-op value, refuse the meaningful
 //! one** -- a value describing what bloomery already does is honest to
 //! accept, so `tools: []`, `temperature: 0`, `top_p: 1` and `n: 1` all still
-//! pass. Temperature is the documented exception: every substrate behind
-//! this shim decodes greedily, and assay 0.14 pins `temperature: 0.2` on
-//! every probe call with no CLI override, so a non-negative temperature is
-//! accepted and not applied. The accept-side tests are not decoration: they
+//! pass. Temperature is the documented exception: a substrate that decodes
+//! greedily, like the one here, accepts a non-negative temperature and does
+//! not apply it. `api_v1_options_test.rs` has the options a substrate that
+//! samples applies. The accept-side tests are not decoration: they
 //! are the guard against over-rejection, which would be its own dishonesty,
 //! and they are what kills the mutants that widen a refusal too far.
 //!
@@ -81,8 +81,8 @@ fn n_greater_than_one_is_refused() {
 }
 
 #[test]
-fn stop_sequences_are_refused_because_infer_takes_none() {
-    assert_refused(r#""stop":["END"]"#, "stop");
+fn several_stop_strings_are_refused_because_infer_takes_one() {
+    assert_refused(r#""stop":["END","FIN"]"#, "stop");
 }
 
 #[test]

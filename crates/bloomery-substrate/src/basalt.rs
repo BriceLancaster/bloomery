@@ -107,6 +107,10 @@ pub struct NativeGeometry {
     /// The largest context a session can be created with, likewise.
     #[serde(default)]
     pub window: Option<u32>,
+    /// What an infer can do besides a whole greedy reply. A Basalt that says
+    /// nothing here ignores the fields it does not know.
+    #[serde(default)]
+    pub infer: Vec<String>,
 }
 
 /// The parts of `GET /props` that [`NativeGeometry`] falls back on.
@@ -571,6 +575,11 @@ impl Substrate for BasaltSubstrate {
         )
     }
 
+    fn samples(&self) -> bool {
+        let can = |geo: &NativeGeometry| geo.infer.iter().any(|what| what == "sampling");
+        self.geometry.as_ref().is_some_and(can)
+    }
+
     /// Asks Basalt to stream. One that cannot answers whole, and then the
     /// text comes in one piece and a flag set meanwhile ends nothing.
     fn infer_with(
@@ -592,6 +601,22 @@ impl Substrate for BasaltSubstrate {
         });
         if let Some(stop) = opts.stop {
             payload["stop"] = json!(stop);
+        }
+        if let Some(sampling) = opts.sampling {
+            payload["temperature"] = json!(sampling.temperature);
+            for (name, value) in [
+                ("top_p", json!(sampling.top_p)),
+                ("top_k", json!(sampling.top_k)),
+                ("min_p", json!(sampling.min_p)),
+                ("presence_penalty", json!(sampling.presence_penalty)),
+                ("frequency_penalty", json!(sampling.frequency_penalty)),
+                ("repetition_penalty", json!(sampling.repetition_penalty)),
+                ("seed", json!(sampling.seed)),
+            ] {
+                if !value.is_null() {
+                    payload[name] = value;
+                }
+            }
         }
         let reply = self.read_reply(&slot.session_id, &payload, &mut opts)?;
         Ok(Reply {

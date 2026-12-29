@@ -275,7 +275,7 @@ pub fn dispatch_v1_fake(
         .map(str::to_string)
         .collect();
     let (send, mut answer) = tokio::sync::oneshot::channel();
-    let client = crate::http::client::Client::new(bloomery_substrate::StopFlag::new(), send);
+    let client = crate::http::client::Client::new(bloomery_substrate::StopFlag::new(), false, send);
     let result = crate::api_v1::dispatch(pager, method, &segments, body, agent_header, &client);
     let Ok(streamed) = answer.try_recv() else {
         return (result.status, result.body.to_string());

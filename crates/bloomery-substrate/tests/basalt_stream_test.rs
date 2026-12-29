@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
 use bloomery_substrate::{
-    CtxHandle, InferOptions, Reply, StopFlag, Substrate, SubstrateError, SESSION_GONE,
+    CtxHandle, InferOptions, Reply, Sampling, StopFlag, Substrate, SubstrateError, SESSION_GONE,
 };
 
 const HEAD: &str = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
@@ -47,7 +47,7 @@ fn basalt(steps: Vec<Step>) -> (String, Receiver<serde_json::Value>) {
             } else if path == "/health" {
                 r#"{"loaded":true}"#
             } else if path.starts_with("/v1/native/geometry") {
-                r#"{"kv_bytes_per_token":16,"running_bytes":0,"slots":2,"window":4096}"#
+                r#"{"kv_bytes_per_token":16,"running_bytes":0,"slots":2,"window":4096,"infer":["sampling"]}"#
             } else {
                 r#"{"session_id":"s1","n_ctx":128}"#
             };
@@ -138,6 +138,13 @@ fn the_pieces_are_heard_as_they_come_and_join_to_the_reply() {
     let mut hear = |text: &str| heard.push((text.to_string(), started.elapsed()));
     let mut opts = InferOptions::new(8).with_stop(Some("\nuser:"));
     opts.on_text = Some(&mut hear);
+    let sampling = Sampling {
+        temperature: 0.5,
+        top_k: Some(20),
+        ..Sampling::default()
+    };
+    opts.sampling = Some(&sampling);
+    assert!(s.samples());
     let reply = s.infer_with(c, "hello", opts).unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(reply.text, "one two");
@@ -149,7 +156,8 @@ fn the_pieces_are_heard_as_they_come_and_join_to_the_reply() {
     assert_eq!(
         infers.recv().unwrap(),
         serde_json::json!({
-            "prompt": "hello", "max_tokens": 8, "temperature": 0, "stream": true, "stop": "\nuser:"
+            "prompt": "hello", "max_tokens": 8, "temperature": 0.5, "top_k": 20, "stream": true,
+            "stop": "\nuser:"
         })
     );
 }

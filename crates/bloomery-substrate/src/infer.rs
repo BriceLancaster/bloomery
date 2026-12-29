@@ -27,11 +27,28 @@ impl StopFlag {
     }
 }
 
+/// How the next token is chosen. The default is the likeliest one every time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sampling {
+    /// 0 always takes the likeliest token.
+    pub temperature: f64,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub repetition_penalty: Option<f64>,
+    pub seed: Option<i64>,
+}
+
 /// The options of one generation.
 pub struct InferOptions<'a> {
     pub max_tokens: u32,
     /// A literal stop string; see [`crate::Substrate::infer_with`].
     pub stop: Option<&'a str>,
+    /// `None` is [`Sampling::default`]. Only a backend whose
+    /// [`crate::Substrate::samples`] says so applies any other.
+    pub sampling: Option<&'a Sampling>,
     /// Hears each piece of the reply as it is made. The pieces of a finished
     /// generation, joined, are exactly [`crate::Reply::text`]. A backend that
     /// gets its reply whole gives it in one piece.
@@ -46,6 +63,7 @@ impl<'a> InferOptions<'a> {
         Self {
             max_tokens,
             stop: None,
+            sampling: None,
             on_text: None,
             stop_flag: None,
         }

@@ -141,8 +141,11 @@ semantic store, appliance boot) is not built. See
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
-  accepts a non-negative `temperature` (decoding stays greedy, which is
-  what lets assay's pinned `0.2` probe this endpoint). On native Basalt
+  passes sampling options on to native Basalt, and takes one `stop` string.
+  An option that would not be applied is a `400` that names it. The one
+  exception is a `temperature` on llama.cpp, which decodes greedily: it is
+  accepted, since clients send one by habit. The boot probe is always
+  answered greedily. On native Basalt
   it renders the model's own chat template, with thinking off, and the
   response says `X-Bloomery-Template: model`; control tokens written
   inside a message are passed on as plain text. Other substrates get a

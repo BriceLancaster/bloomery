@@ -528,7 +528,7 @@ async fn answer<S: Substrate + Send + 'static>(
     let left = StopFlag::new();
     let leaving = Leaving::new(left.clone());
     let (send, answer) = oneshot::channel();
-    let client = Client::new(left, send);
+    let client = Client::new(left, is_probe, send);
     let respond = move |client: &Client| {
         if method == "GET" && segments.as_slice() == ["health"] {
             return json(200, &native_health(app.native_gate.as_ref()));

@@ -49,12 +49,13 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use bloomery_substrate::contract::VerifiedReply;
 use bloomery_substrate::{ChatTurn, InferOptions, Substrate};
 
 use crate::api_native::lock_pager;
+use crate::chat_options;
 use crate::chat_stops::{self, CleanStream};
 use crate::http::client::{Client, Events};
 use crate::pager::{Pager, PagerError};
@@ -103,8 +104,6 @@ struct ChatCompletionReq {
     model: String,
     messages: Vec<ChatMessage>,
     #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
     stream: Option<bool>,
     // Every field below is declared so it can be *refused*, never honored.
     // See [`reject_unsupported`].
@@ -116,22 +115,13 @@ struct ChatCompletionReq {
     functions: Option<Vec<Value>>,
     #[serde(default)]
     function_call: Option<Value>,
-    #[serde(default)]
-    temperature: Option<f64>,
-    #[serde(default)]
-    top_p: Option<f64>,
-    #[serde(default)]
-    n: Option<u32>,
-    #[serde(default)]
-    stop: Option<Value>,
-    #[serde(default)]
-    response_format: Option<Value>,
-    #[serde(default)]
-    logprobs: Option<bool>,
+    /// The rest, for [`chat_options`].
+    #[serde(flatten)]
+    options: Map<String, Value>,
 }
 
 /// One refusal, in the envelope law 2 requires.
-fn unsupported(param: &'static str, detail: &str) -> V1Result {
+fn unsupported(param: &str, detail: &str) -> V1Result {
     V1Result::json(
         400,
         error_envelope(
@@ -207,63 +197,11 @@ pub(crate) fn needs_tools(body: &str) -> bool {
 /// The rule is *accept the no-op value, refuse the meaningful one*: a field
 /// whose value happens to describe what bloomery already does is honest to
 /// accept (an empty `tools` array asks for nothing), while any value that
-/// would change the reply is refused by name rather than ignored.
+/// would change the reply is refused by name rather than ignored. The options
+/// that are no message and no tool are [`chat_options`]' to judge.
 fn reject_unsupported(req: &ChatCompletionReq) -> Option<V1Result> {
     if let Some(refusal) = refuse_tools(req) {
         return Some(refusal);
-    }
-
-    // --- sampling: every substrate behind this shim decodes greedily
-    // --- (llama.cpp uses `LlamaSampler::greedy()`; Basalt native infer
-    // --- pins `temperature: 0`). Temperature is accepted anyway: assay
-    // --- 0.14 pins `0.2` on every probe call and has no CLI override, so
-    // --- refusing non-zero made boot POST fail with HTTP 400. The
-    // --- requested value is not applied. Negative temperature is not a
-    // --- sampler setting and is refused.
-    if req.temperature.is_some_and(|t| t < 0.0) {
-        return Some(unsupported(
-            "temperature",
-            "temperature must be >= 0; decoding is greedy and the requested value is not applied",
-        ));
-    }
-    if req.top_p.is_some_and(|p| p != 1.0) {
-        return Some(unsupported(
-            "top_p",
-            "decoding is greedy; only `1` is honest here",
-        ));
-    }
-    if req.n.is_some_and(|n| n != 1) {
-        return Some(unsupported(
-            "n",
-            "this endpoint returns exactly one choice; only `1` is honest here",
-        ));
-    }
-
-    // --- everything else this shim would silently discard.
-    let stop_requested = match req.stop.as_ref() {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(_) => true,
-    };
-    if stop_requested {
-        return Some(unsupported(
-            "stop",
-            "the substrate's infer takes no stop sequence on this path, so a stop string \
-             would be accepted and never applied",
-        ));
-    }
-    if req
-        .response_format
-        .as_ref()
-        .is_some_and(|v| v.get("type").and_then(Value::as_str) != Some("text"))
-    {
-        return Some(unsupported(
-            "response_format",
-            "only `{\"type\":\"text\"}` is implemented; structured output is not",
-        ));
-    }
-    if req.logprobs == Some(true) {
-        return Some(unsupported("logprobs", "logprobs are not implemented"));
     }
 
     // --- message shapes this shim cannot render.
@@ -403,7 +341,20 @@ fn chat_completions<S: Substrate>(
             content: m.content.as_ref().and_then(Value::as_str).unwrap_or(""),
         })
         .collect();
-    let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let options = match chat_options::read(&req.options) {
+        Ok(options) => options,
+        // The boot probe measures how this daemon answers, and must not stop
+        // at a field that assay adds.
+        Err(refused) if client.is_probe() => {
+            eprintln!(
+                "bloomery-daemon: the boot probe's `{}` is not applied: {}",
+                refused.param, refused.why
+            );
+            chat_options::read_for_probe(&req.options)
+        }
+        Err(refused) => return unsupported(&refused.param, &refused.why),
+    };
+    let max_tokens = options.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
 
     let mut p = match lock_pager_for_chat(pager) {
         Ok(p) => p,
@@ -414,6 +365,17 @@ fn chat_completions<S: Substrate>(
     if client.left().is_stopped() {
         let (status, value) = map_error(&PagerError::Stopped, None);
         return V1Result::json(status, value);
+    }
+
+    // A temperature alone passes on an engine that does not sample: clients
+    // send one by habit, and the likeliest token is never a wrong answer to
+    // it. The probe stays greedy, so that two boots measure the same.
+    let sampling = Some(&options.sampling).filter(|_| p.samples() && !client.is_probe());
+    if let (Some(param), None, false) = (options.needs_sampling, sampling, client.is_probe()) {
+        return unsupported(
+            param,
+            "the engine behind this endpoint always takes the likeliest token and would drop it",
+        );
     }
 
     // Ephemeral agents only: a header-named agent must already exist —
@@ -473,9 +435,11 @@ fn chat_completions<S: Substrate>(
 
     // Protocol §11: the `/v1` chat surface never passes the task-loop
     // `</action>` stop. A templated reply ends on the model's own
-    // end-of-turn token and takes no stop string. The fallback passes the
-    // `\nuser:` boundary so a completion cannot run on into another turn;
-    // other leaks are stripped after infer; see `chat_stops`.
+    // end-of-turn token, or on the request's stop string. The fallback
+    // passes the `\nuser:` boundary where the request has none, so a
+    // completion cannot run on into another turn; other leaks are stripped
+    // after infer; see `chat_stops`.
+    let stop = (options.stop.as_deref()).unwrap_or(chat_stops::DEFAULT_CHAT_STOP);
     let mut template = Template::Fallback;
     let created = unix_now();
     let mut stream = req.stream.unwrap_or(false).then(|| ChatStream {
@@ -484,7 +448,7 @@ fn chat_completions<S: Substrate>(
         created,
         model: &req.model,
         template,
-        clean: CleanStream::of_fallback(),
+        clean: CleanStream::of_fallback().ending_at(options.stop.as_deref()),
         events: None,
     });
     let infer_result = p.render_chat(&turns).and_then(|rendered| match rendered {
@@ -492,9 +456,12 @@ fn chat_completions<S: Substrate>(
             template = Template::Model;
             if let Some(stream) = &mut stream {
                 stream.template = template;
-                stream.clean = CleanStream::of_template();
+                stream.clean = CleanStream::of_template().ending_at(options.stop.as_deref());
             }
-            let mut opts = InferOptions::new(max_tokens).with_stop_flag(client.left());
+            let mut opts = InferOptions::new(max_tokens)
+                .with_stop(options.stop.as_deref())
+                .with_stop_flag(client.left());
+            opts.sampling = sampling;
             let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
             opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
             p.infer_with(&agent_id, &prompt, opts)
@@ -504,8 +471,9 @@ fn chat_completions<S: Substrate>(
         // message must not be able to open a turn of its own.
         None => p.chat_control_tokens(&agent_id).and_then(|vocab| {
             let mut opts = InferOptions::new(max_tokens)
-                .with_stop(Some(chat_stops::DEFAULT_CHAT_STOP))
+                .with_stop(Some(stop))
                 .with_stop_flag(client.left());
+            opts.sampling = sampling;
             let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
             opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
             p.infer_with(&agent_id, &fallback_prompt(&turns, &vocab), opts)
@@ -546,8 +514,12 @@ fn chat_completions<S: Substrate>(
 
     match infer_result {
         Ok(reply) => {
-            let content = template.clean_reply(&reply.text, &turns);
-            let finish = finish_reason(&reply.text, reply.completion_tokens, max_tokens, template);
+            // The engines leave the stop string in, and OpenAI does not.
+            let asked = options.stop.as_deref();
+            let text = asked.and_then(|stop| Some(reply.text.split_once(stop)?.0));
+            let content = template.clean_reply(text.unwrap_or(&reply.text), &turns);
+            let ended = text.is_some() || template.ends(&reply.text);
+            let finish = finish_reason(ended, reply.completion_tokens, max_tokens);
             if let Some(stream) = stream {
                 stream.finish(&reply, &content, finish);
                 return V1Result::json(200, Value::Null); // answered already
@@ -599,18 +571,10 @@ fn chat_completions<S: Substrate>(
 /// Every substrate stops its loop at `max_tokens`, and counts only the tokens
 /// it actually generated (an end-of-generation token is never counted), so a
 /// count that reached the cap is a reply the cap cut off. The one exception
-/// is a stop string that landed on the very last token: the fallback
-/// template's turn boundary is still in the raw text then, and that reply
-/// ended on its own. `kvpress` found every cut reply labelled `"stop"`
+/// is a stop string that landed on the very last token (`hit_stop`): that
+/// reply ended on its own. `kvpress` found every cut reply labelled `"stop"`
 /// (Dec 25, 2026), so a client could not tell a cut reply from a whole one.
-fn finish_reason(
-    raw_text: &str,
-    completion_tokens: u32,
-    max_tokens: u32,
-    template: Template,
-) -> &'static str {
-    let hit_stop =
-        matches!(template, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP);
+fn finish_reason(hit_stop: bool, completion_tokens: u32, max_tokens: u32) -> &'static str {
     if !hit_stop && completion_tokens >= max_tokens {
         "length"
     } else {
@@ -631,6 +595,11 @@ impl Template {
             Template::Model => "model",
             Template::Fallback => "fallback",
         }
+    }
+
+    /// Whether `raw_text` holds the string that ends a turn in this format.
+    fn ends(self, raw_text: &str) -> bool {
+        matches!(self, Template::Fallback) && raw_text.contains(chat_stops::DEFAULT_CHAT_STOP)
     }
 
     /// Drops what the format leaves around the answer: an end-of-turn token, a

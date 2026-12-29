@@ -583,6 +583,12 @@ impl<S: Substrate> Pager<S> {
         )
     }
 
+    /// Whether a sampling option is applied; see
+    /// [`bloomery_substrate::Substrate::samples`].
+    pub fn samples(&self) -> bool {
+        self.substrate.samples()
+    }
+
     /// Read-only view of the substrate, for inspection and tests.
     pub fn substrate(&self) -> &S {
         &self.substrate
@@ -997,6 +1003,7 @@ impl<S: Substrate> Pager<S> {
         let InferOptions {
             max_tokens,
             stop,
+            sampling,
             mut on_text,
             stop_flag,
         } = opts;
@@ -1068,6 +1075,7 @@ impl<S: Substrate> Pager<S> {
             InferOptions {
                 max_tokens,
                 stop,
+                sampling,
                 on_text: Some(&mut say),
                 stop_flag,
             },
@@ -1087,6 +1095,7 @@ impl<S: Substrate> Pager<S> {
                     InferOptions {
                         max_tokens,
                         stop,
+                        sampling,
                         on_text: Some(&mut say),
                         stop_flag,
                     },

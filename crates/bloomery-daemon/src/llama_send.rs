@@ -125,6 +125,10 @@ impl Substrate for SendLlama {
         self.0.infer_with(c, prompt, opts)
     }
 
+    fn samples(&self) -> bool {
+        self.0.samples()
+    }
+
     fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.0.render_chat(turns)
     }
