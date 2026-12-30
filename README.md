@@ -77,7 +77,7 @@ semantic store, appliance boot) is not built. See
   memory is in the engine process and dies with it. bloomery keeps the list
   of tokens each agent holds, and the agent's next request reads them again,
   which takes as long as a prompt of that length. The same list stands in
-  for an image that could not be saved. Where there is no list, with an older
+  for an image that could not be saved or will not load. Where there is no list, with an older
   Basalt or after a reply whose end was lost, the memory is lost and said to
   be, once: that agent's next request is refused with
   `410 agent_memory_lost`, and the one after it starts empty on the same id,
@@ -364,9 +364,9 @@ Limits after Phase 2a, all known and none hidden:
   spilled images from a previous boot are unreachable litter. A restart is a
   cold start for every agent. Within a boot, each image now has a token log
   beside it (the tokens its cache holds, spilled as `{id}.{digest}.toklog`):
-  an image that is missing, corrupt or rejected as no longer fitting is
-  rebuilt by re-prefilling those tokens instead of starting the agent cold,
-  journaled as a `Degraded` that says so. Across a restart the
+  on the llama backend an image that is missing, corrupt or rejected as no
+  longer fitting is rebuilt by re-prefilling those tokens instead of starting
+  the agent cold, journaled as a `Degraded` that says so. Across a restart the
   log does not help yet, because agents themselves do not survive one.
 * **A client that leaves ends its work.** When the connection of a chat or an
   `infer` closes, the reply stops within a moment, its turn is undone and no
