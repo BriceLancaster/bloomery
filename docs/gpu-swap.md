@@ -92,7 +92,7 @@ The files are in `crates/bloomery-swap/workflows`:
 |---|---|---|
 | `ltx-2.5-text.json` | about 5 s at 1280x704, 24 fps, with sound | LTX-2.5 distilled |
 | `ltx-2.5-picture.json` | the same from a picture, in the picture's shape | LTX-2.5 distilled |
-| `wan-2.1-1.3b-text.json` | 2 s at 832x480, no sound; a quick test of the swap | Wan 2.1 1.3B |
+| `wan-2.1-1.3b-text.json` | 5 s at 832x480, 16 fps, no sound; the small model, for tests | Wan 2.1 1.3B |
 
 They use only nodes that come with ComfyUI (0.50.0). LTX-2.5 has a licence of its
 own (<https://huggingface.co/Lightricks/LTX-2.5>). It has to be accepted before the
@@ -121,7 +121,8 @@ What differs from a picture:
 * A video that takes longer than `generate_wait_secs` is stopped in ComfyUI, and
   the engine comes back.
 
-A video takes minutes, and two limits cover the whole swap. Chats that wait in the
+A video takes minutes (195 s for the Wan one on the RTX 5080), and two limits cover
+the whole swap. Chats that wait in the
 daemon get a `502` after its `hold_secs` (900). An agent's own limit for one tool
 call may be shorter: in Hermes it is 300 s, so raise it for this server:
 
