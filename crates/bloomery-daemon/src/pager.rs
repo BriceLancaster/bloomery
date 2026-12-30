@@ -15,8 +15,9 @@
 //!    a corrupt spill, or a substrate that rejects the image with
 //!    `STATE_SIZE_MISMATCH` all invalidate the image, journal `Degraded`, and
 //!    serve the request from a fresh context. A context that vanished with
-//!    its engine has no image to reject: that agent is refused once, then
-//!    starts empty ([`memory_loss`]).
+//!    its engine has no image to reject: a new one reads its tokens again,
+//!    and without them that agent is refused once, then starts empty
+//!    ([`memory_loss`]).
 //! 4. **Every decision is journaled**, including the ones that refuse, and a
 //!    journal that cannot be written fails the request rather than letting
 //!    the pager act unobserved.
@@ -905,6 +906,7 @@ impl<S: Substrate> Pager<S> {
             state: AgentState::Fresh,
             holds_memory: false,
             memory_lost: false,
+            only_tokens: false,
         });
         Ok(info)
     }
@@ -1097,7 +1099,7 @@ impl<S: Substrate> Pager<S> {
         // long stretches this lock is held for: publish before each, so
         // `/status` can say what the pager holds without waiting.
         self.republish_status(Some(format!("page in {id}")));
-        let ctx = match self.ensure_resident(id) {
+        let ctx = match self.resident_with_memory(id) {
             Ok(ctx) => ctx,
             Err(e) => {
                 self.republish_status(None);
@@ -1131,10 +1133,11 @@ impl<S: Substrate> Pager<S> {
             let why = substrate_msg(why);
             self.lose_context(id, &why)?;
             self.refuse_lost_memory(id)?;
-            // The context held nothing yet, so a new one is the same agent.
+            // The context held nothing yet, or a new one can read its tokens
+            // again: either way it is the same agent.
             // Whoever has heard the start of a reply cannot be given another.
             if !heard.get() {
-                let ctx = self.ensure_resident(id)?;
+                let ctx = self.resident_with_memory(id)?;
                 result = self.substrate.infer_with(
                     ctx,
                     prompt,
@@ -1302,7 +1305,7 @@ impl<S: Substrate> Pager<S> {
     /// Makes `id` resident without inferring.
     pub fn resume(&mut self, id: &str) -> Result<(), PagerError> {
         self.refuse_lost_memory(id)?;
-        self.ensure_resident(id).map(|_| ())
+        self.resident_with_memory(id).map(|_| ())
     }
 
     /// Drops a model's weights, paging out every agent still holding a

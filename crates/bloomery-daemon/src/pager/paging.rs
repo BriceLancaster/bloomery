@@ -670,8 +670,11 @@ impl<S: Substrate> Pager<S> {
     /// whatever `spill` says, and through the RAM tier otherwise. An image
     /// stays there without `spill`, as far as the tier's limit allows.
     ///
-    /// A failed save aborts rather than dropping the context anyway:
-    /// losing a conversation to make room is worse than failing to make room.
+    /// Where an image cannot be saved, the agent keeps its tokens instead, if
+    /// the substrate lists them, and its next context reads them again.
+    /// Without such a list a failed save aborts rather than dropping the
+    /// context anyway: losing a conversation to make room is worse than
+    /// failing to make room.
     /// A failed *spill* keeps the image in RAM (the store guarantees that)
     /// and journals both the degradation and the tier the bytes actually
     /// reached — the journal must not claim an NVMe image that isn't there.
@@ -723,6 +726,16 @@ impl<S: Substrate> Pager<S> {
                     PagerOpKind::ResumeLoad => "resume",
                     PagerOpKind::Spill => "spill",
                 };
+                if let Some(count) = self.keep_tokens(id, ctx) {
+                    self.substrate.destroy_context(ctx).map_err(sub)?;
+                    return jrnl::degraded(
+                        &mut self.journal,
+                        format!(
+                            "{what} of {id} without an image: save_state failed: {detail}; its \
+                             next context reads its {count} tokens again"
+                        ),
+                    );
+                }
                 jrnl::degraded(
                     &mut self.journal,
                     format!("{what} of {id} aborted: save_state failed: {detail}"),
@@ -826,8 +839,19 @@ impl<S: Substrate> Pager<S> {
             // ordinary first placement; a log without its image (an NVMe
             // read that failed outright) is rebuilt from the log.
             ImageFetch::Missing => match tokens {
-                None => Ok(ctx),
-                Some(tokens) => self.reprefill_or_cold(id, ctx, tokens, "image missing"),
+                None => {
+                    self.tokens_served(id, false);
+                    Ok(ctx)
+                }
+                Some(tokens) => {
+                    let only_tokens = self.table.get(id).is_some_and(|a| a.only_tokens);
+                    let why = if only_tokens {
+                        "no image, only tokens"
+                    } else {
+                        "image missing"
+                    };
+                    self.reprefill_or_cold(id, ctx, tokens, why)
+                }
             },
             ImageFetch::StaleDigest => {
                 jrnl::degraded(
@@ -880,6 +904,7 @@ impl<S: Substrate> Pager<S> {
                      cold start"
                 ),
             )?;
+            self.tokens_served(id, false);
             return Ok(ctx);
         }
         let started = Instant::now();
@@ -893,6 +918,7 @@ impl<S: Substrate> Pager<S> {
                         started.elapsed().as_millis()
                     ),
                 )?;
+                self.tokens_served(id, true);
                 Ok(ctx)
             }
             Ok(false) => {
@@ -900,10 +926,20 @@ impl<S: Substrate> Pager<S> {
                     &mut self.journal,
                     format!("{why} for {id}, cold start (substrate cannot re-prefill)"),
                 )?;
+                self.tokens_served(id, false);
                 Ok(ctx)
+            }
+            // The new context died as well. The tokens wait for the next one.
+            Err(e) if is_context_gone(&e) => {
+                let _ = self.substrate.destroy_context(ctx);
+                let digest = self.models.get(&model).map(|m| m.digest.clone());
+                let digest = digest.ok_or(PagerError::UnknownModel(model))?;
+                self.images.put_tokens(id, &digest, Some(tokens));
+                Err(sub(e))
             }
             Err(e) => {
                 let detail = substrate_msg(&e);
+                self.tokens_served(id, false);
                 self.substrate.destroy_context(ctx).map_err(sub)?;
                 jrnl::degraded(
                     &mut self.journal,

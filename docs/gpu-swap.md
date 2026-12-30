@@ -204,8 +204,10 @@ engine stops. Each agent loads back on its next request after the swap.
 The wait for a running reply and for direct chats share `chat_wait_secs`. If
 an agent can't be saved, the image is still made: the output's `agent_note`
 (also in the MCP answer) names the agent and the reason, and that agent's
-next request gets `410 agent_memory_lost` once. `saved_agents` counts the
-agents that were live in the engine and that this swap saved. An agent that
+next request gets `410 agent_memory_lost` once. An agent whose tokens the
+daemon has counts as saved even without an image: it reads them again.
+`saved_agents` counts the agents that were live in the engine and that this
+swap saved. An agent that
 was paged out before is not counted: the daemon holds its image already, and
 it survives the swap too. With one Basalt slot the count is therefore never
 above 1. A task that is running holds the pager until it ends, so its agent
@@ -360,15 +362,18 @@ GPU-swap lock as passthrough. The default lock is `/tmp/bloomery-swap.lock`.
 Set `[gpu_swap] lock_path` and `hold_secs` to override that shared wait.
 When `[gpu_swap]` is omitted, native mode inherits `[passthrough] lock_path`
 and `hold_secs`. `GET /status`, `GET /v1/models`, and `GET /health` stay
-responsive during a swap. After Basalt restarts, the memory of an agent that
-was live in it is gone: that agent's next request answers `410
-agent_memory_lost` once, and the one after it starts empty. Suspended agents
-load back from their saved image, and chats without an agent header are not
-affected.
+responsive during a swap. After Basalt restarts, an agent that was live in it
+reads its conversation again with its next request, from the list of tokens
+the daemon keeps. That takes as long as a prompt of that length. A Basalt that
+does not name `tokens` in the `infer` list of its geometry gives no such list.
+There the agent's next request answers `410 agent_memory_lost` once, and the
+one after it starts empty. Suspended agents load back from their saved image,
+and chats without an agent header are not affected.
 
 Restart the daemon whenever you change the Basalt version. Basalt refuses an
-image that a version with another image format saved, and an agent whose image
-is refused starts empty. That is said only in the journal.
+image that a version with another image format saved. An agent whose image is
+refused reads its tokens again too, or starts empty without them. Both are
+said only in the journal.
 
 A Basalt whose engine crashed or was unloaded still answers, without a model.
 The next native request has it load the model, under the swap lock, so a swap
