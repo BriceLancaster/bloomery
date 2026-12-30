@@ -101,6 +101,9 @@ pub struct AgentStatus {
     /// True from the moment this agent's conversation was lost with its
     /// engine until the one refusal that says so has been delivered.
     pub memory_lost: bool,
+    /// Holds a finished `/v1` chat for its next turn. It goes as soon as
+    /// anything else needs its room.
+    pub kept_chat: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -258,6 +261,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 budget_granted: a.budget.granted(),
                 budget_spent: a.budget.spent(),
                 memory_lost: a.memory_lost,
+                kept_chat: a.kept_chat,
             })
             .collect();
         agents.sort_by(|x, y| x.id.cmp(&y.id));

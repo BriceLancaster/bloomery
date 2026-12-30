@@ -380,12 +380,21 @@ fn chat_completions<S: Substrate>(
         );
     }
 
+    // The next turn of a chat that is still held goes on there. The boot
+    // probe always starts afresh, so that two boots measure the same.
+    let own_chat = agent_header.is_none() && !client.is_probe();
+    let kept = own_chat
+        .then(|| resume_kept_chat(&mut p, &req.model, &turns, max_tokens))
+        .flatten();
+    let (kept_id, kept_prompt) = kept.unzip();
+
     // Ephemeral agents only: a header-named agent must already exist —
     // this shim never mints its own id namespace on top of the pager's
     // (see the module doc's "Session binding" note).
-    let (agent_id, ephemeral) = match agent_header {
-        Some(id) => (id.to_string(), false),
-        None => {
+    let (agent_id, ephemeral) = match (agent_header, kept_id) {
+        (Some(id), _) => (id.to_string(), false),
+        (None, Some(id)) => (id, true),
+        (None, None) => {
             // Read the defaults out before the `&mut` borrow the call
             // needs; they are the pager's (config-wired), never this
             // layer's own constants.
@@ -453,7 +462,12 @@ fn chat_completions<S: Substrate>(
         clean: CleanStream::of_fallback().ending_at(options.stop.as_deref()),
         events: None,
     });
-    let infer_result = chat_prompt(&mut p, &agent_id, &turns).and_then(|(kind, prompt)| {
+    let reused = std::cell::Cell::new(None);
+    let rendered = match kept_prompt {
+        Some(prompt) => Ok(prompt),
+        None => chat_prompt(&mut p, &agent_id, &turns),
+    };
+    let infer_result = rendered.and_then(|(kind, prompt)| {
         template = kind;
         let is_plain = matches!(kind, Template::Fallback);
         if let Some(stream) = stream.as_mut().filter(|_| !is_plain) {
@@ -473,7 +487,14 @@ fn chat_completions<S: Substrate>(
         opts.sampling = sampling;
         let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
         opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
-        p.infer_with(&agent_id, &prompt.text, opts)
+        opts.reused = Some(&reused);
+        if own_chat {
+            p.infer_own_chat(&agent_id, &prompt.text, opts)
+        } else if client.is_probe() {
+            p.infer_with(&agent_id, &prompt.text, opts)
+        } else {
+            p.infer_chat(&agent_id, &prompt.text, &turns, opts)
+        }
     });
 
     // Needed only for an honest `PromptTooLarge` message's "(bound by
@@ -494,12 +515,19 @@ fn chat_completions<S: Substrate>(
         p.keep_anonymous_wait(&agent_id, &req.model, &infer_result);
         // Best-effort cleanup regardless of outcome: an anonymous call must
         // never leave an agent behind, whether it succeeded or was refused.
+        // One that holds a chat is not left behind: it is the pager's then,
+        // to use for the next turn or to drop (`pager::reuse`).
         // A failure here is a real double-fault (whatever error `infer`
         // already returned, *plus* `remove_agent`'s own `destroy_context`
         // failing) — the response can't carry two errors, so this is named
         // on stderr rather than swallowed: law 4's minimum is saying an
         // infrastructure failure, not guessing through it silently.
-        if let Err(cleanup_err) = p.remove_agent(&agent_id, "ephemeral cleanup") {
+        let cleanup = if own_chat {
+            p.finish_own_chat(&agent_id)
+        } else {
+            p.remove_agent(&agent_id, "ephemeral cleanup")
+        };
+        if let Err(cleanup_err) = cleanup {
             eprintln!(
                 "bloomery-daemon: ephemeral agent {agent_id} cleanup failed: \
                  {cleanup_err:?} — agent leaked until restart"
@@ -517,7 +545,7 @@ fn chat_completions<S: Substrate>(
             let ended = text.is_some() || template.ends(&reply.text);
             let finish = finish_reason(ended, reply.completion_tokens, max_tokens);
             if let Some(stream) = stream {
-                stream.finish(&reply, &content, finish);
+                stream.finish(&content, finish, usage(&reply, reused.get()));
                 return V1Result::json(200, Value::Null); // answered already
             }
             V1Result {
@@ -532,7 +560,7 @@ fn chat_completions<S: Substrate>(
                         "message": {"role": "assistant", "content": content},
                         "finish_reason": finish,
                     }],
-                    "usage": usage(&reply),
+                    "usage": usage(&reply, reused.get()),
                 }),
                 headers: vec![("X-Bloomery-Template", template.name().to_string())],
             }
@@ -611,6 +639,20 @@ impl Template {
             }
         }
     }
+}
+
+/// The kept chat that `turns` go on with, and the prompt that goes there. One
+/// that cannot be rendered is left to the request's own agent to refuse.
+fn resume_kept_chat<S: Substrate>(
+    p: &mut Pager<S>,
+    model: &str,
+    turns: &[ChatTurn<'_>],
+    max_tokens: u32,
+) -> Option<(String, (Template, ChatPrompt))> {
+    let any = p.any_kept_chat(model)?;
+    let prompt = chat_prompt(p, &any, turns).ok()?;
+    let id = p.take_kept_chat(model, &prompt.1.text, max_tokens)?;
+    Some((id, prompt))
 }
 
 /// The prompt for `turns`: what the engine renders, else the format of the
@@ -709,14 +751,14 @@ impl ChatStream<'_> {
             .event(&chunk);
     }
 
-    fn finish(mut self, reply: &VerifiedReply, content: &str, finish: &str) {
+    fn finish(mut self, content: &str, finish: &str, usage: Value) {
         let rest = self.clean.rest(content);
         // Every stream has one chunk that names the role.
         if self.events.is_none() || !rest.is_empty() {
             self.say(rest);
         }
         let mut last = self.chunk(json!({}), Some(finish));
-        last["usage"] = usage(reply);
+        last["usage"] = usage;
         if let Some(events) = self.events {
             events.event(&last);
             events.line("[DONE]");
@@ -725,12 +767,18 @@ impl ChatStream<'_> {
     }
 }
 
-fn usage(reply: &VerifiedReply) -> Value {
-    json!({
+/// `reused` is what the context held of the prompt already, which OpenAI
+/// calls cached. It is left out when the backend did not say.
+fn usage(reply: &VerifiedReply, reused: Option<u32>) -> Value {
+    let mut usage = json!({
         "prompt_tokens": reply.prompt_tokens,
         "completion_tokens": reply.completion_tokens,
         "total_tokens": u64::from(reply.prompt_tokens) + u64::from(reply.completion_tokens),
-    })
+    });
+    if let Some(cached) = reused {
+        usage["prompt_tokens_details"] = json!({ "cached_tokens": cached });
+    }
+    usage
 }
 
 fn unix_now() -> u64 {

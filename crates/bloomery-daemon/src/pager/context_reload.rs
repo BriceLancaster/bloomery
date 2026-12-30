@@ -32,10 +32,18 @@ impl<S: Substrate> Pager<S> {
     ) -> Result<CtxHandle, PagerError> {
         let was_loaded = self.models.get(model).is_some_and(|m| m.handle.is_some());
         let handle = self.model_handle(model)?;
-        let failure = match self.substrate.create_context_with(handle, n_ctx, kv) {
+        let mut failure = match self.substrate.create_context_with(handle, n_ctx, kv) {
             Ok(ctx) => return Ok(ctx),
             Err(e) => e,
         };
+        // The card had less room than the pager reckoned with, and these
+        // hold some of it for convenience only.
+        if self.drop_kept_chats("a context could not be created")? {
+            failure = match self.substrate.create_context_with(handle, n_ctx, kv) {
+                Ok(ctx) => return Ok(ctx),
+                Err(e) => e,
+            };
+        }
         if !(was_loaded && matches!(failure, SubstrateError::Context(_)) && self.may_reload(model))
         {
             return Err(sub(failure));

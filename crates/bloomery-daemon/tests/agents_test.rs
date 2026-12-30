@@ -205,6 +205,8 @@ fn agent_table_insert_get_remove_and_residents() {
         holds_memory: false,
         memory_lost: false,
         only_tokens: false,
+        chat: None,
+        kept_chat: false,
     };
     table.insert(agent);
 

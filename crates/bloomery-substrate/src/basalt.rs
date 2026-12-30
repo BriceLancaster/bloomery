@@ -590,11 +590,15 @@ impl Substrate for BasaltSubstrate {
         prompt: &str,
         mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
-        let slot = self.ctx(c)?;
+        self.ctx(c)?;
         if opts.is_stopped() {
             return Err(SubstrateError::Stopped);
         }
         let started = Instant::now();
+        if let Some(from) = opts.replaces_from {
+            self.take_back(c, from)?;
+        }
+        let slot = self.ctx(c)?;
         let mut payload = json!({
             "prompt": prompt,
             "max_tokens": opts.max_tokens,
@@ -631,6 +635,12 @@ impl Substrate for BasaltSubstrate {
             completion_tokens: reply.completion_tokens,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// Correct, and no faster: a session whose tokens are set reads them all
+    /// again.
+    fn can_replace(&self) -> bool {
+        self.tells_tokens()
     }
 
     /// Thinking is off: a reasoning block would spend the caller's

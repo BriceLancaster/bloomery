@@ -268,6 +268,13 @@ impl<S: Substrate> Pager<S> {
         if !matches!(placement, Placement::Fits) && self.release_dead_contexts()? {
             return self.place(id);
         }
+        // Then the finished chats that were kept on the chance of a next
+        // turn, one by one: they never cost an agent its place.
+        if !matches!(placement, Placement::Fits)
+            && self.drop_oldest_kept_chat("its room is needed")?
+        {
+            return self.place(id);
+        }
 
         let outcome = match placement {
             Placement::Fits => {

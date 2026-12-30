@@ -122,6 +122,7 @@ pub(crate) fn infer_completed(
     j: &mut Journal,
     id: &str,
     reply: &VerifiedReply,
+    reused_tokens: Option<u32>,
 ) -> Result<(), PagerError> {
     append(
         j,
@@ -130,6 +131,7 @@ pub(crate) fn infer_completed(
             prompt_tokens: reply.prompt_tokens,
             completion_tokens: reply.completion_tokens,
             duration_ms: reply.duration_ms,
+            reused_tokens,
         },
     )
 }

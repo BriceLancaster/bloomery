@@ -116,6 +116,17 @@ impl BasaltSubstrate {
         Ok(())
     }
 
+    /// Leaves `c`'s session its first `keep` tokens. Without a list of them
+    /// it stays as it is, and the prompt is added to its end.
+    pub(super) fn take_back(&mut self, c: CtxHandle, keep: usize) -> Result<(), SubstrateError> {
+        let held = self.ctx(c)?.tokens.as_deref().unwrap_or_default();
+        if let Some(kept) = held.get(..keep).filter(|_| keep < held.len()) {
+            let kept = kept.to_vec();
+            self.give_tokens(c, &kept)?;
+        }
+        Ok(())
+    }
+
     /// Makes `tokens` what `c`'s session holds. Basalt reads them with the
     /// next reply. `false` from one that cannot.
     pub(super) fn give_tokens(

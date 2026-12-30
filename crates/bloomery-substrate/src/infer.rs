@@ -4,6 +4,7 @@
 //!
 //! [`Substrate::infer_with`]: crate::Substrate::infer_with
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -63,6 +64,18 @@ pub struct InferOptions<'a> {
     /// not known. A reply without a word then means that the model saw no
     /// question: it is undone, and is a [`crate::SubstrateError::NoReply`].
     pub plain_chat: bool,
+    /// The prompt takes the place of all that the context holds after its
+    /// first this many tokens, and what both begin with is not read again.
+    /// `Some(0)` for a prompt that is a whole conversation. `None` adds the
+    /// prompt to the end. Only for a backend whose
+    /// [`crate::Substrate::can_replace`] says so.
+    ///
+    /// Such a turn, when it is not finished, leaves what stood before the
+    /// replaced part, and of that part at most what the prompt repeats.
+    pub replaces_from: Option<usize>,
+    /// Told how many tokens of the prompt did not have to be read. `None`
+    /// in it is a backend that did not say.
+    pub reused: Option<&'a Cell<Option<u32>>>,
 }
 
 impl<'a> InferOptions<'a> {
@@ -76,6 +89,8 @@ impl<'a> InferOptions<'a> {
             stop_flag: None,
             after_reply: None,
             plain_chat: false,
+            replaces_from: None,
+            reused: None,
         }
     }
 
@@ -87,6 +102,13 @@ impl<'a> InferOptions<'a> {
     pub fn with_stop_flag(mut self, flag: &'a StopFlag) -> Self {
         self.stop_flag = Some(flag);
         self
+    }
+
+    /// Says how many tokens of the prompt were in the context already.
+    pub fn say_reused(&self, tokens: usize) {
+        if let Some(reused) = self.reused {
+            reused.set(u32::try_from(tokens).ok());
+        }
     }
 
     /// Whether the reply is no longer wanted.
