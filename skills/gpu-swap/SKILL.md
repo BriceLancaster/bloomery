@@ -156,17 +156,20 @@ Stdout is one JSON object. Keep the field name `restored_basalt` for every engin
 ```bash
 bloomery-swap --video --prompt "a red fox trots through fresh snow"
 bloomery-swap --video --prompt "it looks up at the camera" --image /home/brice/fox.png
+bloomery-swap --video --prompt "it runs off into the trees" --extend /home/brice/fox.mp4
 ```
 
 ```json
 {"videos":["/home/brice/AI/ComfyUI/output/video/ltx-2.5-text_00001_.mp4"],"restored_basalt":true}
 ```
 
-Videos need `[video.text]` (from a prompt) or `[video.picture]` (from a prompt and a picture) in `swap.toml`, each with `workflow` and `prompt_node_id`, and `image_node_id` for the picture. Use API-format workflows. Ready ones are in `crates/bloomery-swap/workflows`; `docs/gpu-swap.md` has the setup.
+Videos need `[video.text]` (from a prompt), `[video.picture]` (from a prompt and a picture) or `[video.extend]` (makes a finished video longer) in `swap.toml`, each with `workflow` and `prompt_node_id`, plus `image_node_id` for the picture or `video_node_id` for the video. Use API-format workflows. Ready ones are in `crates/bloomery-swap/workflows`; `docs/gpu-swap.md` has the setup.
 
-The MCP tool is `generate_video`: `prompt` (string) and optionally `image` (the full path of a PNG, JPEG or WebP). It is listed only when `swap.toml` sets up a video workflow. It makes one video per call and answers with `videos`. A call takes minutes, so the client's tool limit has to allow it: `timeout: 900` under the server in Hermes, whose default is 300 s.
+The MCP tool is `generate_video`: `prompt` (string) and optionally `image` (the full path of a PNG, JPEG or WebP) or `extend` (the full path of an MP4), not both. It is listed only when `swap.toml` sets up a video workflow. It makes one video per call and answers with `videos`. A call takes minutes, so the client's tool limit has to allow it: `timeout: 900` under the server in Hermes, whose default is 300 s.
 
-Describe the whole scene in the prompt: the action, the camera, and the sound. For a picture, describe what happens next and not the picture.
+Describe the whole scene in the prompt: the action, the camera, and the sound. For a picture or a video to extend, describe what happens next and not what is already there.
+
+To make a video longer, pass its path as `extend`. The answer is a new file with the whole old video and about 5 more seconds; the old file stays. To go on again, pass that new file. The MP4 needs sound and at least 49 frames.
 
 ## Operating rules
 
@@ -181,7 +184,7 @@ Describe the whole scene in the prompt: the action, the camera, and the sound. F
 
 ## Common mistakes
 
-* Inventing flags. The operator CLI accepts `--prompt`, `--video`, `--image`, `--mcp`, `--recover`, `--config`, `--help`, and `-h`.
+* Inventing flags. The operator CLI accepts `--prompt`, `--video`, `--image`, `--extend`, `--mcp`, `--recover`, `--config`, `--help`, and `-h`.
 * Selecting llama.cpp without `[llama] launcher`.
 * Pointing daemon passthrough at a different engine than `swap.toml`.
 * Starting Basalt, llama.cpp, or Ollama while a user-opened ComfyUI still holds the GPU.

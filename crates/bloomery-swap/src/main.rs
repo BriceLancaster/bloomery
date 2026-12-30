@@ -24,6 +24,7 @@ fn main() {
     let mut recover = false;
     let mut video = false;
     let mut image: Option<PathBuf> = None;
+    let mut extend: Option<PathBuf> = None;
     let mut watch_restore: Option<(PathBuf, u32, String)> = None;
     let mut i = 0;
     while i < args.len() {
@@ -38,6 +39,14 @@ fn main() {
                     std::process::exit(2);
                 };
                 image = Some(PathBuf::from(path));
+            }
+            "--extend" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("bloomery-swap: --extend requires a path");
+                    std::process::exit(2);
+                };
+                extend = Some(PathBuf::from(path));
             }
             "--watch-restore" => {
                 i += 1;
@@ -127,14 +136,24 @@ fn main() {
         eprintln!("bloomery-swap: at least one --prompt is required");
         std::process::exit(2);
     }
-    if image.is_some() && !video {
-        eprintln!("bloomery-swap: --image needs --video");
+    for (name, given) in [("--image", image.is_some()), ("--extend", extend.is_some())] {
+        if given && !video {
+            eprintln!("bloomery-swap: {name} needs --video");
+            std::process::exit(2);
+        }
+    }
+    if image.is_some() && extend.is_some() {
+        eprintln!("bloomery-swap: --image and --extend can't be used together");
         std::process::exit(2);
     }
     let cfg = if video {
         // The shell's folder is known here, so a relative path is fine.
-        let image = image.map(|path| std::path::absolute(&path).unwrap_or(path));
-        match cfg.for_video(image.as_deref()) {
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+        let set_up = match extend.map(absolute) {
+            Some(video) => cfg.for_longer_video(&video),
+            None => cfg.for_video(image.map(absolute).as_deref()),
+        };
+        match set_up {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!("bloomery-swap: {err}");
@@ -210,12 +229,14 @@ fn print_help() {
 Usage:
   bloomery-swap --prompt <text> [--prompt <text> ...]
   bloomery-swap --video --prompt <text> [--image <picture>]
+  bloomery-swap --video --prompt <text> --extend <video.mp4>
   bloomery-swap --mcp
   bloomery-swap --recover
   bloomery-swap --config <path> --prompt <text>
 
---video uses the workflows in [video.text] and [video.picture] of swap.toml.
-With --image, the video starts from that picture.
+--video uses the workflows in [video.text], [video.picture] and [video.extend]
+of swap.toml. With --image, the video starts from that picture. With --extend,
+the new file is that video with a new part at its end; the old file stays.
 
 The supervisor runs outside the inference engine. The default engine is Basalt.
 Select llama.cpp or Ollama with [engine] kind in ~/.config/bloomery/swap.toml

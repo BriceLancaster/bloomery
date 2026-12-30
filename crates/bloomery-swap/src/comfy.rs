@@ -2,7 +2,7 @@ use crate::config::{Media, SwapConfig};
 use crate::error::SwapError;
 use crate::http;
 use crate::video::{self, InputCopy};
-use crate::workflow::{prepare_api_prompt, set_image, set_seeds};
+use crate::workflow::{prepare_api_prompt, set_seeds, set_source};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +23,9 @@ pub fn generate(cfg: &SwapConfig, prompt: &str, abort: &AtomicBool) -> Result<Pa
     }
     // Lives until the workflow has ended, however it ends.
     let mut _input = None;
-    if let Some((picture, node_id)) = &cfg.source_image {
-        let copy = InputCopy::new(&cfg.comfy_dir, picture)?;
-        set_image(&mut api, &copy.name, *node_id)?;
+    if let Some(source) = &cfg.source {
+        let copy = InputCopy::new(&cfg.comfy_dir, source)?;
+        set_source(&mut api, source.kind, &copy.name, source.node_id)?;
         _input = Some(copy);
     }
     let prompt_id = submit(cfg, &api)?;

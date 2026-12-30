@@ -22,6 +22,7 @@ pub mod journal;
 pub mod live;
 pub mod lock;
 pub mod mcp;
+mod mp4;
 pub mod ollama;
 pub mod proc;
 pub mod recover;

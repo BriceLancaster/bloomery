@@ -139,23 +139,46 @@ prompt_node_id = 5
 workflow = "/w/picture.json"
 prompt_node_id = 5
 image_node_id = 6
+
+[video.extend]
+workflow = "/w/extend.json"
+prompt_node_id = 5
+video_node_id = 7
 "#,
     );
     let cfg = SwapConfig::load(Some(&path)).expect("load video config");
     assert_eq!(cfg.video.generate_wait_secs, Some(700));
     assert_eq!(cfg.video.comfy_args, ["--reserve-vram", "1"]);
-    assert_eq!(cfg.video.text.unwrap().image_node_id, None);
-    assert_eq!(cfg.video.picture.unwrap().image_node_id, Some(6));
+    assert_eq!(cfg.video.text.unwrap().source_node_id, None);
+    assert_eq!(cfg.video.picture.unwrap().source_node_id, Some(6));
+    assert_eq!(cfg.video.extend.unwrap().source_node_id, Some(7));
     assert_eq!(cfg.generate_wait_secs, 600, "pictures keep their own limit");
     assert!(cfg.comfy_args.is_empty());
 }
 
 #[test]
-fn a_picture_workflow_without_its_image_node_is_rejected() {
-    let path = write_config(
-        "video-no-node",
-        "[video.picture]\nworkflow = \"/w/p.json\"\nprompt_node_id = 5\n",
-    );
-    let err = SwapConfig::load(Some(&path)).expect_err("no image node");
-    assert!(err.to_string().contains("image_node_id"), "{err}");
+fn a_video_workflow_with_the_wrong_source_node_is_rejected() {
+    for (table, node, why) in [
+        ("picture", "", "needs image_node_id"),
+        ("picture", "video_node_id = 6", "needs image_node_id"),
+        ("extend", "", "needs video_node_id"),
+        ("extend", "image_node_id = 6", "needs video_node_id"),
+        (
+            "text",
+            "image_node_id = 6",
+            "put that workflow in [video.picture]",
+        ),
+        (
+            "text",
+            "video_node_id = 6",
+            "put that workflow in [video.extend]",
+        ),
+    ] {
+        let path = write_config(
+            "video-wrong-node",
+            &format!("[video.{table}]\nworkflow = \"/w/p.json\"\nprompt_node_id = 5\n{node}\n"),
+        );
+        let err = SwapConfig::load(Some(&path)).expect_err(table).to_string();
+        assert!(err.contains(why), "{table} {node}: {err}");
+    }
 }
