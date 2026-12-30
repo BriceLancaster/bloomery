@@ -391,6 +391,12 @@ pub trait Substrate {
         self.load_state(c, &bytes)
     }
 
+    /// Names what writes the images here, precisely enough that a file from
+    /// an earlier start may be loaded when the name is the same.
+    fn image_format(&self) -> String {
+        String::new()
+    }
+
     /// The device memory context `c` actually took when it was created —
     /// KV cache, compute buffers and any recurrent state together — as the
     /// backend itself reported it, or `None` when this substrate cannot say.

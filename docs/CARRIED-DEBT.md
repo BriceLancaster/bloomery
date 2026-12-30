@@ -151,9 +151,8 @@ what closed it. Branch `feat/phase2a-hardening`.
    multi-offset sampling) before images become restart-survivable,
    otherwise a silent wrong-weights KV restore becomes possible.~~
    **DELIVERED**: the digest is now a streamed full-file SHA-256, so
-   restart-survivable images are no longer blocked on this. (Images are
-   still boot-scoped, for the unrelated reason that the image store's
-   index lives in memory: README, honest limits.)
+   restart-survivable images were no longer blocked on this, and since
+   2026-12-30 images do outlive a restart (`pager::persist`).
 3. ~~**Add an `AgentRemoved` journal event** at the next journal schema
    change. Ephemeral `/v1` agents currently leave phantom
    `AgentCreated` entries in a replay (G2's committed journals are
@@ -2373,6 +2372,8 @@ other.
   does **not** let anyone delete or suspend the stuck agent; the only relief
   stays a process restart, priced honestly in the README (KV images are
   boot-scoped, so a restart is a cold start for every agent).
+  **Since 2026-12-30 agents outlive a restart** (`pager::persist`), so that
+  relief costs a reply and no conversation.
 
   **Cancellation deliberately not built yet.** The very next item below
   records that this stall never reproduced and says not to chase it without a

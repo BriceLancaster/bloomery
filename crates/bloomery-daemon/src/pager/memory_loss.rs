@@ -43,6 +43,12 @@ impl<S: Substrate> Pager<S> {
     /// an inference or restored an image held nothing, so there is nothing to
     /// tell its client.
     pub(super) fn lose_context(&mut self, id: &str, why: &str) -> Result<bool, PagerError> {
+        let lost = self.let_go_of_dead(id, why);
+        self.remember(id);
+        lost
+    }
+
+    fn let_go_of_dead(&mut self, id: &str, why: &str) -> Result<bool, PagerError> {
         let Some(agent) = self.table.get_mut(id) else {
             return Err(PagerError::UnknownAgent(id.to_string()));
         };
@@ -125,6 +131,7 @@ impl<S: Substrate> Pager<S> {
             .get_mut(id)
             .is_some_and(|agent| std::mem::take(&mut agent.memory_lost));
         if owed {
+            self.remember(id);
             return Err(PagerError::AgentMemoryLost(id.to_string()));
         }
         Ok(())

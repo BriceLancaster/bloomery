@@ -120,6 +120,9 @@ pub struct NativeGeometry {
     /// nothing here ignores the fields it does not know.
     #[serde(default)]
     pub infer: Vec<String>,
+    /// Basalt's version, as `/props` tells it.
+    #[serde(skip)]
+    pub build: Option<String>,
 }
 
 /// The parts of `GET /props` that [`NativeGeometry`] falls back on.
@@ -127,6 +130,7 @@ pub struct NativeGeometry {
 struct Props {
     total_slots: Option<u32>,
     default_generation_settings: Option<PropsSettings>,
+    build_info: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,10 +341,13 @@ impl BasaltSubstrate {
             .filter(|(status, _)| *status == 200)
             .and_then(|(_, body)| serde_json::from_str::<Props>(&body).ok());
         let (slots, window) = match props {
-            Some(p) => (
-                p.total_slots,
-                p.default_generation_settings.and_then(|s| s.n_ctx),
-            ),
+            Some(p) => {
+                geo.build = p.build_info;
+                (
+                    p.total_slots,
+                    p.default_generation_settings.and_then(|s| s.n_ctx),
+                )
+            }
             None => (None, None),
         };
         // Flags say nothing about an engine that was already running.
@@ -707,6 +714,13 @@ impl Substrate for BasaltSubstrate {
 
     fn load_state_from(&mut self, c: CtxHandle, path: &Path) -> Result<(), SubstrateError> {
         self.load_with(c, |s, session_id| s.load_image(c, session_id, path))
+    }
+
+    /// Basalt refuses an image of another pack, format or shape itself. The
+    /// build is for what it cannot know about its own past.
+    fn image_format(&self) -> String {
+        let build = self.geometry.as_ref().and_then(|geo| geo.build.clone());
+        build.unwrap_or_else(|| "basalt".to_string())
     }
 
     fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {

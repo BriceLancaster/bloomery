@@ -20,6 +20,14 @@ impl Budget {
         }
     }
 
+    /// A budget of which `spent_tokens` are gone already.
+    pub fn partly_spent(granted_tokens: u64, spent_tokens: u64) -> Self {
+        Self {
+            granted_tokens,
+            spent_tokens,
+        }
+    }
+
     pub fn remaining(&self) -> u64 {
         self.granted_tokens.saturating_sub(self.spent_tokens)
     }

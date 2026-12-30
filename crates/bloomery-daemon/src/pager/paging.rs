@@ -669,7 +669,9 @@ impl<S: Substrate> Pager<S> {
     /// dropped.
     fn evict(&mut self, victim: &str) -> Result<(), PagerError> {
         self.save_image(victim, PagerOpKind::EvictSave, false)?;
-        self.destroy_context(victim)
+        self.destroy_context(victim)?;
+        self.remember(victim);
+        Ok(())
     }
 
     /// Snapshots a resident agent's KV image into the store: straight into

@@ -62,6 +62,9 @@ use crate::{
 };
 use reuse::{Checkpoint, Start};
 
+/// The release that `Cargo.toml` pins; a test compares the two.
+const CRATE_VERSION: &str = "0.1.161";
+
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
 /// its own context, so per-context state is exactly sequence 0's state.
 const SEQ_ID: i32 = 0;
@@ -597,6 +600,12 @@ impl Substrate for LlamaSubstrate {
         })
     }
 
+    /// llama.cpp checks an image's shape, not whether its cells still mean
+    /// the same, so an image belongs to the exact release that wrote it.
+    fn image_format(&self) -> String {
+        format!("llama-cpp-2 {CRATE_VERSION}")
+    }
+
     /// What context `c` took from the GPU at creation, read from the
     /// backend's free-memory report — see [`gpu_free_bytes`].
     fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {
@@ -934,4 +943,15 @@ fn vocab_tokens(model: &LlamaModel, attr: LlamaTokenAttr) -> Vec<String> {
         .filter_map(|t| String::from_utf8(vocab.token_to_piece(t, true, None)).ok())
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_named_release_is_the_pinned_one() {
+        let pin = format!("version = \"={}\"", super::CRATE_VERSION);
+        let manifest = include_str!("../Cargo.toml");
+        let line = manifest.lines().find(|l| l.starts_with("llama-cpp-2 "));
+        assert!(line.is_some_and(|l| l.contains(&pin)), "{line:?}");
+    }
 }

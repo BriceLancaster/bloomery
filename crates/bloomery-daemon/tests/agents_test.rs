@@ -207,6 +207,7 @@ fn agent_table_insert_get_remove_and_residents() {
         only_tokens: false,
         chat: None,
         kept_chat: false,
+        one_call: false,
     };
     table.insert(agent);
 
@@ -251,7 +252,7 @@ fn an_image_taken_back_leaves_no_file() {
         st.put_ram("a1", "same", vec![1, 2, 3]);
         st.put_tokens("a1", "same", Some(vec![7, 8]));
         st.spill("a1").unwrap();
-        assert_eq!(saved_files(&dir), ["a1.same.kvimg", "a1.same.toklog"]);
+        assert_eq!(saved_files(&dir), ["a1.same.kvimg"]);
 
         let tokens = st.take_tokens("a1", digest);
         assert_eq!(tokens.is_some(), digest == "same");
@@ -284,6 +285,8 @@ fn a_start_clears_what_an_earlier_daemon_left_and_never_a_running_ones() {
     running.put_tokens("a1", "d", Some(vec![7]));
     running.spill("a1").unwrap();
     std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    // From before images had their tokens in the agent's own file.
+    std::fs::write(dir.join("a1.d.toklog"), [7, 0, 0, 0]).unwrap();
     let all = ["a1.d.kvimg", "a1.d.toklog", "notes.txt"];
 
     // A second daemon started by mistake must not cost the first its agents.
