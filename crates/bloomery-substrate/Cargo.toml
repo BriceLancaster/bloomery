@@ -12,12 +12,12 @@ publish = false
 # toolchain: with the feature off, `src/llama.rs` is not even compiled.
 llama = ["dep:llama-cpp-2", "dep:self_cell"]
 # Vulkan offload for the llama backend. Forwards to the crate's own
-# `vulkan` feature (llama-cpp-2 0.1.154: `vulkan = ["llama-cpp-sys-2/vulkan"]`).
+# `vulkan` feature (llama-cpp-2 0.1.161: `vulkan = ["llama-cpp-sys-2/vulkan"]`).
 # It turns `llama` on: alone it used to compile no backend, so a test run with
 # only `vulkan` passed by running nothing.
 vulkan = ["llama", "llama-cpp-2/vulkan"]
 # CUDA offload for the llama backend, forwarded the same way
-# (llama-cpp-2 0.1.154: `cuda = ["llama-cpp-sys-2/cuda"]`). Needs the CUDA
+# (llama-cpp-2 0.1.161: `cuda = ["llama-cpp-sys-2/cuda"]`). Needs the CUDA
 # toolkit at build time. The Dec 22, 2026 admission run
 # (docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md) used a
 # local copy of exactly this forward.
@@ -29,7 +29,7 @@ basalt = ["dep:serde", "dep:serde_json"]
 [dependencies]
 # Pinned exactly: the D1 decision record (docs/priorart/2026-08-14-phase0-priorart.md)
 # verified this exact version's API surface against the published tarball.
-llama-cpp-2 = { version = "=0.1.154", optional = true }
+llama-cpp-2 = { version = "=0.1.161", optional = true }
 # Lets a model own the contexts borrowed from it without `unsafe` or leaks.
 self_cell = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

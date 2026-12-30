@@ -1,4 +1,4 @@
-//! The real inference backend: llama.cpp via `llama-cpp-2` 0.1.154.
+//! The real inference backend: llama.cpp via `llama-cpp-2` 0.1.161.
 //!
 //! Compiled only under the `llama` feature so the rest of the workspace —
 //! and its whole test suite — stays GPU-free and toolchain-free. Add the
@@ -21,6 +21,11 @@
 //! VRAM. `Box::leak` is prohibited — a pager that leaks models can never give
 //! VRAM back.
 //!
+//! **Threads.** The daemon answers requests from many threads and holds one
+//! lock around the pager, so a context made on one thread is used on another,
+//! never on two at once. That is what `Send` without `Sync` says of
+//! `LlamaContext`, and this module adds no claim of its own.
+//!
 //! **State.** Save/restore uses the *per-sequence* `state_seq_*_ext` calls, on
 //! `seq_id` 0. The deprecated whole-context trio (`get_state_size` /
 //! `copy_state_data` / `set_state_data`) is prohibited by the D1 decision
@@ -41,13 +46,11 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::token_type::LlamaTokenAttr;
-use llama_cpp_2::{
-    list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags, TokenToStringError,
-};
+use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags};
 
 use crate::chat_format;
 use crate::infer::TextPieces;
@@ -333,10 +336,7 @@ impl Substrate for LlamaSubstrate {
     /// control tokens are ChatML's.
     fn format_chat(&self, m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
         let model = self.models.get(&m)?.borrow_owner();
-        let is_token = |text: &str| {
-            let tokens = model.str_to_token(text, AddBos::Never);
-            tokens.is_ok_and(|t| t.len() == 1)
-        };
+        let is_token = |text: &str| tokenize(model, text, false).len() == 1;
         let (template, skips_thinking) = match model.chat_template(None) {
             Ok(template) => {
                 let source = template.to_str().ok()?;
@@ -374,10 +374,7 @@ impl Substrate for LlamaSubstrate {
             .models
             .get(&m)
             .ok_or_else(|| SubstrateError::ModelLoad(format!("unknown model handle {m}")))?;
-        let tokens = arena
-            .borrow_owner()
-            .str_to_token(text, AddBos::Never)
-            .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
+        let tokens = tokenize(arena.borrow_owner(), text, false);
         Ok(Some(u32::try_from(tokens.len()).unwrap_or(u32::MAX)))
     }
 
@@ -449,7 +446,7 @@ impl Substrate for LlamaSubstrate {
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
             let is_open = match last {
-                Some(last) => last.is_some_and(|t| !model.is_eog_token(t)),
+                Some(last) => last.is_some_and(|t| !model.vocab().is_eog(t)),
                 // Nobody can say how it ended, and a reply is never fed its
                 // end.
                 None => ctx.kv_cache_seq_pos_max(SEQ_ID) >= 0,
@@ -761,15 +758,7 @@ fn generate_from(
     // restored from an image reports its restored length here, so
     // continuation needs no bookkeeping that could drift.
     let mut pos = entry_pos;
-    let add_bos = if pos == 0 {
-        AddBos::Always
-    } else {
-        AddBos::Never
-    };
-
-    let tokens = model
-        .str_to_token(prompt, add_bos)
-        .map_err(|e| SubstrateError::Infer(format!("tokenize: {e}")))?;
+    let tokens = tokenize(model, prompt, pos == 0);
     if tokens.is_empty() {
         return Err(SubstrateError::Infer(
             "prompt tokenized to zero tokens".to_string(),
@@ -839,13 +828,16 @@ fn generate_from(
             return Err(SubstrateError::Stopped);
         }
         let token = sampler.sample(ctx, logits_idx);
-        if model.is_eog_token(token) {
+        if model.vocab().is_eog(token) {
             if opts.plain_chat && completion_tokens == 0 {
                 return Err(SubstrateError::NoReply);
             }
             break;
         }
-        bytes.extend_from_slice(&token_bytes(model, token)?);
+        // Rendering is non-special: a control token (`<|im_start|>` and
+        // friends) adds nothing to the reply, and is still counted.
+        let vocab = model.vocab();
+        vocab.token_to_piece_into(token, &mut bytes, false, None);
         completion_tokens += 1;
 
         // Feed the token back so the KV cache — and therefore a later saved
@@ -909,55 +901,23 @@ fn generate_from(
     })
 }
 
-/// The raw bytes of one token, retrying once at the size llama.cpp asks for.
-///
-/// Rendering is non-special: a control token (`<|im_start|>` and friends) has
-/// no plaintext piece and contributes nothing to the reply. llama.cpp says so
-/// by writing zero bytes, which the crate reports as `UnknownTokenType`; that
-/// is a rendering fact, not a failure, so it maps to an empty piece. The
-/// token is still counted — the model really did emit it and we really did
-/// decode it.
+/// The tokens of `text`, control tokens parsed. `start` says that nothing
+/// comes before it, so a model that wants a BOS gets one.
+fn tokenize(model: &LlamaModel, text: &str, start: bool) -> Vec<LlamaToken> {
+    model.vocab().tokenize(text.as_bytes(), start, true)
+}
+
 /// The text of every token the vocabulary marks with `attr` — for
 /// [`LlamaTokenAttr::Control`], `<|im_start|>`, `<start_of_turn>`, `[INST]`,
 /// whatever this family uses — as [`generate`]'s tokenizer would match it in
 /// a prompt. A token whose text is not valid UTF-8 cannot appear in a prompt
 /// string and is skipped.
 fn vocab_tokens(model: &LlamaModel, attr: LlamaTokenAttr) -> Vec<String> {
-    (0..model.n_vocab())
+    let vocab = model.vocab();
+    (0..vocab.n_tokens())
         .map(LlamaToken::new)
-        .filter(|t| model.token_attr(*t).contains(attr))
-        .filter_map(|t| {
-            let bytes = match model.token_to_piece_bytes(t, 64, true, None) {
-                Err(TokenToStringError::InsufficientBufferSpace(needed)) => {
-                    let size = usize::try_from(-needed).ok()?;
-                    model.token_to_piece_bytes(t, size, true, None).ok()?
-                }
-                other => other.ok()?,
-            };
-            String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
-        })
+        .filter(|t| vocab.attr(*t).contains(attr))
+        .filter_map(|t| String::from_utf8(vocab.token_to_piece(t, true, None)).ok())
+        .filter(|text| !text.is_empty())
         .collect()
-}
-
-fn token_bytes(model: &LlamaModel, token: LlamaToken) -> Result<Vec<u8>, SubstrateError> {
-    const FIRST_TRY: usize = 32;
-    match model.token_to_piece_bytes(token, FIRST_TRY, false, None) {
-        Ok(bytes) => Ok(bytes),
-        Err(TokenToStringError::UnknownTokenType) => Ok(Vec::new()),
-        Err(TokenToStringError::InsufficientBufferSpace(needed)) => {
-            let size = usize::try_from(-needed).unwrap_or(FIRST_TRY);
-            match model.token_to_piece_bytes(token, size, false, None) {
-                Ok(bytes) => Ok(bytes),
-                Err(TokenToStringError::UnknownTokenType) => Ok(Vec::new()),
-                Err(e) => Err(SubstrateError::Infer(format!(
-                    "detokenize {}: {e}",
-                    token.0
-                ))),
-            }
-        }
-        Err(e) => Err(SubstrateError::Infer(format!(
-            "detokenize {}: {e}",
-            token.0
-        ))),
-    }
 }
