@@ -1,4 +1,4 @@
-use crate::config::SwapConfig;
+use crate::config::{Media, SwapConfig};
 use crate::live::{install_abort_handler, LiveHost};
 use crate::lock::SwapLock;
 use crate::recover::{recover_abandoned, recover_abandoned_locked};
@@ -6,6 +6,7 @@ use crate::swap::run_swap;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -114,19 +115,7 @@ pub fn serve_stdio(cfg: SwapConfig) -> i32 {
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "bloomery-swap", "version": "0.1.0" }
             }),
-            "tools/list" => json!({
-                "tools": [{
-                    "name": "generate_image",
-                    "description": "Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate one or more images, then restore that engine.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "prompt": { "type": "string" },
-                            "prompts": { "type": "array", "items": { "type": "string" } }
-                        }
-                    }
-                }]
-            }),
+            "tools/list" => json!({ "tools": tools(&cfg) }),
             "ping" => json!({}),
             _ => {
                 let response = json!({
@@ -157,6 +146,50 @@ pub fn serve_stdio(cfg: SwapConfig) -> i32 {
     0
 }
 
+/// `generate_video` is offered only when swap.toml names a workflow for it.
+fn tools(cfg: &SwapConfig) -> Vec<Value> {
+    let mut tools = vec![json!({
+        "name": "generate_image",
+        "description": "Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate one or more images, then restore that engine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "prompts": { "type": "array", "items": { "type": "string" } }
+            }
+        }
+    })];
+    let (from_text, from_picture) = (cfg.video.text.is_some(), cfg.video.picture.is_some());
+    if from_text || from_picture {
+        let mut properties = json!({
+            "prompt": {
+                "type": "string",
+                "description": "What happens in the video, how the camera moves, and what is heard."
+            }
+        });
+        let mut required = vec!["prompt"];
+        if from_picture {
+            properties["image"] = json!({
+                "type": "string",
+                "description": "Full path of a PNG, JPEG or WebP picture that the video starts from."
+            });
+            if !from_text {
+                required.push("image");
+            }
+        }
+        tools.push(json!({
+            "name": "generate_video",
+            "description": "Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate one short video, then restore that engine. Takes minutes, and no model answers meanwhile. Returns the path of the video file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required
+            }
+        }));
+    }
+    tools
+}
+
 fn request_id_key(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
@@ -173,24 +206,26 @@ fn call_tool(
 ) -> Result<Value, String> {
     let params = params.ok_or_else(|| "missing params".to_string())?;
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    if name != "generate_image" {
-        return Err(format!("unknown tool {name}"));
-    }
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    let mut prompts = Vec::new();
-    if let Some(prompt) = args.get("prompt").and_then(Value::as_str) {
-        prompts.push(prompt.to_string());
-    }
-    if let Some(list) = args.get("prompts").and_then(Value::as_array) {
-        for item in list {
-            if let Some(prompt) = item.as_str() {
-                prompts.push(prompt.to_string());
-            }
+    let (cfg, prompts) = match name {
+        "generate_image" => (cfg.clone(), image_prompts(&args)?),
+        "generate_video" => {
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .ok_or("generate_video requires prompt")?;
+            let image = match args.get("image") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if path.is_empty() => None,
+                Some(Value::String(path)) => Some(PathBuf::from(path)),
+                Some(_) => return Err("image must be the full path of a picture".into()),
+            };
+            let cfg = cfg.for_video(image.as_deref()).map_err(|e| e.to_string())?;
+            (cfg, vec![prompt.to_string()])
         }
-    }
-    if prompts.is_empty() {
-        return Err("generate_image requires prompt or prompts".into());
-    }
+        _ => return Err(format!("unknown tool {name}")),
+    };
+    let cfg = &cfg;
     if process_abort.load(Ordering::SeqCst) {
         abort.store(true, Ordering::SeqCst);
     }
@@ -217,21 +252,40 @@ fn call_tool(
     let _ = watcher.join();
     match outcome {
         Ok(outcome) => Ok(success_result(
+            cfg.media,
             &outcome.images,
             outcome.agent_note.as_deref(),
         )),
-        Err(err) => Ok(error_result(&err)),
+        Err(err) => Ok(error_result(cfg.media, &err)),
     }
 }
 
-fn image_strings(images: &[std::path::PathBuf]) -> Vec<String> {
+fn image_prompts(args: &Value) -> Result<Vec<String>, String> {
+    let mut prompts = Vec::new();
+    if let Some(prompt) = args.get("prompt").and_then(Value::as_str) {
+        prompts.push(prompt.to_string());
+    }
+    if let Some(list) = args.get("prompts").and_then(Value::as_array) {
+        for item in list {
+            if let Some(prompt) = item.as_str() {
+                prompts.push(prompt.to_string());
+            }
+        }
+    }
+    if prompts.is_empty() {
+        return Err("generate_image requires prompt or prompts".into());
+    }
+    Ok(prompts)
+}
+
+fn image_strings(images: &[PathBuf]) -> Vec<String> {
     images.iter().map(|p| p.display().to_string()).collect()
 }
 
-/// The images, plus what a caller cannot see otherwise: an agent that will
+/// The files, plus what a caller cannot see otherwise: an agent that will
 /// have forgotten everything after this swap.
-fn success_result(images: &[std::path::PathBuf], agent_note: Option<&str>) -> Value {
-    let mut answer = json!({ "images": image_strings(images) });
+fn success_result(media: Media, images: &[PathBuf], agent_note: Option<&str>) -> Value {
+    let mut answer = json!({ media.output_key(): image_strings(images) });
     if let Some(note) = agent_note {
         answer["agent_note"] = json!(note);
     }
@@ -244,13 +298,13 @@ fn success_result(images: &[std::path::PathBuf], agent_note: Option<&str>) -> Va
 }
 
 /// MCP tool errors stay errors, and a ComfyUI conflict still carries any
-/// image paths that generation already wrote.
-pub fn error_result(err: &crate::error::SwapError) -> Value {
+/// paths that generation already wrote.
+pub fn error_result(media: Media, err: &crate::error::SwapError) -> Value {
     let text = match err {
         crate::error::SwapError::ComfyConflict { images } if !images.is_empty() => {
             serde_json::to_string(&json!({
                 "error": err.to_string(),
-                "images": image_strings(images),
+                media.output_key(): image_strings(images),
             }))
             .unwrap_or_else(|_| err.to_string())
         }

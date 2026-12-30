@@ -12,12 +12,71 @@ pub fn prepare_api_prompt(
     let mut root: Value = serde_json::from_str(workflow_json)
         .map_err(|e| SwapError::Workflow(format!("workflow JSON: {e}")))?;
     if root.get("nodes").and_then(Value::as_array).is_some() {
+        refuse_subgraphs(&root)?;
         inject_ui_prompt(&mut root, prompt, node_id)?;
         ui_to_api(&root)
     } else {
         inject_api_prompt(&mut root, prompt, node_id)?;
         Ok(root)
     }
+}
+
+/// Which input of the prompt node holds the text: `prompt` on the Qwen image
+/// encoder, `text` on ComfyUI's own `CLIPTextEncode`.
+fn prompt_input(inputs: &Map<String, Value>) -> &'static str {
+    if !inputs.contains_key("prompt") && inputs.contains_key("text") {
+        "text"
+    } else {
+        "prompt"
+    }
+}
+
+/// [`ui_to_api`] knows plain nodes only. ComfyUI expands a subgraph while it
+/// exports, so that export is the file to use.
+fn refuse_subgraphs(root: &Value) -> Result<(), SwapError> {
+    let subgraphs = root
+        .pointer("/definitions/subgraphs")
+        .and_then(Value::as_array);
+    if subgraphs.is_some_and(|list| !list.is_empty()) {
+        return Err(SwapError::Workflow(
+            "the workflow has subgraphs; save it in ComfyUI with Export (API) and use that file"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Give the seeds in an API prompt new values, counting up from `seed`, so
+/// that the same words do not make the same video twice. A seed that comes
+/// from another node stays linked.
+pub fn set_seeds(api: &mut Value, mut seed: u64) {
+    let Some(nodes) = api.as_object_mut() else {
+        return;
+    };
+    for node in nodes.values_mut() {
+        let Some(inputs) = node.get_mut("inputs").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for name in ["seed", "noise_seed"] {
+            if let Some(value) = inputs.get_mut(name).filter(|v| v.is_u64()) {
+                *value = json!(seed);
+                seed += 1;
+            }
+        }
+    }
+}
+
+/// Have node `node_id` load `name`, a file in ComfyUI's input folder.
+pub fn set_image(api: &mut Value, name: &str, node_id: u32) -> Result<(), SwapError> {
+    api.get_mut(node_id.to_string())
+        .and_then(|node| node.get_mut("inputs"))
+        .and_then(Value::as_object_mut)
+        .filter(|inputs| inputs.contains_key("image"))
+        .ok_or_else(|| {
+            SwapError::Workflow(format!("image node {node_id} not found, or takes no image"))
+        })?
+        .insert("image".into(), json!(name));
+    Ok(())
 }
 
 fn inject_ui_prompt(root: &mut Value, prompt: &str, node_id: u32) -> Result<(), SwapError> {
@@ -33,7 +92,10 @@ fn inject_ui_prompt(root: &mut Value, prompt: &str, node_id: u32) -> Result<(), 
         .get_mut("widgets_values_named")
         .and_then(Value::as_object_mut)
     {
-        named.insert("prompt".into(), Value::String(prompt.to_string()));
+        named.insert(
+            prompt_input(named).into(),
+            Value::String(prompt.to_string()),
+        );
     }
     if let Some(values) = node.get_mut("widgets_values").and_then(Value::as_array_mut) {
         if values.is_empty() {
@@ -54,7 +116,10 @@ fn inject_api_prompt(root: &mut Value, prompt: &str, node_id: u32) -> Result<(),
         .get_mut("inputs")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| SwapError::Workflow(format!("API node {node_id} missing inputs")))?;
-    inputs.insert("prompt".into(), Value::String(prompt.to_string()));
+    inputs.insert(
+        prompt_input(inputs).into(),
+        Value::String(prompt.to_string()),
+    );
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use bloomery_swap::config::Media;
 use bloomery_swap::error::SwapError;
 use bloomery_swap::host::Host;
 use bloomery_swap::{run_swap, SwapPolicy};
@@ -136,7 +137,7 @@ fn does_not_restart_basalt_while_user_comfy_holds_the_gpu() {
         !text.contains("Basalt was not restarted"),
         "conflict must not name only Basalt: {text}"
     );
-    let mcp = bloomery_swap::mcp::error_result(&err);
+    let mcp = bloomery_swap::mcp::error_result(Media::Picture, &err);
     assert_eq!(mcp["isError"], true);
     let body = mcp["content"][0]["text"].as_str().expect("mcp text");
     assert!(

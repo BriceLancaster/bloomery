@@ -134,6 +134,7 @@ impl Host for LiveHost {
             .arg(&self.cfg.comfy_host)
             .arg("--port")
             .arg(self.cfg.comfy_port.to_string())
+            .args(&self.cfg.comfy_args)
             .current_dir(&self.cfg.comfy_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -164,7 +165,7 @@ impl Host for LiveHost {
         if self.abort.load(Ordering::SeqCst) {
             return Err(SwapError::Interrupted);
         }
-        comfy::generate_image(&self.cfg, prompt, self.abort.as_ref())
+        comfy::generate(&self.cfg, prompt, self.abort.as_ref())
     }
 
     fn used_vram_bytes(&mut self) -> Option<u64> {

@@ -121,3 +121,41 @@ fn write_config(tag: &str, body: &str) -> PathBuf {
     fs::write(&path, body).unwrap();
     path
 }
+
+#[test]
+fn video_workflows_are_read_from_the_config_file() {
+    let path = write_config(
+        "video",
+        r#"
+[video]
+generate_wait_secs = 700
+comfy_args = ["--reserve-vram", "1"]
+
+[video.text]
+workflow = "/w/text.json"
+prompt_node_id = 5
+
+[video.picture]
+workflow = "/w/picture.json"
+prompt_node_id = 5
+image_node_id = 6
+"#,
+    );
+    let cfg = SwapConfig::load(Some(&path)).expect("load video config");
+    assert_eq!(cfg.video.generate_wait_secs, Some(700));
+    assert_eq!(cfg.video.comfy_args, ["--reserve-vram", "1"]);
+    assert_eq!(cfg.video.text.unwrap().image_node_id, None);
+    assert_eq!(cfg.video.picture.unwrap().image_node_id, Some(6));
+    assert_eq!(cfg.generate_wait_secs, 600, "pictures keep their own limit");
+    assert!(cfg.comfy_args.is_empty());
+}
+
+#[test]
+fn a_picture_workflow_without_its_image_node_is_rejected() {
+    let path = write_config(
+        "video-no-node",
+        "[video.picture]\nworkflow = \"/w/p.json\"\nprompt_node_id = 5\n",
+    );
+    let err = SwapConfig::load(Some(&path)).expect_err("no image node");
+    assert!(err.to_string().contains("image_node_id"), "{err}");
+}

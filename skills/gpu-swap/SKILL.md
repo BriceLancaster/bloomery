@@ -1,6 +1,6 @@
 ---
 name: gpu-swap
-description: Use when generating images with bloomery-swap, configuring ~/.config/bloomery/swap.toml, calling generate_image through bloomery-swap --mcp, forwarding Hermes chat through bloomery-daemon on 127.0.0.1:8181, or recovering a leftover GPU restore with --recover.
+description: Use when generating images or videos with bloomery-swap, configuring ~/.config/bloomery/swap.toml, calling generate_image or generate_video through bloomery-swap --mcp, forwarding Hermes chat through bloomery-daemon on 127.0.0.1:8181, or recovering a leftover GPU restore with --recover.
 ---
 
 # GPU swap
@@ -151,20 +151,37 @@ Stdout is one JSON object. Keep the field name `restored_basalt` for every engin
 
 `restored_basalt` is true when the chosen engine was running before the swap. The field name stays `restored_basalt` for llama.cpp and Ollama as well.
 
+## Make a video
+
+```bash
+bloomery-swap --video --prompt "a red fox trots through fresh snow"
+bloomery-swap --video --prompt "it looks up at the camera" --image /home/brice/fox.png
+```
+
+```json
+{"videos":["/home/brice/AI/ComfyUI/output/video/ltx-2.5-text_00001_.mp4"],"restored_basalt":true}
+```
+
+Videos need `[video.text]` (from a prompt) or `[video.picture]` (from a prompt and a picture) in `swap.toml`, each with `workflow` and `prompt_node_id`, and `image_node_id` for the picture. Use API-format workflows. Ready ones are in `crates/bloomery-swap/workflows`; `docs/gpu-swap.md` has the setup.
+
+The MCP tool is `generate_video`: `prompt` (string) and optionally `image` (the full path of a PNG, JPEG or WebP). It is listed only when `swap.toml` sets up a video workflow. It makes one video per call and answers with `videos`. A call takes minutes, so the client's tool limit has to allow it: `timeout: 900` under the server in Hermes, whose default is 300 s.
+
+Describe the whole scene in the prompt: the action, the camera, and the sound. For a picture, describe what happens next and not the picture.
+
 ## Operating rules
 
 * One swap runs at a time. A second swap fails with `another GPU swap is already running`.
 * Before stopping or unloading the engine, wait for an in-flight chat to finish. The wait is bounded by `chat_wait_secs` (default 120). If the chat is still running after that wait, the swap continues. New chats that arrive during the swap wait until the engine is back.
 * After the engine stops or unloads, wait until that occupant has released the card. Leftover desktop memory under `idle_vram_mib` (default 4096) does not block ComfyUI. If the engine is still holding the card, ComfyUI is not started.
 * Do not stop a ComfyUI process the user opened. If that ComfyUI is still running after generation, the engine is left stopped or unloaded and the swap reports the conflict. The CLI may print JSON with `images`, `restored_basalt: false`, and `error`. MCP returns `isError` and still includes any image paths already written. Close ComfyUI, then recover. Starting the engine while that ComfyUI still holds the GPU is refused.
-* Restore the engine after success, generation failure, or cancel. A cancel during ComfyUI generation, including MCP `notifications/cancelled` for `generate_image`, interrupts the in-flight prompt and restores the engine if the swap owes a restore. `SIGINT`, `SIGTERM`, and `SIGHUP` also interrupt the swap.
+* Restore the engine after success, generation failure, or cancel. A cancel during ComfyUI generation, including MCP `notifications/cancelled` for the call, interrupts the in-flight prompt and restores the engine if the swap owes a restore. `SIGINT`, `SIGTERM`, and `SIGHUP` also interrupt the swap.
 * If the swap process dies after it stopped or unloaded the engine, a restore journal beside the lock file records that the engine must come back. A watchdog, the daemon, and the next `bloomery-swap` run all read that journal. An operator can also run `bloomery-swap --recover`. Stdout is `{"restored_basalt":true}` when a restore ran, or `{"restored_basalt":false}` when nothing was owed.
 * If the engine was already stopped before the swap, the journal does not ask for a restore.
 * A restored Basalt or llama.cpp process is started in its own session and keeps running if `bloomery-swap --mcp` exits. Ollama restore loads the model again and leaves `ollama serve` running.
 
 ## Common mistakes
 
-* Inventing flags. The operator CLI accepts `--prompt`, `--mcp`, `--recover`, `--config`, `--help`, and `-h`.
+* Inventing flags. The operator CLI accepts `--prompt`, `--video`, `--image`, `--mcp`, `--recover`, `--config`, `--help`, and `-h`.
 * Selecting llama.cpp without `[llama] launcher`.
 * Pointing daemon passthrough at a different engine than `swap.toml`.
 * Starting Basalt, llama.cpp, or Ollama while a user-opened ComfyUI still holds the GPU.

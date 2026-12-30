@@ -124,7 +124,7 @@ fn generate_image_honors_abort_during_history_polling() {
     });
 
     let start = Instant::now();
-    let err = comfy::generate_image(&cfg(port), "a red bicycle", abort.as_ref())
+    let err = comfy::generate(&cfg(port), "a red bicycle", abort.as_ref())
         .expect_err("abort during generation");
     match err {
         SwapError::Interrupted => {}
