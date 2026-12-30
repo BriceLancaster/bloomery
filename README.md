@@ -720,6 +720,10 @@ target/release/bloomery-bench switch --cold --journal "$J" \
 target/release/bloomery-bench report --journal "$J"
 ```
 
+On Basalt, run the same laps with `--disk`. Basalt keeps its images on the disk,
+so a switch between agents is neither class above; `docs/gates.md` says what is
+read instead. The bench deletes the agents it made when it ends.
+
 `--journal` is not optional. The driver reads that file before and after its
 laps, predicts from the daemon's own `/status` numbers how many restores the
 workload must force, and fails the run if it did not deliver them, a bench

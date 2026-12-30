@@ -31,6 +31,8 @@
 //! * `--warm` (default): exactly `agents` warm samples per lap — each worker
 //!   evicts its predecessor and restores its own RAM image, with the weights
 //!   resident throughout.
+//! * `--disk`: the same laps on an engine that writes its images to the disk
+//!   itself (Basalt), so each sample's image comes from there.
 //! * `--cold`: exactly `agents` cold samples per lap — the model is unloaded
 //!   before every inference, so each switch pays a full weight reload and
 //!   reads its image back off NVMe.
@@ -52,7 +54,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::http::Client;
-use crate::pressure::{Budget, Observed, Pressure};
+use crate::pressure::{Budget, Class, Observed, Pressure, Room};
 use crate::report::compute_report;
 
 /// Priority of the single-use reset agent. Above every worker so it can
@@ -70,7 +72,7 @@ pub struct SwitchOpts {
     pub agents: usize,
     pub rounds: usize,
     pub window: u32,
-    pub cold: bool,
+    pub class: Class,
     pub prime_chars: usize,
     pub max_tokens: u32,
     /// The daemon's journal for this boot. Required: it is the only place the
@@ -142,11 +144,11 @@ fn run_laps(client: &Client, opts: &SwitchOpts, made: &Made) -> Result<Observed,
     let baseline = count_samples(&opts.journal)?;
 
     for lap in 0..opts.rounds {
-        if !opts.cold {
+        if opts.class != Class::Cold {
             reset_residency(client, opts, lap, made)?;
         }
         for worker in &workers {
-            if opts.cold {
+            if opts.class == Class::Cold {
                 client.expect("POST", &format!("/models/{}/unload", opts.model), "", 204)?;
             }
             let reply = infer(client, &worker.id, &round_prompt(lap), opts.max_tokens)?;
@@ -166,6 +168,7 @@ fn run_laps(client: &Client, opts: &SwitchOpts, made: &Made) -> Result<Observed,
     let observed = Observed {
         warm: after.warm.saturating_sub(baseline.warm),
         cold: after.cold.saturating_sub(baseline.cold),
+        disk: after.disk.saturating_sub(baseline.disk),
     };
     crate::pressure::check(&pressure, &observed, &status_line(client)?)?;
     Ok(observed)
@@ -219,13 +222,16 @@ fn measure_pressure(
         })
         .unwrap_or(0);
     Pressure::compute(
-        budget(&status),
+        Room {
+            budget: budget(&status),
+            engine_slots: status["engine_slots"].as_u64(),
+        },
         overhead_bytes,
         weights_bytes,
         reserved_bytes_per_agent,
         opts.agents,
         opts.rounds,
-        opts.cold,
+        opts.class,
     )
 }
 
@@ -262,6 +268,7 @@ fn count_samples(path: &Path) -> Result<Observed, String> {
     Ok(Observed {
         warm: report.warm.n,
         cold: report.cold.n,
+        disk: report.disk.n,
     })
 }
 
@@ -376,7 +383,7 @@ fn prime_workers(
         if i == 0 {
             check_headroom(opts, worker, prompt_tokens)?;
         }
-        if opts.cold {
+        if opts.class == Class::Cold {
             client.expect("POST", &format!("/agents/{}/suspend", worker.id), "", 204)?;
         }
     }

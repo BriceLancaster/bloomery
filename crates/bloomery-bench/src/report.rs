@@ -22,6 +22,9 @@
 //!   appeared in the sequence (KV image in RAM, weights resident).
 //! * **cold** — `image_tier == "nvme"` **or** a `ModelLoaded` was in the
 //!   sequence (weights not resident, or the image came off NVMe).
+//! * **disk** — the part of cold with no `ModelLoaded` in the sequence. An
+//!   engine that writes its own images has no RAM tier, so this is the class
+//!   of all its switches between agents (G2's amendment for Basalt).
 //!
 //! # The percentile index
 //!
@@ -51,6 +54,10 @@ pub struct Stats {
 pub struct SwitchReport {
     pub warm: Stats,
     pub cold: Stats,
+    /// The cold switches whose weights had stayed resident: the image came
+    /// off the disk and nothing else had to. They are in `cold` too, whose
+    /// definition is older and frozen.
+    pub disk: Stats,
 }
 
 /// Classifies every switch in `events` and reduces each class to its
@@ -58,6 +65,7 @@ pub struct SwitchReport {
 pub fn compute_report(events: &[Event]) -> SwitchReport {
     let mut warm: Vec<u64> = Vec::new();
     let mut cold: Vec<u64> = Vec::new();
+    let mut disk: Vec<u64> = Vec::new();
     let mut seq = Sequence::default();
 
     for event in events {
@@ -69,11 +77,15 @@ pub fn compute_report(events: &[Event]) -> SwitchReport {
                 image_tier,
                 ..
             } => {
+                let weights_loaded = seq.saw_model_load;
                 let (total, is_cold) = seq.close(*duration_ms, image_tier);
-                if is_cold {
-                    cold.push(total);
-                } else {
+                if !is_cold {
                     warm.push(total);
+                    continue;
+                }
+                cold.push(total);
+                if !weights_loaded {
+                    disk.push(total);
                 }
             }
             Event::PagerOp { duration_ms, .. } => seq.saved(*duration_ms),
@@ -91,6 +103,7 @@ pub fn compute_report(events: &[Event]) -> SwitchReport {
     SwitchReport {
         warm: summarize(warm),
         cold: summarize(cold),
+        disk: summarize(disk),
     }
 }
 
@@ -142,13 +155,17 @@ pub fn percentile_index(n: usize, pct: u64) -> Option<usize> {
     Some(usize::try_from(rank.max(1) - 1).unwrap_or(0))
 }
 
-/// The gate artifact: `{"warm": {...}, "cold": {...}}`.
+/// The gate artifact: `{"warm": {...}, "cold": {...}, "disk": {...}}`.
 ///
 /// An unmeasured class (`n == 0`) emits `null` percentiles. A `0` there would
 /// be exactly the bug class this project keeps naming — a value that looks
 /// like a measurement and is not — and the gate is read off this document.
 pub fn report_json(r: &SwitchReport) -> serde_json::Value {
-    serde_json::json!({ "warm": stats_json(&r.warm), "cold": stats_json(&r.cold) })
+    serde_json::json!({
+        "warm": stats_json(&r.warm),
+        "cold": stats_json(&r.cold),
+        "disk": stats_json(&r.disk),
+    })
 }
 
 fn stats_json(s: &Stats) -> serde_json::Value {

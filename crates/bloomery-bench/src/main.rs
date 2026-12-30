@@ -20,7 +20,7 @@
 //!
 //! ```text
 //! bloomery-bench switch --daemon http://127.0.0.1:8181 --model qwen \
-//!                       --agents 4 --rounds 13 --window 2048 [--cold]
+//!                       --agents 4 --rounds 13 --window 2048 [--cold | --disk]
 //! bloomery-bench report --journal <data_dir>/journal/boot-<ts>.jsonl
 //! ```
 //!
@@ -33,14 +33,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bloomery_bench::http::Client;
+use bloomery_bench::pressure::Class;
 use bloomery_bench::report::{compute_report, report_json};
 use bloomery_bench::switch::{self, SwitchOpts};
 
 const USAGE: &str = "usage:
   bloomery-bench switch --daemon <url> --model <name> --agents <n> --rounds <r> \
 --window <tokens>
-                        --journal <path> [--cold] [--prime-chars <n>] [--max-tokens <n>]
+                        --journal <path> [--cold | --disk] [--prime-chars <n>] [--max-tokens <n>]
   bloomery-bench report --journal <path>
+
+  --disk is for an engine that keeps its images on the disk (Basalt).
 
   --journal is the daemon's journal for this boot (<data_dir>/journal/boot-<ts>.jsonl).
   `switch` reads it to check the run actually produced the switches its pressure
@@ -72,7 +75,7 @@ fn run_switch(args: &[String]) -> Result<(), String> {
         agents: parse(args, "--agents")?,
         rounds: parse(args, "--rounds")?,
         window: parse(args, "--window")?,
-        cold: flag(args, "--cold"),
+        class: class(args)?,
         prime_chars: optional(args, "--prime-chars")?.unwrap_or(3000),
         max_tokens: optional(args, "--max-tokens")?.unwrap_or(8),
         journal: PathBuf::from(required(args, "--journal")?),
@@ -80,7 +83,7 @@ fn run_switch(args: &[String]) -> Result<(), String> {
     let client = Client::new(required(args, "--daemon")?)?;
     println!(
         "class={} agents={} rounds={} window={} prime_chars={} max_tokens={}",
-        if opts.cold { "cold" } else { "warm" },
+        opts.class.name(),
         opts.agents,
         opts.rounds,
         opts.window,
@@ -89,11 +92,12 @@ fn run_switch(args: &[String]) -> Result<(), String> {
     );
     let observed = switch::run(&client, &opts)?;
     println!(
-        "done: this run added {} switch samples to {} (warm {} + cold {})",
+        "done: this run added {} switch samples to {} (warm {} + cold {}, {} of these with the weights resident)",
         observed.total(),
         opts.journal.display(),
         observed.warm,
-        observed.cold
+        observed.cold,
+        observed.disk
     );
     Ok(())
 }
@@ -115,6 +119,15 @@ fn value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
+}
+
+fn class(args: &[String]) -> Result<Class, String> {
+    match (flag(args, "--cold"), flag(args, "--disk")) {
+        (false, false) => Ok(Class::Warm),
+        (true, false) => Ok(Class::Cold),
+        (false, true) => Ok(Class::Disk),
+        (true, true) => Err(format!("--cold and --disk are two runs\n{USAGE}")),
+    }
 }
 
 fn flag(args: &[String], name: &str) -> bool {

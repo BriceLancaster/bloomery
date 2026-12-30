@@ -80,6 +80,16 @@ fn classifies_warm_and_cold_and_computes_p95() {
     assert_eq!(r.warm.p95_ms, 128);
     assert_eq!(r.cold.n, 1);
     assert_eq!(r.cold.p95_ms, 1500);
+    assert_eq!(r.disk.n, 0, "its weights had to load");
+}
+
+/// The disk class is read beside the frozen two and takes nothing from them.
+#[test]
+fn an_image_off_the_disk_under_resident_weights_is_cold_and_disk() {
+    let r = compute_report(&[evict("v", 200), resume("t", 100, "nvme")]);
+    assert_eq!((r.warm.n, r.cold.n, r.disk.n), (0, 1, 1));
+    assert_eq!((r.cold.p95_ms, r.disk.p95_ms), (300, 300));
+    assert_eq!(report_json(&r)["disk"]["p95_ms"], serde_json::json!(300));
 }
 
 #[test]
