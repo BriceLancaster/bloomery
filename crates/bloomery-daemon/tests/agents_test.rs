@@ -204,6 +204,7 @@ fn agent_table_insert_get_remove_and_residents() {
         kv_cache: bloomery_substrate::KvCacheType::F16,
         holds_memory: false,
         memory_lost: false,
+        only_tokens: false,
     };
     table.insert(agent);
 
