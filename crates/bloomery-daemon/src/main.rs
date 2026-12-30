@@ -26,18 +26,6 @@
 //! Without that feature there is no substrate to serve requests against, so
 //! the daemon refuses to start with a named reason rather than silently
 //! serving a `Pager` that can never load a model.
-//!
-//! **`LlamaSubstrate` itself is not `Send`** (`LlamaContext` holds raw FFI
-//! pointers — `NonNull<llama_context>`, `*mut llama_sampler` — both
-//! conservatively `!Send`), which would otherwise block `Pager<S>` from
-//! moving into `http::serve`'s `Arc<Mutex<_>>` (`S: Substrate + Send +
-//! 'static`, fixed by the Task 14 brief). The `llama` build below serves
-//! `Pager<llama_send::SendLlama>` instead: a daemon-owned newtype that
-//! delegates every `Substrate` method to `LlamaSubstrate` and asserts
-//! `Send` (never `Sync`) under a documented safety argument — see
-//! `llama_send`'s module doc for the full justification. That keeps the
-//! soundness obligation next to the `Mutex` that actually discharges it,
-//! rather than folding it into `bloomery-substrate`'s own contract.
 
 use std::path::PathBuf;
 
@@ -143,7 +131,7 @@ fn run(config: Config, journal: Journal) -> ! {
     }
 }
 
-/// Builds a real `Pager<SendLlama>` from the operator's config, serves it,
+/// Builds a real `Pager<LlamaSubstrate>` from the operator's config, serves it,
 /// and runs POST against it.
 ///
 /// **Boot order matters and is not arbitrary** (the chicken-and-egg the
@@ -177,13 +165,13 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     };
     use bloomery_daemon::drift::ProfileStore;
     use bloomery_daemon::http::serve_daemon_with_gate;
-    use bloomery_daemon::llama_send::SendLlama;
     use bloomery_daemon::memory::build_memory;
     use bloomery_daemon::pager::Pager;
     use bloomery_daemon::post::{run_post, PostRunner};
     use bloomery_daemon::swap::SwapContext;
+    use bloomery_substrate::llama::LlamaSubstrate;
 
-    let substrate = SendLlama::new()
+    let substrate = LlamaSubstrate::new()
         .unwrap_or_else(|e| fail(format!("failed to initialize the llama backend: {e:?}")));
 
     let images_dir = config.data_dir.join("images");
