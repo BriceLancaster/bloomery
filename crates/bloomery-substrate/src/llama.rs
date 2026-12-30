@@ -36,6 +36,8 @@
 //! safe `state_seq_get`/`state_seq_set` pair cannot be used across a
 //! `Vec<u8>`-shaped trait boundary.
 
+mod reuse;
+
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -55,9 +57,10 @@ use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDeviceType, Llama
 use crate::chat_format;
 use crate::infer::TextPieces;
 use crate::{
-    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Substrate,
-    SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
+    ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, SharedPrefix,
+    Substrate, SubstrateError, SESSION_GONE, STATE_SIZE_MISMATCH,
 };
+use reuse::{Checkpoint, Start};
 
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
 /// its own context, so per-context state is exactly sequence 0's state.
@@ -105,6 +108,8 @@ pub struct LlamaSubstrate {
     /// be taken out of it. `ctx_tokens` has what each held, and it is read
     /// again before the next use.
     unread: HashSet<CtxHandle>,
+    /// Where a context of a model with a running state can go back to.
+    checkpoints: HashMap<CtxHandle, Checkpoint>,
     /// Each loaded model's control tokens, as text — read once at load. See
     /// [`Substrate::control_tokens`].
     control_tokens: HashMap<ModelHandle, Vec<String>>,
@@ -141,6 +146,7 @@ impl LlamaSubstrate {
             ctx_device_bytes: HashMap::new(),
             ctx_tokens: HashMap::new(),
             unread: HashSet::new(),
+            checkpoints: HashMap::new(),
             control_tokens: HashMap::new(),
             user_defined_tokens: HashMap::new(),
             next_handle: 0,
@@ -178,6 +184,7 @@ impl LlamaSubstrate {
         if let Err(e) = cleared {
             return e;
         }
+        self.checkpoints.remove(&c);
         if self.ctx_tokens.contains_key(&c) {
             self.unread.insert(c);
             return why;
@@ -238,6 +245,7 @@ impl Substrate for LlamaSubstrate {
             self.ctx_device_bytes.remove(&c);
             self.ctx_tokens.remove(&c);
             self.unread.remove(&c);
+            self.checkpoints.remove(&c);
         }
         self.control_tokens.remove(&m);
         self.user_defined_tokens.remove(&m);
@@ -395,6 +403,7 @@ impl Substrate for LlamaSubstrate {
         self.ctx_device_bytes.remove(&c);
         self.ctx_tokens.remove(&c);
         self.unread.remove(&c);
+        self.checkpoints.remove(&c);
         if removed.is_none() {
             return Err(SubstrateError::Context(format!(
                 "context {c} was indexed but absent from its model arena"
@@ -438,21 +447,14 @@ impl Substrate for LlamaSubstrate {
         mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let started = Instant::now();
-        self.read_again(c)?;
-        let last = self.ctx_tokens.get(&c).map(|log| log.last().copied());
+        let start = self.start_turn(c, prompt, &opts)?;
+        let replaces_from = opts.replaces_from;
         let arena = self.ctx_arena(c)?;
         let generated = arena.with_dependent_mut(|model, contexts| {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            let is_open = match last {
-                Some(last) => last.is_some_and(|t| !model.vocab().is_eog(t)),
-                // Nobody can say how it ended, and a reply is never fed its
-                // end.
-                None => ctx.kv_cache_seq_pos_max(SEQ_ID) >= 0,
-            };
-            let prompt = opts.after_reply.filter(|_| is_open).unwrap_or(prompt);
-            Ok(generate(model, ctx, prompt, &mut opts))
+            Ok(generate(model, ctx, start, &mut opts))
         })?;
         let generated = match generated {
             Ok(generated) => generated,
@@ -460,12 +462,20 @@ impl Substrate for LlamaSubstrate {
             Err(Failure {
                 why,
                 stuck: Some(stuck),
-            }) => return Err(self.start_over(c, why, &stuck)),
+            }) => {
+                if replaces_from.is_some_and(|from| self.undo_to_checkpoint(c, from)) {
+                    return Err(why);
+                }
+                return Err(self.start_over(c, why, &stuck));
+            }
         };
         // Only a successful turn reaches here, and a failed one was rolled
         // back, so the log grows exactly when the cache does.
         if let Some(log) = self.ctx_tokens.get_mut(&c) {
             log.extend_from_slice(&generated.fed);
+        }
+        if let Some(checkpoint) = generated.checkpoint {
+            self.checkpoints.insert(c, checkpoint);
         }
         Ok(Reply {
             text: generated.text,
@@ -474,6 +484,21 @@ impl Substrate for LlamaSubstrate {
             prompt_tokens: Some(generated.prompt_tokens),
             completion_tokens: Some(generated.completion_tokens),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    fn can_replace(&self) -> bool {
+        true
+    }
+
+    fn shared_prefix(&self, c: CtxHandle, prompt: &str) -> Option<SharedPrefix> {
+        let model = self.models.get(self.ctx_owner.get(&c)?)?.borrow_owner();
+        let held = self.ctx_tokens.get(&c)?;
+        let prompt = tokenize(model, prompt, true);
+        Some(SharedPrefix {
+            shared: reuse::common(held, &prompt),
+            held: held.len(),
+            prompt: prompt.len(),
         })
     }
 
@@ -544,6 +569,7 @@ impl Substrate for LlamaSubstrate {
         // a failed one holds a partial sequence nobody can.
         self.ctx_tokens.remove(&c);
         self.unread.remove(&c);
+        self.checkpoints.remove(&c);
         if bytes.is_empty() {
             return Err(SubstrateError::State(format!(
                 "state seq {STATE_SIZE_MISMATCH} on load: image is empty"
@@ -693,6 +719,8 @@ struct Generated {
     /// then each sampled token that was fed back (an end-of-generation token
     /// is never fed back, so it is not here either). The token log.
     fed: Vec<LlamaToken>,
+    /// Taken on the way, for a model that needs one to go back.
+    checkpoint: Option<Checkpoint>,
 }
 
 /// Run one prompt to completion, leaving the KV cache untouched on failure.
@@ -706,14 +734,14 @@ struct Generated {
 fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
-    prompt: &str,
+    start: Start,
     opts: &mut InferOptions<'_>,
 ) -> Result<Generated, Failure> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
-    match generate_from(model, ctx, prompt, opts, entry_pos, &mut wrote_cache) {
+    match generate_from(model, ctx, start, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
         Err(why) => {
             let stuck = wrote_cache.then(|| roll_back(ctx, entry_pos)).flatten();
@@ -747,42 +775,21 @@ fn roll_back(ctx: &mut LlamaContext<'_>, entry_pos: i32) -> Option<String> {
 fn generate_from(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
-    prompt: &str,
+    start: Start,
     opts: &mut InferOptions<'_>,
     entry_pos: i32,
     wrote_cache: &mut bool,
 ) -> Result<Generated, SubstrateError> {
     let max_tokens = opts.max_tokens;
-    // Authoritative rather than remembered: whatever is in the KV cache right
-    // now decides both the next position and whether a BOS is due. A context
-    // restored from an image reports its restored length here, so
-    // continuation needs no bookkeeping that could drift.
     let mut pos = entry_pos;
-    let tokens = tokenize(model, prompt, pos == 0);
-    if tokens.is_empty() {
-        return Err(SubstrateError::Infer(
-            "prompt tokenized to zero tokens".to_string(),
-        ));
-    }
-    let prompt_tokens = u32::try_from(tokens.len()).map_err(|_| {
-        SubstrateError::Infer(format!("prompt of {} tokens is absurd", tokens.len()))
-    })?;
-
-    // Law 2: refuse, never truncate. The kernel gates on an estimate; this is
-    // the backstop that knows the real tokenization and the real window.
-    // Read the window back rather than trusting what was requested: llama.cpp
-    // pads it (a request for 64 came back as 256 on this box).
-    //
-    // The message carries `WINDOW_EXCEEDED` so the refusal survives the trip
-    // across the trait boundary *as a refusal* — see that const's docs.
-    let window = ctx.n_ctx();
-    let needed = u64::try_from(pos).unwrap_or(0) + u64::from(prompt_tokens) + u64::from(max_tokens);
-    if needed > u64::from(window) {
-        return Err(SubstrateError::Infer(format!(
-            "refusing: {pos} cached + {prompt_tokens} prompt + {max_tokens} requested = \
-             {needed} tokens {} of {window} tokens",
-            crate::WINDOW_EXCEEDED
-        )));
+    let Start {
+        tokens,
+        prompt_tokens,
+        checkpoint_at,
+    } = start;
+    let mut checkpoint = None;
+    if checkpoint_at == Some(0) && pos > 0 {
+        checkpoint = Checkpoint::take(ctx, pos);
     }
 
     let n_batch = usize::try_from(ctx.n_batch()).unwrap_or(1).max(1);
@@ -796,7 +803,10 @@ fn generate_from(
         if opts.is_stopped() {
             return Err(SubstrateError::Stopped);
         }
-        let end = (offset + n_batch).min(tokens.len());
+        let mut end = (offset + n_batch).min(tokens.len());
+        if let Some(at) = checkpoint_at.filter(|at| (offset + 1..end).contains(at)) {
+            end = at;
+        }
         batch.clear();
         for (k, token) in tokens[offset..end].iter().enumerate() {
             let i = offset + k;
@@ -813,9 +823,12 @@ fn generate_from(
         *wrote_cache = true;
         pos += i32::try_from(end - offset).unwrap_or(0);
         offset = end;
+        if checkpoint_at == Some(end) {
+            checkpoint = Checkpoint::take(ctx, pos);
+        }
     }
 
-    let mut fed: Vec<LlamaToken> = tokens.clone();
+    let mut fed: Vec<LlamaToken> = tokens;
     let mut sampler = LlamaSampler::greedy();
     let mut bytes: Vec<u8> = Vec::new();
     let mut pieces = TextPieces::default();
@@ -898,6 +911,7 @@ fn generate_from(
         prompt_tokens,
         completion_tokens,
         fed,
+        checkpoint,
     })
 }
 

@@ -153,6 +153,18 @@ pub struct ChatPrompt {
     pub after_reply: Option<String>,
 }
 
+/// How a prompt compares with what a context holds, in tokens. From
+/// [`Substrate::shared_prefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedPrefix {
+    /// What both begin with.
+    pub shared: usize,
+    /// All that the context holds.
+    pub held: usize,
+    /// The whole prompt.
+    pub prompt: usize,
+}
+
 /// Errors a [`Substrate`] implementation can raise.
 #[derive(Debug)]
 pub enum SubstrateError {
@@ -272,6 +284,19 @@ pub trait Substrate {
     /// that does not always takes the likeliest token.
     fn samples(&self) -> bool {
         false
+    }
+
+    /// Whether [`Self::infer_with`] applies [`InferOptions::replaces_from`].
+    fn can_replace(&self) -> bool {
+        false
+    }
+
+    /// How much of `prompt`, a whole conversation, context `c` holds from its
+    /// first token on. Only from a backend that then reads the rest alone:
+    /// `None` says that keeping `c` for the conversation's next turn saves
+    /// nothing, or that nobody knows what is in it.
+    fn shared_prefix(&self, _c: CtxHandle, _prompt: &str) -> Option<SharedPrefix> {
+        None
     }
 
     /// [`Self::infer_with`] with nobody listening and nothing to end it early.

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::{
     ChatPrompt, ChatTurn, CtxHandle, InferOptions, KvCacheType, ModelHandle, Reply, Sampling,
-    Substrate, SubstrateError, SESSION_GONE,
+    SharedPrefix, Substrate, SubstrateError, SESSION_GONE,
 };
 
 /// A scripted, in-process [`Substrate`] implementation.
@@ -52,6 +52,9 @@ pub struct FakeSubstrate {
     infer_stops: Vec<Option<String>>,
     infer_sampling: Vec<Option<Sampling>>,
     samples: bool,
+    /// See [`FakeSubstrate::set_replaces`].
+    replaces: bool,
+    rewinds: bool,
     /// See [`FakeSubstrate::set_word_takes`].
     word_takes: Duration,
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
@@ -110,6 +113,8 @@ impl FakeSubstrate {
             infer_stops: Vec::new(),
             infer_sampling: Vec::new(),
             samples: false,
+            replaces: false,
+            rewinds: false,
             word_takes: Duration::ZERO,
             chat_template: Ok(None),
             chat_format: false,
@@ -295,6 +300,15 @@ impl FakeSubstrate {
         self.samples = samples;
     }
 
+    /// Whether this fake takes prompts that replace what a context holds
+    /// ([`InferOptions::replaces_from`]), counting a byte as a token, and
+    /// whether it `rewinds`: reads only what differs, the way llama.cpp does,
+    /// where Basalt reads all of it again. Needs the token log.
+    pub fn set_replaces(&mut self, replaces: bool, rewinds: bool) {
+        self.replaces = replaces;
+        self.rewinds = rewinds;
+    }
+
     /// The accumulated prompt history for context `c`, if it is currently
     /// known (created and not yet destroyed).
     pub fn ctx_history(&self, c: CtxHandle) -> Option<&str> {
@@ -304,6 +318,11 @@ impl FakeSubstrate {
     fn log(&mut self, call: impl Into<String>) {
         self.calls.push(call.into());
     }
+}
+
+/// How many bytes both texts begin with.
+fn common(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
 }
 
 impl Default for FakeSubstrate {
@@ -455,6 +474,10 @@ impl Substrate for FakeSubstrate {
             return Err(SubstrateError::Stopped);
         }
         let entry = self.history.entry(c).or_default();
+        let replaced = opts
+            .replaces_from
+            .filter(|_| self.replaces)
+            .map(|from| entry.split_off(from.min(entry.len())));
         // As on llama.cpp, no reply is fed its end.
         let after_reply = opts.after_reply.filter(|_| !entry.is_empty());
         let prompt = after_reply.unwrap_or(prompt);
@@ -464,7 +487,26 @@ impl Substrate for FakeSubstrate {
             entry.push('\n');
             entry.push_str(prompt);
         }
+        if self.rewinds {
+            let was = replaced.unwrap_or_default();
+            let now = &entry[entry.len() - prompt.len()..];
+            let was = was.strip_prefix('\n').unwrap_or(&was);
+            opts.say_reused(common(was, now));
+        }
         Ok(reply)
+    }
+
+    fn can_replace(&self) -> bool {
+        self.replaces
+    }
+
+    fn shared_prefix(&self, c: CtxHandle, prompt: &str) -> Option<SharedPrefix> {
+        let held = self.history.get(&c).filter(|_| self.rewinds)?;
+        Some(SharedPrefix {
+            shared: common(held, prompt),
+            held: held.len(),
+            prompt: prompt.len(),
+        })
     }
 
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {

@@ -64,6 +64,7 @@ impl<S: Substrate> Pager<S> {
 
     fn release_all(&mut self) -> Result<GpuRelease, PagerError> {
         let mut done = GpuRelease::default();
+        self.drop_kept_chats("a GPU swap needs the card")?;
         let mut residents: Vec<AgentId> = self
             .table
             .iter()

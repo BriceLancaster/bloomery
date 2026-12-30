@@ -534,6 +534,11 @@ fn default_image_ram_mib() -> u64 {
     2048
 }
 
+/// Two conversations and the small side requests a client makes for them.
+fn default_kept_chats() -> usize {
+    4
+}
+
 fn default_priority() -> u8 {
     100
 }
@@ -698,6 +703,10 @@ pub struct Config {
     /// agents are always saved to disk.
     #[serde(default = "default_image_ram_mib")]
     pub image_ram_mib: u64,
+    /// How many finished `/v1` chats a llama.cpp model keeps in VRAM at most
+    /// for their next turn, while nothing else needs the room. 0 for none.
+    #[serde(default = "default_kept_chats")]
+    pub kept_chats: usize,
     #[serde(default = "default_priority")]
     pub default_priority: u8,
     #[serde(default = "default_budget_tokens")]

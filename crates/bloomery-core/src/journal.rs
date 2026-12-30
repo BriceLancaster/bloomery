@@ -53,6 +53,10 @@ pub enum Event {
         prompt_tokens: u32,
         completion_tokens: u32,
         duration_ms: u64,
+        /// How many of `prompt_tokens` the context held already, so that
+        /// they were not read. `None` when the backend did not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reused_tokens: Option<u32>,
     },
     /// A reply that was started and never came: the backend's own words,
     /// cut to a line's worth. A prompt that did not fit is a `Refusal`.
