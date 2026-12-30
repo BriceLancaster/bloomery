@@ -94,7 +94,31 @@ pub fn run(client: &Client, opts: &SwitchOpts) -> Result<Observed, String> {
     validate(opts)?;
     preflight(client, opts)?;
 
-    let workers = create_workers(client, opts)?;
+    // Agents outlive their daemon, so whatever this run makes it also
+    // removes, on every way out.
+    let made = Made::default();
+    let result = run_laps(client, opts, &made);
+    made.remove_all(client);
+    result
+}
+
+/// The agents that a run has made so far.
+#[derive(Default)]
+struct Made(std::cell::RefCell<Vec<String>>);
+
+impl Made {
+    /// A daemon that cannot answer any more is the run's own error to report.
+    fn remove_all(self, client: &Client) {
+        for id in self.0.into_inner() {
+            if let Err(e) = client.expect("DELETE", &format!("/agents/{id}"), "", 204) {
+                eprintln!("could not remove agent {id}: {e}");
+            }
+        }
+    }
+}
+
+fn run_laps(client: &Client, opts: &SwitchOpts, made: &Made) -> Result<Observed, String> {
+    let workers = create_workers(client, opts, made)?;
     let prime = prime_prompt(opts.prime_chars);
     prime_workers(client, opts, &workers, &prime)?;
 
@@ -119,7 +143,7 @@ pub fn run(client: &Client, opts: &SwitchOpts) -> Result<Observed, String> {
 
     for lap in 0..opts.rounds {
         if !opts.cold {
-            reset_residency(client, opts, lap)?;
+            reset_residency(client, opts, lap, made)?;
         }
         for worker in &workers {
             if opts.cold {
@@ -307,11 +331,11 @@ fn preflight(client: &Client, opts: &SwitchOpts) -> Result<(), String> {
     Ok(())
 }
 
-fn create_workers(client: &Client, opts: &SwitchOpts) -> Result<Vec<Agent>, String> {
+fn create_workers(client: &Client, opts: &SwitchOpts, made: &Made) -> Result<Vec<Agent>, String> {
     let mut workers = Vec::with_capacity(opts.agents);
     for i in 0..opts.agents {
         let priority = PRIORITY_STEP.saturating_mul((i + 1) as u8);
-        let agent = create_agent(client, &opts.model, priority, opts.window)?;
+        let agent = create_agent(client, &opts.model, priority, opts.window, made)?;
         println!(
             "created {} priority={priority} window_tokens={}",
             agent.id, agent.window_tokens
@@ -393,8 +417,13 @@ fn check_headroom(opts: &SwitchOpts, worker: &Agent, prime_tokens: u32) -> Resul
 /// NVMe image, and resuming *that* would be a cold switch dressed as
 /// bookkeeping. A brand-new agent has no image, so its own page-in produces no
 /// `ResumeLoad` and therefore no sample.
-fn reset_residency(client: &Client, opts: &SwitchOpts, lap: usize) -> Result<(), String> {
-    let reset = create_agent(client, &opts.model, RESET_PRIORITY, opts.window)?;
+fn reset_residency(
+    client: &Client,
+    opts: &SwitchOpts,
+    lap: usize,
+    made: &Made,
+) -> Result<(), String> {
+    let reset = create_agent(client, &opts.model, RESET_PRIORITY, opts.window, made)?;
     infer(
         client,
         &reset.id,
@@ -405,7 +434,13 @@ fn reset_residency(client: &Client, opts: &SwitchOpts, lap: usize) -> Result<(),
     Ok(())
 }
 
-fn create_agent(client: &Client, model: &str, priority: u8, window: u32) -> Result<Agent, String> {
+fn create_agent(
+    client: &Client,
+    model: &str,
+    priority: u8,
+    window: u32,
+    made: &Made,
+) -> Result<Agent, String> {
     let body = serde_json::json!({
         "model": model,
         "priority": priority,
@@ -417,6 +452,7 @@ fn create_agent(client: &Client, model: &str, priority: u8, window: u32) -> Resu
         .as_str()
         .ok_or_else(|| format!("POST /agents returned no id: {value}"))?
         .to_string();
+    made.0.borrow_mut().push(id.clone());
     let window_tokens = value["window_tokens"]
         .as_u64()
         .ok_or_else(|| format!("POST /agents returned no window_tokens: {value}"))?;

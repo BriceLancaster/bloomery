@@ -30,6 +30,10 @@ impl<S: Substrate> Pager<S> {
             .filter(|m| m.handle.is_some())
             .map_or(0, |m| m.effective_weights_bytes());
         let others = self.loaded_weights_bytes().saturating_sub(own_loaded);
-        self.create_agent_beside(model, priority, None, budget_tokens, None, others)
+        let info = self.create_agent_beside(model, priority, None, budget_tokens, None, others)?;
+        if let Some(agent) = self.table.get_mut(&info.id) {
+            agent.one_call = true;
+        }
+        Ok(info)
     }
 }

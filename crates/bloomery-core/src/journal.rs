@@ -27,6 +27,15 @@ pub enum Event {
         bound_by: String,
         budget_granted: u64,
     },
+    /// An agent of an earlier start that is back, and what its conversation
+    /// comes back from: its `image`, its `tokens`, `nothing` when it had
+    /// none, or `lost`.
+    AgentRestored {
+        id: AgentId,
+        model: String,
+        window_tokens: u32,
+        from: String,
+    },
     SchedulerDecision {
         id: AgentId,
         decision: String,

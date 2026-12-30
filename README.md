@@ -373,17 +373,19 @@ Limits after Phase 2a, all known and none hidden:
   `tasks_enabled` off, or `assay.enabled` off, to skip it. Either one
   leaves every model's mutating verbs (`patch`/`run`) refused (see
   [Codec gate](#codec-gate-phase-2b2c-p4) below).
-* **KV images are boot-scoped.** The image store's index lives in memory, so a
-  start deletes the images an earlier one left. A restart is a cold start for
-  every agent. Agent ids are never used twice: they end with the start they
-  belong to (`a1-myai21s0`), so an id kept over a restart is an
-  `unknown_agent`, not somebody else's agent. Within a boot, each image now
-  has a token log beside it (the tokens its cache holds, spilled as
-  `{id}.{digest}.toklog`): on the llama backend an image that is missing,
-  corrupt or rejected as no longer fitting is rebuilt by re-prefilling those
-  tokens instead of starting the agent cold, journaled as a `Degraded` that
-  says so. Across a restart the log does not help yet, because agents
-  themselves do not survive one.
+* **Agents outlive a restart, and even a `kill -9`.** Each agent made with
+  `POST /agents` has a file in `data_dir/agents/`, written anew after every
+  reply: its model, window and budget, and the tokens of its conversation. The
+  next start brings it back under its old id. After a clean stop (SIGTERM or
+  Ctrl-C) its conversation comes from its KV image, and otherwise its next
+  request reads the tokens again, which takes as long as a prompt of that
+  length. The same happens where an image is missing, cut short, no longer
+  fits or was written by another build of the engine. A changed model file
+  ends the conversation, and the agent's next request is told so once (`410`,
+  `agent_memory_lost`). A window that no longer fits the card gets smaller.
+  An agent nobody has used for `agent_keep_days` (30) is dropped at the next
+  start, and with 0 all agents end with the daemon. Agent ids are never used
+  twice: they end with the start they were made in (`a1-myai21s0`).
 * **A model file is read whole once, not at every start.** Its digest says
   which model an image belongs to, and is kept in
   `data_dir/model-digests.json` beside the file's size, inode and times. The
@@ -591,6 +593,9 @@ image_ram_mib = 2048               # RAM for the KV images of evicted llama.cpp
 kept_chats = 4                     # finished /v1 chats that llama.cpp keeps in
                                    # VRAM for their next turn, while nothing
                                    # else needs the room; 0 keeps none
+agent_keep_days = 30               # agents come back after a restart, unless
+                                   # nobody used them for this long; 0 ends
+                                   # every agent with the daemon
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns

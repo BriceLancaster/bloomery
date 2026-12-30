@@ -1,8 +1,8 @@
 //! Stopping on SIGTERM or Ctrl-C.
 //!
-//! A running reply is finished and sent, and Basalt gets its session slots
-//! back. Agents live in Basalt's memory only, so a stop still ends them, as
-//! it always has: what this keeps clean is the engine, not the agents.
+//! A running reply is finished and sent, every agent is saved for the next
+//! start (`pager::persist`), and Basalt gets its session slots back. A daemon
+//! killed on the way loses no agent: the next start reads its tokens.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, TryLockError};

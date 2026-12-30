@@ -70,6 +70,27 @@ fn native_basalt_origin(config: &Config) -> String {
     }
 }
 
+/// Brings back the agents of the last start. The models have to be known by
+/// now, and nobody may have been served yet.
+#[cfg(any(feature = "llama", feature = "basalt"))]
+fn keep_agents<S: bloomery_substrate::Substrate>(
+    pager: &mut bloomery_daemon::pager::Pager<S>,
+    config: &Config,
+) {
+    let dir = config.data_dir.join("agents");
+    let back = pager
+        .keep_agents(&dir, config.agent_keep_days)
+        .unwrap_or_else(|e| {
+            fail(format!(
+                "failed to read the agents in {}: {e}",
+                dir.display()
+            ))
+        });
+    if back > 0 {
+        println!("bloomery-daemon: {back} agent(s) of an earlier start are back");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = parse_config_path(&args).unwrap_or_else(|e| fail(e));
@@ -175,7 +196,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         .unwrap_or_else(|e| fail(format!("failed to initialize the llama backend: {e:?}")));
 
     let images_dir = config.data_dir.join("images");
-    let images = ImageStore::new(&images_dir)
+    let images = ImageStore::open(&images_dir)
         .unwrap_or_else(|e| fail(format!("failed to open image store: {e}")));
 
     // One-shot boot-time read: the `free_vram` closure `Pager::new` takes is
@@ -318,6 +339,8 @@ fn run_llama(config: Config, journal: Journal) -> ! {
             .set_model_defuse_user_defined(name, spec.defuse_user_defined_tokens())
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
     }
+
+    keep_agents(&mut pager, &config);
 
     // Opened before the socket binds, so no request can arrive in the gap
     // between "serving" and "provisionally admitting". `run_post` closes it.
@@ -615,7 +638,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         .unwrap_or_else(|e| fail(format!("model {name}: {e:?}")));
 
     let images_dir = config.data_dir.join("images");
-    let images = ImageStore::new(&images_dir)
+    let images = ImageStore::open(&images_dir)
         .unwrap_or_else(|e| fail(format!("failed to open image store: {e}")));
 
     let smi = |cmd: &str, args: &[&str]| {
@@ -725,6 +748,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager
         .set_kv_per_token_bytes(name, spec.kv_per_token_bytes())
         .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+    keep_agents(&mut pager, &config);
 
     if config.assay.enabled {
         pager.set_posting(true);

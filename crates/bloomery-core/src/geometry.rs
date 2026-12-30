@@ -73,7 +73,7 @@ pub fn q8_0_kv_per_token(f16_kv_per_token: u64) -> u64 {
 }
 
 /// Which term of the window law bound the final `usable_window` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BoundBy {
     /// The model's own training context length.
     TrainingCtx,
@@ -90,7 +90,7 @@ pub enum BoundBy {
 }
 
 /// The computed usable context window, along with which term bound it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Window {
     pub tokens: u32,
     pub bound_by: BoundBy,
