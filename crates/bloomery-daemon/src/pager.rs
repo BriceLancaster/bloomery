@@ -46,7 +46,7 @@ mod unmeasured_log;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bloomery_core::budget::{Budget, BudgetExhausted};
 use bloomery_core::geometry::{kv_bytes_per_token, usable_window, BoundBy, GeometryInput};
@@ -57,6 +57,7 @@ use bloomery_substrate::contract::{enforce_contract, ContractViolation, Verified
 use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, KvCacheType, ModelHandle, Substrate};
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
+use crate::digests::DigestCache;
 use crate::{config::EnvelopeLens, task::ExecBounds};
 use error::{sub, substrate_msg};
 use journal as jrnl;
@@ -264,6 +265,11 @@ pub struct Pager<S: Substrate> {
     /// Monotonic: agent ids are the pager's to keep unique, because
     /// `plan_residency`'s behavior is unspecified for duplicate ids.
     next_agent_seq: u64,
+    /// Tells this daemon's agent ids from those of any other start; see
+    /// [`Pager::set_boot_tag`].
+    boot_tag: String,
+    /// Model digests from earlier starts; see [`Pager::set_digest_cache`].
+    digests: Option<DigestCache>,
     /// When "vram unmeasured" was last said — see `pager::unmeasured_log`.
     vram_unmeasured_log: unmeasured_log::UnmeasuredLog,
     /// The same for the external-growth probe.
@@ -376,6 +382,8 @@ impl<S: Substrate> Pager<S> {
             ctx_overhead_bytes: DEFAULT_CTX_OVERHEAD_BYTES,
             n_gpu_layers: DEFAULT_N_GPU_LAYERS,
             next_agent_seq: 0,
+            boot_tag: String::new(),
+            digests: None,
             vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
             external_vram_unmeasured_log: unmeasured_log::UnmeasuredLog::default(),
             posting: false,
@@ -435,6 +443,38 @@ impl<S: Substrate> Pager<S> {
     /// under a placement decision that already read it.
     pub fn set_ctx_overhead_bytes(&mut self, bytes: u64) {
         self.ctx_overhead_bytes = bytes;
+    }
+
+    /// Bounds how much RAM the images of evicted agents may take. Past it the
+    /// oldest go to disk. Only a substrate that hands its images over in RAM
+    /// has any there (`Substrate::save_state_to`).
+    pub fn set_image_ram_bytes(&mut self, bytes: u64) {
+        self.images.set_ram_limit(bytes);
+    }
+
+    /// Ends every agent id with `started`, the time this daemon started.
+    /// Without it each start would count from `a1` again, and a client that
+    /// kept an id over a restart would reach somebody else's agent.
+    pub fn set_boot_tag(&mut self, started: SystemTime) {
+        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut rest = started
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let mut digits = Vec::new();
+        while rest > 0 {
+            digits.push(char::from(DIGITS[(rest % 36) as usize]));
+            rest /= 36;
+        }
+        self.boot_tag = std::iter::once('-')
+            .chain(digits.into_iter().rev())
+            .collect();
+    }
+
+    /// Keeps model digests in the file at `path`, so that a start does not
+    /// read a model whose file has not changed since ([`crate::digests`]).
+    pub fn set_digest_cache(&mut self, path: &Path) {
+        self.digests = Some(DigestCache::open(path));
     }
 
     pub fn set_n_gpu_layers(&mut self, n: u32) {
@@ -634,9 +674,11 @@ impl<S: Substrate> Pager<S> {
         meta: GgufMeta,
         profile: Option<Profile>,
     ) -> Result<(), PagerError> {
-        let digest = model_digest(gguf).map_err(|e| {
-            PagerError::Substrate(format!("failed to digest {}: {e}", gguf.display()))
-        })?;
+        let digest = match &mut self.digests {
+            Some(digests) => digests.digest(gguf),
+            None => model_digest(gguf),
+        }
+        .map_err(|e| PagerError::Substrate(format!("failed to digest {}: {e}", gguf.display())))?;
         let previous = match self.models.get(name) {
             None => None,
             Some(entry) => {
@@ -832,7 +874,7 @@ impl<S: Substrate> Pager<S> {
         }
 
         self.next_agent_seq += 1;
-        let id = format!("a{}", self.next_agent_seq);
+        let id = format!("a{}{}", self.next_agent_seq, self.boot_tag);
         let bound_by = bound_by_str(window.bound_by);
         jrnl::agent_created(
             &mut self.journal,

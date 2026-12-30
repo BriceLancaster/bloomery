@@ -26,6 +26,7 @@ mod chat_options;
 pub mod chat_stops;
 pub mod codec_probe;
 pub mod config;
+pub mod digests;
 pub mod drift;
 pub mod http;
 #[cfg(feature = "llama")]

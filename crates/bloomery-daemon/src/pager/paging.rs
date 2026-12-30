@@ -667,7 +667,8 @@ impl<S: Substrate> Pager<S> {
 
     /// Snapshots a resident agent's KV image into the store: straight into
     /// the NVMe tier where the substrate writes files (`save_state_to`),
-    /// whatever `spill` says, and through the RAM tier otherwise.
+    /// whatever `spill` says, and through the RAM tier otherwise. An image
+    /// stays there without `spill`, as far as the tier's limit allows.
     ///
     /// A failed save aborts rather than dropping the context anyway:
     /// losing a conversation to make room is worse than failing to make room.
@@ -720,6 +721,7 @@ impl<S: Substrate> Pager<S> {
                     PagerOpKind::EvictSave => "eviction",
                     PagerOpKind::SuspendSave => "suspend",
                     PagerOpKind::ResumeLoad => "resume",
+                    PagerOpKind::Spill => "spill",
                 };
                 jrnl::degraded(
                     &mut self.journal,
@@ -745,16 +747,46 @@ impl<S: Substrate> Pager<S> {
         self.images.put_ram(id, &digest, bytes);
         self.images.put_tokens(id, &digest, tokens);
         let mut tier = "ram";
-        if spill {
+        if spill || !self.images.fits_ram(len) {
             match self.images.spill(id) {
-                Ok(()) => tier = "nvme",
+                Ok(_) => tier = "nvme",
                 Err(e) => jrnl::degraded(
                     &mut self.journal,
                     format!("spill failed for {id}: {e}; image retained in RAM"),
                 )?,
             }
         }
-        jrnl::pager_op(&mut self.journal, id, op, len, started.elapsed(), tier)
+        jrnl::pager_op(&mut self.journal, id, op, len, started.elapsed(), tier)?;
+        self.keep_ram_limit()
+    }
+
+    /// Moves the oldest images from RAM to disk until the RAM tier is within
+    /// its limit. One that cannot be written stays in RAM, and the rest with
+    /// it: the disk that refused it would refuse them too.
+    fn keep_ram_limit(&mut self) -> Result<(), PagerError> {
+        while let Some(oldest) = self.images.oldest_over_limit() {
+            let started = Instant::now();
+            match self.images.spill(&oldest) {
+                Ok(len) => jrnl::pager_op(
+                    &mut self.journal,
+                    &oldest,
+                    PagerOpKind::Spill,
+                    len,
+                    started.elapsed(),
+                    "nvme",
+                )?,
+                Err(e) => {
+                    return jrnl::degraded(
+                        &mut self.journal,
+                        format!(
+                            "saved images are over their RAM limit: moving {oldest} to disk \
+                             failed: {e}; image retained in RAM"
+                        ),
+                    )
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Drops `id`'s context, marking it suspended only once the substrate has
