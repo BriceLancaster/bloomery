@@ -27,10 +27,11 @@ pub mod proc;
 pub mod recover;
 pub mod slots;
 pub mod swap;
+pub mod video;
 pub mod vram_gate;
 pub mod workflow;
 
-pub use config::{EngineKind, SwapConfig, SwapPolicy};
+pub use config::{EngineKind, Media, SwapConfig, SwapPolicy};
 pub use error::SwapError;
 pub use host::Host;
 pub use recover::{

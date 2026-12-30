@@ -1,0 +1,516 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "ltx-2.5-22b-distilled-transformer-nvfp4.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Model"
+    }
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+      "type": "ltxv",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Text encoder"
+    }
+  },
+  "3": {
+    "inputs": {
+      "vae_name": "ltx-2.5-video-vae-bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Video VAE"
+    }
+  },
+  "4": {
+    "inputs": {
+      "vae_name": "ltx-2.5-audio-vae-bf16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Audio VAE"
+    }
+  },
+  "5": {
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "The scene comes to life with small natural movements while the camera slowly moves closer. Quiet ambient sound."
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Prompt"
+    }
+  },
+  "6": {
+    "inputs": {
+      "image": "example.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Starting picture"
+    }
+  },
+  "7": {
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "pc game, console game, video game, cartoon, childish, ugly"
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Negative prompt"
+    }
+  },
+  "8": {
+    "inputs": {
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "frame_rate": 24
+    },
+    "class_type": "LTXVConditioning",
+    "_meta": {
+      "title": "Frame rate"
+    }
+  },
+  "9": {
+    "inputs": {
+      "input": [
+        "6",
+        0
+      ],
+      "resize_type": "scale total pixels",
+      "scale_method": "lanczos",
+      "resize_type.megapixels": 0.22
+    },
+    "class_type": "ResizeImageMaskNode",
+    "_meta": {
+      "title": "First pass size"
+    }
+  },
+  "10": {
+    "inputs": {
+      "input": [
+        "9",
+        0
+      ],
+      "resize_type": "scale to multiple",
+      "scale_method": "lanczos",
+      "resize_type.multiple": 32
+    },
+    "class_type": "ResizeImageMaskNode",
+    "_meta": {
+      "title": "Multiple of 32"
+    }
+  },
+  "11": {
+    "inputs": {
+      "image": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "Width and height"
+    }
+  },
+  "12": {
+    "inputs": {
+      "input": [
+        "6",
+        0
+      ],
+      "resize_type": "scale longer dimension",
+      "scale_method": "lanczos",
+      "resize_type.longer_size": 1536
+    },
+    "class_type": "ResizeImageMaskNode",
+    "_meta": {
+      "title": "Picture for the model"
+    }
+  },
+  "13": {
+    "inputs": {
+      "image": [
+        "12",
+        0
+      ],
+      "img_compression": 18
+    },
+    "class_type": "LTXVPreprocess",
+    "_meta": {
+      "title": "Preprocess"
+    }
+  },
+  "14": {
+    "inputs": {
+      "width": [
+        "11",
+        0
+      ],
+      "height": [
+        "11",
+        1
+      ],
+      "length": 121,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLTXVLatentVideo",
+    "_meta": {
+      "title": "Video: half size, 121 frames"
+    }
+  },
+  "15": {
+    "inputs": {
+      "audio_vae": [
+        "4",
+        0
+      ],
+      "frames_number": 121,
+      "frame_rate": 24,
+      "batch_size": 1
+    },
+    "class_type": "LTXVEmptyLatentAudio",
+    "_meta": {
+      "title": "Audio: 121 frames"
+    }
+  },
+  "16": {
+    "inputs": {
+      "vae": [
+        "3",
+        0
+      ],
+      "image": [
+        "13",
+        0
+      ],
+      "latent": [
+        "14",
+        0
+      ],
+      "strength": 0.7,
+      "bypass": false
+    },
+    "class_type": "LTXVImgToVideoInplace",
+    "_meta": {
+      "title": "Start from the picture"
+    }
+  },
+  "17": {
+    "inputs": {
+      "video_latent": [
+        "16",
+        0
+      ],
+      "audio_latent": [
+        "15",
+        0
+      ]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": {
+      "title": "Video and audio"
+    }
+  },
+  "18": {
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "8",
+        0
+      ],
+      "negative": [
+        "8",
+        1
+      ],
+      "video_cfg": 1,
+      "audio_cfg": 1
+    },
+    "class_type": "LTXVDualCFGGuider",
+    "_meta": {
+      "title": "Guider"
+    }
+  },
+  "19": {
+    "inputs": {
+      "sampler_name": "euler_ancestral"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Sampler"
+    }
+  },
+  "20": {
+    "inputs": {
+      "noise_seed": 1
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "Seed"
+    }
+  },
+  "21": {
+    "inputs": {
+      "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "First pass, 8 steps"
+    }
+  },
+  "22": {
+    "inputs": {
+      "noise": [
+        "20",
+        0
+      ],
+      "guider": [
+        "18",
+        0
+      ],
+      "sampler": [
+        "19",
+        0
+      ],
+      "sigmas": [
+        "21",
+        0
+      ],
+      "latent_image": [
+        "17",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "First pass"
+    }
+  },
+  "23": {
+    "inputs": {
+      "av_latent": [
+        "22",
+        0
+      ]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "Split"
+    }
+  },
+  "24": {
+    "inputs": {
+      "model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    },
+    "class_type": "LatentUpscaleModelLoader",
+    "_meta": {
+      "title": "Upscaler"
+    }
+  },
+  "25": {
+    "inputs": {
+      "samples": [
+        "23",
+        0
+      ],
+      "upscale_model": [
+        "24",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "LTXVLatentUpsampler",
+    "_meta": {
+      "title": "Double the size"
+    }
+  },
+  "26": {
+    "inputs": {
+      "vae": [
+        "3",
+        0
+      ],
+      "image": [
+        "13",
+        0
+      ],
+      "latent": [
+        "25",
+        0
+      ],
+      "strength": 1,
+      "bypass": false
+    },
+    "class_type": "LTXVImgToVideoInplace",
+    "_meta": {
+      "title": "Picture again, full size"
+    }
+  },
+  "27": {
+    "inputs": {
+      "video_latent": [
+        "26",
+        0
+      ],
+      "audio_latent": [
+        "23",
+        1
+      ]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": {
+      "title": "Video and audio"
+    }
+  },
+  "28": {
+    "inputs": {
+      "sigmas": "0.85, 0.7250, 0.4219, 0.0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "Second pass, 3 steps"
+    }
+  },
+  "29": {
+    "inputs": {
+      "noise_seed": 2
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "Seed, second pass"
+    }
+  },
+  "30": {
+    "inputs": {
+      "noise": [
+        "29",
+        0
+      ],
+      "guider": [
+        "18",
+        0
+      ],
+      "sampler": [
+        "19",
+        0
+      ],
+      "sigmas": [
+        "28",
+        0
+      ],
+      "latent_image": [
+        "27",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Second pass"
+    }
+  },
+  "31": {
+    "inputs": {
+      "av_latent": [
+        "30",
+        0
+      ]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "Split"
+    }
+  },
+  "32": {
+    "inputs": {
+      "samples": [
+        "31",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ],
+      "tile_size": 512,
+      "overlap": 64,
+      "temporal_size": 64,
+      "temporal_overlap": 16
+    },
+    "class_type": "VAEDecodeTiled",
+    "_meta": {
+      "title": "Decode video"
+    }
+  },
+  "33": {
+    "inputs": {
+      "samples": [
+        "31",
+        1
+      ],
+      "audio_vae": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "LTXVAudioVAEDecode",
+    "_meta": {
+      "title": "Decode audio"
+    }
+  },
+  "34": {
+    "inputs": {
+      "images": [
+        "32",
+        0
+      ],
+      "audio": [
+        "33",
+        0
+      ],
+      "fps": 24
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "24 frames a second"
+    }
+  },
+  "35": {
+    "inputs": {
+      "video": [
+        "34",
+        0
+      ],
+      "filename_prefix": "video/ltx-2.5-picture",
+      "format": "mp4",
+      "format.codec": "h264"
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save"
+    }
+  }
+}

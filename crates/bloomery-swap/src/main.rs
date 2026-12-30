@@ -22,12 +22,23 @@ fn main() {
     let mut prompts = Vec::new();
     let mut mcp = false;
     let mut recover = false;
+    let mut video = false;
+    let mut image: Option<PathBuf> = None;
     let mut watch_restore: Option<(PathBuf, u32, String)> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--mcp" => mcp = true,
             "--recover" => recover = true,
+            "--video" => video = true,
+            "--image" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("bloomery-swap: --image requires a path");
+                    std::process::exit(2);
+                };
+                image = Some(PathBuf::from(path));
+            }
             "--watch-restore" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -116,6 +127,24 @@ fn main() {
         eprintln!("bloomery-swap: at least one --prompt is required");
         std::process::exit(2);
     }
+    if image.is_some() && !video {
+        eprintln!("bloomery-swap: --image needs --video");
+        std::process::exit(2);
+    }
+    let cfg = if video {
+        // The shell's folder is known here, so a relative path is fine.
+        let image = image.map(|path| std::path::absolute(&path).unwrap_or(path));
+        match cfg.for_video(image.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("bloomery-swap: {err}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        cfg
+    };
+    let output_key = cfg.media.output_key();
 
     let abort = Arc::new(AtomicBool::new(false));
     install_abort_handler(Arc::clone(&abort));
@@ -141,7 +170,7 @@ fn main() {
             println!(
                 "{}",
                 serde_json::json!({
-                    "images": images,
+                    output_key: images,
                     "restored_basalt": outcome.restored_basalt,
                     "restored_slots": outcome.restored_slots,
                     "slot_note": outcome.slot_note,
@@ -156,7 +185,7 @@ fn main() {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "images": paths,
+                        output_key: paths,
                         "restored_basalt": false,
                         "error": "ComfyUI is still running and holding the GPU; the inference engine was not restored. Close ComfyUI and the engine will be restored."
                     })
@@ -176,13 +205,17 @@ fn main() {
 
 fn print_help() {
     println!(
-        "bloomery-swap: hand the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate images, restore the engine
+        "bloomery-swap: hand the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate images or a video, restore the engine
 
 Usage:
   bloomery-swap --prompt <text> [--prompt <text> ...]
+  bloomery-swap --video --prompt <text> [--image <picture>]
   bloomery-swap --mcp
   bloomery-swap --recover
   bloomery-swap --config <path> --prompt <text>
+
+--video uses the workflows in [video.text] and [video.picture] of swap.toml.
+With --image, the video starts from that picture.
 
 The supervisor runs outside the inference engine. The default engine is Basalt.
 Select llama.cpp or Ollama with [engine] kind in ~/.config/bloomery/swap.toml

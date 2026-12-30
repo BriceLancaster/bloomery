@@ -39,7 +39,9 @@ bloomery-swap --mcp
 ```
 
 Tool name: `generate_image`. Arguments: `prompt` (string) or `prompts`
-(array of strings).
+(array of strings). `generate_video` appears beside it when videos are set up.
+
+Videos go the same way once a workflow is set up: see [Videos](#videos).
 
 Build:
 
@@ -51,6 +53,89 @@ cargo build -p bloomery-daemon --release
 A daemon built without `--features llama` can still serve the Basalt
 passthrough. That is the right build for this 16 GB card: it does not load a
 second model beside Basalt.
+
+## Videos
+
+`--video` runs another workflow in the same swap. The video starts from the
+prompt alone, or from a picture:
+
+```bash
+bloomery-swap --video --prompt "a red fox trots through fresh snow"
+bloomery-swap --video --prompt "it looks up at the camera" --image ~/fox.png
+```
+
+```json
+{"videos":["/home/brice/AI/ComfyUI/output/video/ltx-2.5-text_00001_.mp4"],"restored_basalt":true}
+```
+
+Set up one workflow or both in `swap.toml`. Without them there is no video tool,
+and pictures work the same either way.
+
+```toml
+[video]
+# generate_wait_secs = 600               # default: the same as for a picture
+# comfy_args = ["--reserve-vram", "1"]   # for the ComfyUI that a video starts
+
+[video.text]
+workflow = "/home/brice/.local/share/bloomery/workflows/ltx-2.5-text.json"
+prompt_node_id = 5
+
+[video.picture]
+workflow = "/home/brice/.local/share/bloomery/workflows/ltx-2.5-picture.json"
+prompt_node_id = 5
+image_node_id = 6
+```
+
+The files are in `crates/bloomery-swap/workflows`:
+
+| file | makes | needs |
+|---|---|---|
+| `ltx-2.5-text.json` | about 5 s at 1280x704, 24 fps, with sound | LTX-2.5 distilled |
+| `ltx-2.5-picture.json` | the same from a picture, in the picture's shape | LTX-2.5 distilled |
+| `wan-2.1-1.3b-text.json` | 2 s at 832x480, no sound; a quick test of the swap | Wan 2.1 1.3B |
+
+They use only nodes that come with ComfyUI (0.50.0). LTX-2.5 has a licence of its
+own (<https://huggingface.co/Lightricks/LTX-2.5>). It has to be accepted before the
+download, and it asks you to say that a video was made by a model.
+
+Any other workflow works too. Save it in ComfyUI with **Export (API)**, because the
+swap can't read the subgraphs in a normal save. `prompt_node_id` is the node with
+the prompt, in its `text` or `prompt` input. `image_node_id` is the `LoadImage`
+node. The video may be saved by ComfyUI's SaveVideo or by VideoHelperSuite.
+
+To load a GGUF model, change node 1 of a workflow. This needs the ComfyUI-GGUF
+nodes:
+
+```json
+"1": { "class_type": "UnetLoaderGGUF", "inputs": { "unet_name": "<file>.gguf" } }
+```
+
+What differs from a picture:
+
+* The request is checked before the engine stops: the workflow, its nodes, and
+  that the picture is a PNG, JPEG or WebP file.
+* Each video gets a new seed. The mp4 holds its workflow with that seed, so
+  dropping the file into ComfyUI repeats it.
+* The starting picture is copied into ComfyUI's `input` folder and removed again
+  afterwards.
+* A video that takes longer than `generate_wait_secs` is stopped in ComfyUI, and
+  the engine comes back.
+
+A video takes minutes, and two limits cover the whole swap. Chats that wait in the
+daemon get a `502` after its `hold_secs` (900). An agent's own limit for one tool
+call may be shorter: in Hermes it is 300 s, so raise it for this server:
+
+```yaml
+mcp_servers:
+  bloomery_swap:
+    command: /home/brice/.local/share/bloomery/bin/bloomery-swap
+    args:
+      - --mcp
+    timeout: 900
+```
+
+The MCP tool is `generate_video`, with `prompt` and, for a video from a picture,
+`image` (its full path). It makes one video per call.
 
 ## Configuration
 
@@ -233,7 +318,7 @@ can stop it. Ollama restore loads the model again and leaves `ollama serve`
 running.
 
 A cancel during ComfyUI generation, including an MCP
-`notifications/cancelled` for `generate_image`, interrupts the in-flight
+`notifications/cancelled` for the call, interrupts the in-flight
 prompt and then restores the engine if the swap owes a restore.
 
 `bloomery-swap` does not stop a ComfyUI process it did not start. If that
