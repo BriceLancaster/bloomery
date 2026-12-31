@@ -133,9 +133,10 @@ with 25 frames. What left the picture more than 2 s ago is forgotten, and may lo
 different when it comes back.
 
 ComfyUI joins the two parts. The pictures of a video from these workflows are copied,
-not encoded again. The sound is encoded again each time. A video from elsewhere is
-encoded again to match, and its new part is made at about 1280x704 and scaled to its
-size.
+not encoded again. For that the new part needs exactly the old frame rate, and a joined
+file reads as 24.0008, so node 57 rounds it. The sound is encoded again each time. A
+video from elsewhere is encoded again to match, and its new part is made at about
+1280x704 and scaled to its size.
 
 Refused before the engine stops: a file that is no MP4, has fewer than 49 frames, has
 no sound, or is stored on its side, as phones do.
