@@ -184,6 +184,7 @@ fn terminal_status_str(status: &TaskStatus) -> &'static str {
         TaskStatus::StepsExhausted => "StepsExhausted",
         TaskStatus::WindowExhausted => "WindowExhausted",
         TaskStatus::Error => "Error",
+        TaskStatus::Cancelled => "Cancelled",
     }
 }
 

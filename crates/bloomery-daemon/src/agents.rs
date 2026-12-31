@@ -76,6 +76,9 @@ pub struct Agent {
     /// while nothing else needs the room (`pager::reuse`). Nobody else may
     /// use it.
     pub kept_chat: bool,
+    /// The task that is using it, for as long as that task keeps its id
+    /// alive (`Pager::put_on_task`).
+    pub on_task: std::sync::Weak<String>,
     /// Made for one `/v1` request, so it does not outlive the daemon
     /// (`pager::persist`).
     pub one_call: bool,

@@ -7,7 +7,7 @@
 //! for the pager, and [`lock_when_clear`] looks again once the pager's lock
 //! is held, because a swap may have started while the request queued.
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{StopFlag, Substrate};
 use serde::Deserialize;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -75,9 +75,18 @@ impl SwapGateConfig {
     /// Wait until the swap lock is free and Basalt is reachable again. A
     /// Basalt whose engine died, or that is unloaded, is woken first.
     pub fn wait_until_ready(&self) -> Result<(), String> {
+        self.wait_until_ready_or(&StopFlag::new())
+    }
+
+    /// [`Self::wait_until_ready`] for whoever may stop wanting it: gives up
+    /// once `unwanted` is set.
+    fn wait_until_ready_or(&self, unwanted: &StopFlag) -> Result<(), String> {
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
         loop {
+            if unwanted.is_stopped() {
+                return Err("nobody waits for the GPU any more".to_string());
+            }
             let swapping = swap_lock_held(&self.lock_path);
             let restoring = bloomery_swap::restore_pending(&self.lock_path);
             if !swapping && self.engine_ready() {
@@ -158,6 +167,14 @@ impl LockFault {
 pub(crate) fn lock_when_clear<S: Substrate>(
     pager: &Mutex<Pager<S>>,
 ) -> Result<MutexGuard<'_, Pager<S>>, LockFault> {
+    lock_when_clear_or(pager, &StopFlag::new())
+}
+
+/// [`lock_when_clear`] that no longer waits for a swap once `unwanted` is set.
+pub(crate) fn lock_when_clear_or<'a, S: Substrate>(
+    pager: &'a Mutex<Pager<S>>,
+    unwanted: &StopFlag,
+) -> Result<MutexGuard<'a, Pager<S>>, LockFault> {
     loop {
         let guard = pager.lock().map_err(|_| LockFault::Poisoned)?;
         let gate = match guard.swap_gate() {
@@ -165,7 +182,7 @@ pub(crate) fn lock_when_clear<S: Substrate>(
             _ => return Ok(guard),
         };
         drop(guard);
-        gate.wait_until_ready()
+        gate.wait_until_ready_or(unwanted)
             .map_err(|message| LockFault::Unavailable {
                 message,
                 code: gate.unavailable_code(),

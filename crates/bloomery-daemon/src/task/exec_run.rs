@@ -74,6 +74,7 @@ use crate::task::exec::{describe, failed};
 use crate::task::run_capture::{new_sink, spawn_drain_thread, take_captured};
 use crate::task::{ExecBounds, Observation};
 use bloomery_core::grant::Grant;
+use bloomery_substrate::StopFlag;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -117,6 +118,8 @@ enum RunFailure {
     /// fail-closed (group killed, direct child reaped best-effort) rather
     /// than left running.
     WaitFailed(std::io::Error),
+    /// The task was cancelled; the group was killed as on a timeout.
+    Cancelled,
 }
 
 /// Sends `SIGKILL` to every process in the group led by `pgid` — not just
@@ -211,6 +214,18 @@ fn join_or_detach(handle: JoinHandle<()>, deadline: Instant) {
 /// entirely outside it; Task 4 decides whether/when a `run` action holds
 /// or releases the pager while this executes.
 pub fn exec_run(grant: &Grant, cwd: &Path, argv: &[String], bounds: &ExecBounds) -> Observation {
+    exec_run_until(grant, cwd, argv, bounds, &StopFlag::new())
+}
+
+/// [`exec_run`] for a task that can be cancelled: once `cancelled` is set,
+/// the command and everything it started are killed, and the step failed.
+pub(crate) fn exec_run_until(
+    grant: &Grant,
+    cwd: &Path,
+    argv: &[String],
+    bounds: &ExecBounds,
+    cancelled: &StopFlag,
+) -> Observation {
     if let Err(v) = grant.check_command(argv) {
         return failed(format!("grant violation: {}", describe(&v)));
     }
@@ -261,6 +276,11 @@ pub fn exec_run(grant: &Grant, cwd: &Path, argv: &[String], bounds: &ExecBounds)
                 let _ = child.wait();
                 break Err(RunFailure::TimedOut);
             }
+            Ok(None) if cancelled.is_stopped() => {
+                kill_process_group(pgid);
+                let _ = child.wait();
+                break Err(RunFailure::Cancelled);
+            }
             Ok(None) => std::thread::sleep(RUN_POLL_INTERVAL),
             Err(e) => {
                 kill_process_group(pgid);
@@ -308,6 +328,12 @@ pub fn exec_run(grant: &Grant, cwd: &Path, argv: &[String], bounds: &ExecBounds)
         Err(RunFailure::TimedOut) => Observation {
             outcome: format!("ran {program} timed out"),
             content: format!("timed out after {run_timeout_secs}s\n{output}"),
+            failed: true,
+            touched: None,
+        },
+        Err(RunFailure::Cancelled) => Observation {
+            outcome: format!("ran {program} until the task was cancelled"),
+            content: format!("cancelled\n{output}"),
             failed: true,
             touched: None,
         },

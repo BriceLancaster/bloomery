@@ -1,6 +1,7 @@
 //! Stopping on SIGTERM or Ctrl-C.
 //!
-//! A running reply is finished and sent, every agent is saved for the next
+//! A running reply is finished and sent, a task is cancelled (nobody could
+//! ask for its result any more), every agent is saved for the next
 //! start (`pager::persist`), and Basalt gets its session slots back. A daemon
 //! killed on the way loses no agent: the next start reads its tokens.
 
@@ -48,11 +49,11 @@ pub fn run_until_stopped<S: Substrate>(handle: ServerHandle, pager: &Mutex<Pager
     std::process::exit(0)
 }
 
-/// Finishes the requests already taken and closes the substrate, by
+/// Finishes the requests already taken, ends the tasks and closes the substrate, by
 /// `deadline`. Says whether both were done.
 ///
-/// A task holds the pager with no request open, so the lock is waited for
-/// on its own.
+/// The start-up checks hold the pager with no request open, so the lock is
+/// waited for on its own.
 pub fn stop<S: Substrate>(
     handle: &ServerHandle,
     pager: &Mutex<Pager<S>>,
