@@ -89,12 +89,39 @@ pub fn set_source(
         });
     // A link would mean that another node picks the file.
     match input {
-        Some(value) if !value.is_array() => {
-            *value = json!(name);
+        Some(value) if !value.is_array() => *value = json!(name),
+        _ => {
+            return Err(SwapError::Workflow(format!(
+                "{noun} node {node_id} not found, or loads no {noun}"
+            )))
+        }
+    }
+    if kind == SourceKind::Video {
+        // The whole sound comes from the same file: `LoadVideo` would have to
+        // unpack every picture for it.
+        for node in api.as_object_mut().into_iter().flat_map(|n| n.values_mut()) {
+            if node["class_type"] == "LoadAudio" {
+                node["inputs"]["audio"] = json!(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Set the number that node `node_id` holds in `input`.
+pub fn set_number(
+    api: &mut Value,
+    node_id: u32,
+    input: &str,
+    number: i64,
+) -> Result<(), SwapError> {
+    match api.pointer_mut(&format!("/{node_id}/inputs/{input}")) {
+        Some(value) if value.is_number() => {
+            *value = json!(number);
             Ok(())
         }
         _ => Err(SwapError::Workflow(format!(
-            "{noun} node {node_id} not found, or loads no {noun}"
+            "node {node_id} not found, or holds no number as its {input}"
         ))),
     }
 }

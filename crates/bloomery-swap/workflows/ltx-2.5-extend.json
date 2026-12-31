@@ -66,11 +66,11 @@
         "2",
         0
       ],
-      "text": "pc game, console game, video game, cartoon, childish, ugly"
+      "text": "silent or muted audio, distorted voice, robotic voice, echo, off-sync audio"
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "Negative prompt"
+      "title": "Negative prompt: only for the sound, in the first pass"
     }
   },
   "8": {
@@ -380,8 +380,8 @@
   "27": {
     "inputs": {
       "audio": [
-        "10",
-        1
+        "67",
+        0
       ],
       "start_index": [
         "26",
@@ -518,7 +518,7 @@
     },
     "class_type": "LTXVDualCFGGuider",
     "_meta": {
-      "title": "Guider"
+      "title": "Guider, second pass"
     }
   },
   "36": {
@@ -555,7 +555,7 @@
         0
       ],
       "guider": [
-        "35",
+        "62",
         0
       ],
       "sampler": [
@@ -646,13 +646,13 @@
         0
       ],
       "audio_latent": [
-        "40",
-        1
+        "63",
+        0
       ]
     },
     "class_type": "LTXVConcatAVLatent",
     "_meta": {
-      "title": "Video and audio, its old part still pinned"
+      "title": "Video and audio"
     }
   },
   "45": {
@@ -755,18 +755,18 @@
         "49",
         0
       ],
-      "batch_index": 49,
-      "length": 120
+      "batch_index": 48,
+      "length": 121
     },
     "class_type": "ImageFromBatch",
     "_meta": {
-      "title": "The 120 new frames"
+      "title": "The last old frame as the model gives it back, and the 120 new ones"
     }
   },
   "52": {
     "inputs": {
       "input": [
-        "51",
+        "76",
         0
       ],
       "resize_type": "match size",
@@ -805,10 +805,6 @@
         "52",
         0
       ],
-      "audio": [
-        "53",
-        0
-      ],
       "fps": [
         "57",
         0
@@ -829,7 +825,11 @@
         "54",
         0
       ],
-      "codec": "auto"
+      "codec": "auto",
+      "complete_audio": [
+        "74",
+        0
+      ]
     },
     "class_type": "ConcatenateVideo",
     "_meta": {
@@ -862,6 +862,220 @@
     "class_type": "ComfyMathExpression",
     "_meta": {
       "title": "Frames a second, exact: a joined video reads as 24.0008, and its old part would be encoded again"
+    }
+  },
+  "62": {
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "8",
+        0
+      ],
+      "negative": [
+        "8",
+        1
+      ],
+      "video_cfg": 1,
+      "audio_cfg": 3
+    },
+    "class_type": "LTXVDualCFGGuider",
+    "_meta": {
+      "title": "Guider, first pass: the sound follows the prompt more closely"
+    }
+  },
+  "63": {
+    "inputs": {
+      "latent": [
+        "40",
+        1
+      ]
+    },
+    "class_type": "LTXVFreezeLatent",
+    "_meta": {
+      "title": "Keep the first pass' sound"
+    }
+  },
+  "64": {
+    "inputs": {
+      "value": 10000000
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Frames of the old video: the swap fills it in"
+    }
+  },
+  "65": {
+    "inputs": {
+      "expression": "a / b",
+      "values.a": [
+        "64",
+        0
+      ],
+      "values.b": [
+        "57",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Its length in seconds"
+    }
+  },
+  "66": {
+    "inputs": {
+      "audio": "example.mp4"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "Sound of the old video: the swap fills in the same file"
+    }
+  },
+  "67": {
+    "inputs": {
+      "audio": [
+        "66",
+        0
+      ],
+      "start_index": 0,
+      "duration": [
+        "65",
+        0
+      ]
+    },
+    "class_type": "TrimAudioDuration",
+    "_meta": {
+      "title": "Without the silence that AAC adds after the last picture"
+    }
+  },
+  "68": {
+    "inputs": {
+      "audio": [
+        "53",
+        0
+      ],
+      "volume": 0
+    },
+    "class_type": "AudioAdjustVolume",
+    "_meta": {
+      "title": "Volume of the new sound in dB: the swap fills it in"
+    }
+  },
+  "69": {
+    "inputs": {
+      "audio": [
+        "67",
+        0
+      ],
+      "start_index": -4,
+      "duration": 4
+    },
+    "class_type": "TrimAudioDuration",
+    "_meta": {
+      "title": "The end of the old sound"
+    }
+  },
+  "70": {
+    "inputs": {
+      "audio": [
+        "69",
+        0
+      ],
+      "volume": -12
+    },
+    "class_type": "AudioAdjustVolume",
+    "_meta": {
+      "title": "Quieter, so that peaks over full scale can be saved"
+    }
+  },
+  "71": {
+    "inputs": {
+      "audio": [
+        "53",
+        0
+      ],
+      "volume": -12
+    },
+    "class_type": "AudioAdjustVolume",
+    "_meta": {
+      "title": "The same for the new sound"
+    }
+  },
+  "72": {
+    "inputs": {
+      "audio": [
+        "70",
+        0
+      ]
+    },
+    "class_type": "PreviewAudio",
+    "_meta": {
+      "title": "Old sound, for the swap to measure"
+    }
+  },
+  "73": {
+    "inputs": {
+      "audio": [
+        "71",
+        0
+      ]
+    },
+    "class_type": "PreviewAudio",
+    "_meta": {
+      "title": "New sound, for the swap to measure"
+    }
+  },
+  "74": {
+    "inputs": {
+      "audio1": [
+        "67",
+        0
+      ],
+      "audio2": [
+        "68",
+        0
+      ],
+      "direction": "after"
+    },
+    "class_type": "AudioConcat",
+    "_meta": {
+      "title": "Old sound, then the new one, without a gap"
+    }
+  },
+  "75": {
+    "inputs": {
+      "image_target": [
+        "51",
+        0
+      ],
+      "image_ref": [
+        "12",
+        0
+      ],
+      "method": "reinhard_lab",
+      "source_stats": "target_frame",
+      "source_stats.target_index": 0,
+      "strength": 1
+    },
+    "class_type": "ColorTransfer",
+    "_meta": {
+      "title": "Undo the color change that the last old frame shows"
+    }
+  },
+  "76": {
+    "inputs": {
+      "image": [
+        "75",
+        0
+      ],
+      "batch_index": 1,
+      "length": 120
+    },
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "The 120 new frames"
     }
   }
 }

@@ -21,6 +21,7 @@ pub mod http;
 pub mod journal;
 pub mod live;
 pub mod lock;
+mod loudness;
 pub mod mcp;
 mod mp4;
 pub mod ollama;

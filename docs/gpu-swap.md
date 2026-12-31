@@ -90,6 +90,12 @@ image_node_id = 6
 workflow = "/home/brice/.local/share/bloomery/workflows/ltx-2.5-extend.json"
 prompt_node_id = 5
 video_node_id = 6
+
+[video.extend.sound]          # makes the new part as loud as the old one
+frames_node_id = 64
+old_node_id = 72
+new_node_id = 73
+volume_node_id = 68
 ```
 
 The files are in `crates/bloomery-swap/workflows`:
@@ -134,16 +140,29 @@ different when it comes back.
 
 ComfyUI joins the two parts. The pictures of a video from these workflows are copied,
 not encoded again. For that the new part needs exactly the old frame rate, and a joined
-file reads as 24.0008, so node 57 rounds it. The sound is encoded again each time. A
-video from elsewhere is encoded again to match, and its new part is made at about
-1280x704 and scaled to its size.
+file reads as 24.0008, so node 57 rounds it. A video from elsewhere is encoded again to
+match, and its new part is made at about 1280x704 and scaled to its size. The model
+gives its pictures back a little paler; nodes 75 and 76 undo that by the last old frame.
+
+The sound is encoded again as a whole each time. Three things shape it:
+
+* In the first pass it follows the prompt more closely (`audio_cfg` in node 62; 1 turns
+  that off), and the second pass keeps it.
+* The model may make the new part much louder or quieter than the old one. With the
+  `[video.extend.sound]` table the swap first runs the workflow only up to the sound and
+  measures two previews. Then it lets it finish with the volume that makes the new part
+  as loud as the last 4 s of the old one: at most 6 dB up or 12 dB down, and never over
+  full scale. ComfyUI keeps what it has made, so nothing is made twice. Without the
+  table the new part keeps its own loudness.
+* The swap tells the workflow how many frames the old video has. AAC sound runs on a
+  little after the last picture, and that silence would be a gap in the next round.
 
 Refused before the engine stops: a file that is no MP4, has fewer than 49 frames, has
 no sound, or is stored on its side, as phones do.
 
-To hand over fewer frames, change `49` in nodes 11, 24 and 51 of
-`ltx-2.5-extend.json`, and `length` in node 20 (old and new frames together). Both
-numbers must be a multiple of 8, plus 1.
+To hand over fewer frames, change `49` in nodes 11 and 24 of `ltx-2.5-extend.json`, `48`
+(one less) in node 51, and `length` in node 20 (old and new frames together). The old
+frames and all frames must each be a multiple of 8, plus 1.
 
 ### What differs from a picture
 

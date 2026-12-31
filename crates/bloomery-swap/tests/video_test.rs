@@ -1,6 +1,6 @@
 //! `--video` and the MCP tool `generate_video`, against a fake ComfyUI.
 
-use bloomery_swap::config::{Media, SwapConfig, VideoConfig, VideoWorkflow};
+use bloomery_swap::config::{Media, SoundNodes, SwapConfig, VideoConfig, VideoWorkflow};
 use bloomery_swap::{comfy, SwapError};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -120,16 +120,19 @@ impl Comfy {
                     workflow: text,
                     prompt_node_id: 1,
                     source_node_id: None,
+                    sound: None,
                 }),
                 picture: Some(VideoWorkflow {
                     workflow: picture,
                     prompt_node_id: 1,
                     source_node_id: Some(2),
+                    sound: None,
                 }),
                 extend: Some(VideoWorkflow {
                     workflow: self.dir.join("extend.json"),
                     prompt_node_id: 1,
                     source_node_id: Some(2),
+                    sound: None,
                 }),
                 ..VideoConfig::default()
             },
@@ -568,12 +571,15 @@ fn the_shipped_workflows_fit_the_documented_settings() {
             workflow: folder.join(name),
             prompt_node_id: 5,
             source_node_id,
+            sound: None,
         })
     };
     let mut cfg = comfy.config();
     cfg.video.picture = workflow("ltx-2.5-picture.json", Some(6));
     cfg.for_video(Some(&comfy.picture())).unwrap();
     cfg.video.extend = workflow("ltx-2.5-extend.json", Some(6));
+    cfg.for_longer_video(&comfy.video(&mp4(49, true))).unwrap();
+    cfg.video.extend.as_mut().unwrap().sound = Some(SOUND);
     cfg.for_longer_video(&comfy.video(&mp4(49, true))).unwrap();
     for name in ["ltx-2.5-text.json", "wan-2.1-1.3b-text.json"] {
         cfg.video.text = workflow(name, None);
@@ -589,9 +595,12 @@ fn the_extend_workflow_agrees_with_itself_on_its_frames() {
     let api: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     let input = |node: &str, name: &str| api[node]["inputs"][name].clone();
     let old = input("11", "length").as_i64().unwrap();
-    let new = input("51", "length").as_i64().unwrap();
+    let new = input("76", "length").as_i64().unwrap();
     assert_eq!(input("11", "batch_index"), -old);
-    assert_eq!(input("51", "batch_index"), old);
+    // One old frame more, which shows how far the colors moved.
+    assert_eq!(input("51", "batch_index"), old - 1);
+    assert_eq!(input("51", "length"), new + 1);
+    assert_eq!(input("76", "batch_index"), 1);
     assert_eq!(input("24", "expression"), format!("{old} / a"));
     assert_eq!(input("20", "length"), old + new);
     assert_eq!((old % 8, (old + new) % 8), (1, 1), "the model's frame grid");
@@ -619,6 +628,130 @@ fn the_extend_workflow_makes_the_new_part_at_the_exact_frame_rate() {
     assert_eq!(users(serde_json::json!(["10", 2])), ["57 values.a"]);
     assert_eq!(
         users(serde_json::json!(["57", 0])),
-        ["21 frame_rate", "24 values.a", "54 fps", "8 frame_rate"]
+        [
+            "21 frame_rate",
+            "24 values.a",
+            "54 fps",
+            "65 values.b",
+            "8 frame_rate"
+        ]
     );
+}
+
+/// The joined video gets one sound, made of the old and the new one. The sound of
+/// a new part on its own would start with 21 ms of silence.
+#[test]
+fn the_extend_workflow_joins_the_sound_before_it_is_encoded() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/ltx-2.5-extend.json");
+    let api: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let input = |node: u32, name: &str| api[node.to_string()]["inputs"][name].clone();
+    let link = |node: u32| json!([node.to_string(), 0]);
+    assert_eq!(input(55, "complete_audio"), link(74));
+    assert!(input(54, "audio").is_null());
+    assert_eq!(
+        (input(74, "audio1"), input(74, "audio2")),
+        (link(67), link(68))
+    );
+    // Both parts are measured before the volume changes, and equally quiet.
+    let measured = [(SOUND.old_node_id, 69), (SOUND.new_node_id, 53)];
+    for (preview, sound) in measured {
+        let quiet = input(preview, "audio")[0]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(input(quiet, "audio"), link(sound));
+        assert_eq!(input(quiet, "volume"), -12);
+    }
+    assert_eq!(input(SOUND.volume_node_id, "audio"), link(53));
+    // Without the swap's settings, nothing is cut off and nothing gets louder.
+    assert_eq!(input(SOUND.volume_node_id, "volume"), 0);
+    assert!(input(SOUND.frames_node_id, "value").as_i64().unwrap() > 1_000_000);
+}
+
+/// The nodes of `ltx-2.5-extend.json`, as documented.
+const SOUND: SoundNodes = SoundNodes {
+    frames_node_id: 64,
+    old_node_id: 72,
+    new_node_id: 73,
+    volume_node_id: 68,
+};
+
+/// A FLAC file of four equal samples.
+fn flac(sample: i16) -> Vec<u8> {
+    let mut info = [0u8; 34];
+    // 44100 Hz, one channel, 16 bits.
+    info[10..14].copy_from_slice(&[0x0a, 0xc4, 0x40, 0xf0]);
+    let head = [0xff, 0xf8, 0x60, 0x08, 0x00, 0x03, 0x00];
+    let [high, low] = sample.to_be_bytes();
+    let body = [0x00, high, low, 0, 0];
+    [&b"fLaC\x80\x00\x00\x22"[..], &info, &head, &body].concat()
+}
+
+/// Makes a video longer with sound that has to be measured, and returns what
+/// ComfyUI was asked for.
+fn longer_with_sound(tag: &str, old: &[u8], new: &[u8]) -> Vec<Value> {
+    let mut entry = saved_video();
+    for node in [SOUND.old_node_id, SOUND.new_node_id] {
+        entry["outputs"][node.to_string()] = json!({
+            "audio": [{ "filename": format!("{node}.flac"), "subfolder": "", "type": "temp" }]
+        });
+    }
+    let comfy = Comfy::start(tag, entry);
+    let temp = comfy.dir.join("temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("72.flac"), old).unwrap();
+    std::fs::write(temp.join("73.flac"), new).unwrap();
+    let workflow = comfy.dir.join("sound.json");
+    let api = json!({
+        "1": { "class_type": "CLIPTextEncode", "inputs": { "text": "old" } },
+        "2": { "class_type": "LoadVideo", "inputs": { "file": "example.mp4" } },
+        "3": { "class_type": "RandomNoise", "inputs": { "noise_seed": 42 } },
+        "64": { "class_type": "PrimitiveInt", "inputs": { "value": 10000000 } },
+        "66": { "class_type": "LoadAudio", "inputs": { "audio": "example.mp4" } },
+        "68": { "class_type": "AudioAdjustVolume", "inputs": { "volume": 0 } }
+    });
+    std::fs::write(&workflow, api.to_string()).unwrap();
+    let mut cfg = comfy.config();
+    cfg.video.extend = Some(VideoWorkflow {
+        workflow,
+        prompt_node_id: 1,
+        source_node_id: Some(2),
+        sound: Some(SOUND),
+    });
+    let video = comfy.video(&mp4(241, true));
+    let made = generate(&cfg.for_longer_video(&video).unwrap()).unwrap();
+    assert_eq!(made, comfy.dir.join("output/video/clip_00001_.mp4"));
+    let seen = comfy.seen.lock().unwrap();
+    let sent = seen.requests.iter().filter(|(path, _)| path == "/prompt");
+    sent.map(|(_, body)| body.clone()).collect()
+}
+
+#[test]
+fn the_new_sound_is_measured_first_and_then_gets_its_volume() {
+    // 6 dB apart.
+    let sent = longer_with_sound("sound", &flac(0x0400), &flac(0x0800));
+    let [first, second] = &sent[..] else {
+        panic!("{} prompts", sent.len());
+    };
+    assert_eq!(first["partial_execution_targets"], json!(["72", "73"]));
+    assert!(second.get("partial_execution_targets").is_none());
+    let (first, second) = (&first["prompt"], &second["prompt"]);
+    assert_eq!(second["64"]["inputs"]["value"], 241);
+    let file = &second["2"]["inputs"]["file"];
+    assert!(file.as_str().unwrap().starts_with("bloomery-swap/start-"));
+    assert_eq!(&second["66"]["inputs"]["audio"], file);
+    assert_eq!(first["68"]["inputs"]["volume"], 0);
+    assert_eq!(second["68"]["inputs"]["volume"], -6);
+    // Anything else that differs would make ComfyUI start over.
+    let mut same = second.clone();
+    same["68"]["inputs"]["volume"] = json!(0);
+    assert_eq!(first, &same);
+}
+
+#[test]
+fn sound_that_cannot_be_measured_keeps_its_volume() {
+    let sent = longer_with_sound("no-sound", &flac(0x0400), b"no FLAC");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["prompt"]["68"]["inputs"]["volume"], 0);
 }

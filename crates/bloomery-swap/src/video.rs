@@ -5,7 +5,7 @@
 use crate::config::{Media, SourceFile, SourceKind, SwapConfig, VideoWorkflow};
 use crate::error::SwapError;
 use crate::mp4::{self, Mp4};
-use crate::workflow::{prepare_api_prompt, set_source};
+use crate::workflow::{prepare_api_prompt, set_number, set_source};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,12 +64,14 @@ impl SwapConfig {
             cfg.generate_wait_secs = secs;
         }
         if let (Some((path, kind)), Some(node_id)) = (source, workflow.source_node_id) {
-            check_source(path, kind)?;
+            let frames = check_source(path, kind)?;
             cfg.source = Some(SourceFile {
                 path: path.to_path_buf(),
                 kind,
                 node_id,
+                frames,
             });
+            cfg.sound = workflow.sound;
         }
         cfg.check_workflow()?;
         Ok(cfg)
@@ -79,6 +81,10 @@ impl SwapConfig {
         let mut api = prepare_api_prompt(&self.read_workflow()?, "", self.prompt_node_id)?;
         if let Some(source) = &self.source {
             set_source(&mut api, source.kind, "", source.node_id)?;
+        }
+        if let Some(sound) = &self.sound {
+            set_number(&mut api, sound.frames_node_id, "value", 0)?;
+            set_number(&mut api, sound.volume_node_id, "volume", 0)?;
         }
         Ok(())
     }
@@ -94,7 +100,8 @@ impl SwapConfig {
 }
 
 /// A picture or video that the workflow can start from, by what is in it.
-fn check_source(path: &Path, kind: SourceKind) -> Result<(), SwapError> {
+/// Returns how many frames a video has.
+fn check_source(path: &Path, kind: SourceKind) -> Result<u64, SwapError> {
     let noun = match kind {
         SourceKind::Picture => "picture",
         SourceKind::Video => "video",
@@ -115,11 +122,15 @@ fn check_source(path: &Path, kind: SourceKind) -> Result<(), SwapError> {
                 .read_to_end(&mut head)
                 .map_err(|e| fail(e.to_string()))?;
             match picture_extension(&head) {
-                Some(_) => Ok(()),
+                Some(_) => Ok(0),
                 None => Err(fail("not a PNG, JPEG or WebP file".into())),
             }
         }
-        SourceKind::Video => check_video(&mp4::read(&mut file).map_err(fail)?).map_err(fail),
+        SourceKind::Video => {
+            let video = mp4::read(&mut file).map_err(fail)?;
+            check_video(&video).map_err(fail)?;
+            Ok(video.frames)
+        }
     }
 }
 
