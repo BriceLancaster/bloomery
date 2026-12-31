@@ -244,6 +244,10 @@ pub enum ModelSpec {
         /// message must not forge, such as tool-call markers.
         #[serde(default)]
         defuse_user_defined_tokens: bool,
+        /// Keeps this model loaded once it is, though another one needs the
+        /// room (`unload_idle_models`).
+        #[serde(default)]
+        pinned: bool,
     },
 }
 
@@ -288,6 +292,15 @@ impl ModelSpec {
                 defuse_user_defined_tokens,
                 ..
             } => *defuse_user_defined_tokens,
+        }
+    }
+
+    /// Whether it stays loaded though another model needs the room
+    /// (`pinned`). The bare-path shape is `false`.
+    pub fn pinned(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Tuned { pinned, .. } => *pinned,
         }
     }
 
@@ -545,6 +558,10 @@ fn default_agent_keep_days() -> u64 {
     30
 }
 
+fn default_unload_idle_models() -> bool {
+    true
+}
+
 fn default_priority() -> u8 {
     100
 }
@@ -717,6 +734,10 @@ pub struct Config {
     /// ends every agent with the daemon, and writes none of them down.
     #[serde(default = "default_agent_keep_days")]
     pub agent_keep_days: u64,
+    /// Whether a llama.cpp model that nobody is using is unloaded when
+    /// another one needs its room. `pinned` spares a single model.
+    #[serde(default = "default_unload_idle_models")]
+    pub unload_idle_models: bool,
     #[serde(default = "default_priority")]
     pub default_priority: u8,
     #[serde(default = "default_budget_tokens")]

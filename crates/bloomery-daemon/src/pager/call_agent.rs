@@ -4,14 +4,15 @@
 //! sized to the card as it is now. A created agent keeps its window for
 //! life, so that one still ignores other models (CARRIED-DEBT.md, item 7).
 
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{ChatTurn, Substrate};
 
 use super::{AgentInfo, Pager, PagerError};
 
 impl<S: Substrate> Pager<S> {
-    /// Creates an agent for a single call, with a window that leaves other
-    /// loaded models their weights: placement never evicts weights, so a
-    /// window that counts on their room can only be refused.
+    /// Creates an agent for a single call, a chat of `turns` that asks for up
+    /// to `max_tokens` more, with a window that leaves other loaded models
+    /// their weights ([`Self::weights_to_leave`]): a window that counts on
+    /// room that placement cannot make can only be refused.
     ///
     /// Resident agents are not subtracted, because placement may evict them.
     ///
@@ -23,13 +24,10 @@ impl<S: Substrate> Pager<S> {
         model: &str,
         priority: u8,
         budget_tokens: u64,
+        turns: &[ChatTurn<'_>],
+        max_tokens: u32,
     ) -> Result<AgentInfo, PagerError> {
-        let own_loaded = self
-            .models
-            .get(model)
-            .filter(|m| m.handle.is_some())
-            .map_or(0, |m| m.effective_weights_bytes());
-        let others = self.loaded_weights_bytes().saturating_sub(own_loaded);
+        let others = self.weights_to_leave(model, priority, turns, max_tokens)?;
         let info = self.create_agent_beside(model, priority, None, budget_tokens, None, others)?;
         if let Some(agent) = self.table.get_mut(&info.id) {
             agent.one_call = true;

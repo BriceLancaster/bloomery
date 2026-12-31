@@ -1550,6 +1550,9 @@ requested context window; still unaddressed, unchanged by this turn.
    neither objection above applies (`pager/call_agent.rs`). Found live: a
    second model on `/v1` was refused on every call. Agents from
    `POST /agents`, and residents' reservations, are as before.
+   **Amended 2026-12-31:** idle models are unloaded for a request that needs
+   their room now (`pager/idle_models.rs`). Such a call still leaves them their
+   weights, unless its chat may be too long for the window that is left.
 
 9. **Recorded scoring edges (protocol §3), item (b) of the 2026-08-15
    batch.** Two landing-score edge cases are pinned by test, not by

@@ -246,6 +246,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_ctx_overhead_bytes(config.ctx_overhead_mib.saturating_mul(1024 * 1024));
     pager.set_image_ram_bytes(config.image_ram_mib.saturating_mul(1024 * 1024));
     pager.set_kept_chats(config.kept_chats);
+    pager.set_unload_idle_models(config.unload_idle_models);
     pager.set_boot_tag(std::time::SystemTime::now());
     pager.set_digest_cache(&config.data_dir.join("model-digests.json"));
     pager.set_defaults(config.default_priority, config.default_budget_tokens);
@@ -337,6 +338,9 @@ fn run_llama(config: Config, journal: Journal) -> ! {
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
         pager
             .set_model_defuse_user_defined(name, spec.defuse_user_defined_tokens())
+            .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+        pager
+            .set_model_pinned(name, spec.pinned())
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
     }
 
