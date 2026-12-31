@@ -48,6 +48,11 @@ impl Budget {
         self.spent_tokens = self.spent_tokens.saturating_add(actual);
     }
 
+    /// Grants `more` tokens on top. What is spent stays spent.
+    pub fn top_up(&mut self, more: u64) {
+        self.granted_tokens = self.granted_tokens.saturating_add(more);
+    }
+
     pub fn spent(&self) -> u64 {
         self.spent_tokens
     }

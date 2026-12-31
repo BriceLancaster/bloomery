@@ -17,6 +17,7 @@
 // LICENSING.md.
 
 pub mod agents;
+mod api_agents;
 pub mod api_memory;
 mod api_native;
 mod api_task;

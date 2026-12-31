@@ -82,6 +82,10 @@ pub struct Agent {
     /// Made for one `/v1` request, so it does not outlive the daemon
     /// (`pager::persist`).
     pub one_call: bool,
+    /// When somebody last asked for something of it, in seconds since the
+    /// epoch (`pager::roster`). Being paged out for another agent, or saved
+    /// by a daemon that stops, is no use.
+    pub last_used: u64,
 }
 
 /// Where in an agent's tokens a chat begins, and with which message: how a
