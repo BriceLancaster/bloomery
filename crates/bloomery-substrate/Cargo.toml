@@ -27,8 +27,10 @@ cuda = ["llama", "llama-cpp-2/cuda"]
 basalt = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
-# Pinned exactly: the D1 decision record (docs/priorart/2026-08-14-phase0-priorart.md)
-# verified this exact version's API surface against the published tarball.
+# Pinned exactly: 0.1.x releases change the API, and the version decides which
+# saved images still load (`Substrate::image_format`). The D1 decision
+# record (docs/priorart/2026-08-14-phase0-priorart.md) read 0.1.154; the pin
+# moved to 0.1.161 on 2026-12-30.
 llama-cpp-2 = { version = "=0.1.161", optional = true }
 # Lets a model own the contexts borrowed from it without `unsafe` or leaks.
 self_cell = { version = "1", optional = true }

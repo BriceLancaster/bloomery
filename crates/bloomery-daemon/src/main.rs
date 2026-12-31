@@ -19,13 +19,15 @@
 //! Daemon entry point.
 //!
 //! Boots (parse `--config`, load it, open the boot journal, record
-//! `Event::Boot`), then hands off to `run`. `run` is feature-gated: the real
-//! substrate is llama.cpp (Task 11), compiled only under the `llama` feature
-//! so the rest of the workspace — build and test suite alike — stays
-//! GPU-free and toolchain-free (see `bloomery-substrate/Cargo.toml`).
-//! Without that feature there is no substrate to serve requests against, so
-//! the daemon refuses to start with a named reason rather than silently
-//! serving a `Pager` that can never load a model.
+//! `Event::Boot`), then hands off to what serves the configured models: the
+//! llama.cpp substrate for GGUF files (the `llama` feature), or the native
+//! Basalt substrate for a `.basalt` pack (the `basalt` feature). Both are off
+//! by default so the rest of the workspace — build and test suite alike —
+//! stays GPU-free and toolchain-free (see `bloomery-substrate/Cargo.toml`).
+//! A build that has neither can still forward `/v1` to an engine of its own
+//! when `[passthrough]` is enabled and `[models]` is empty. Otherwise it
+//! refuses to start with a named reason rather than silently serving a
+//! `Pager` that can never load a model.
 
 use std::path::PathBuf;
 
@@ -246,6 +248,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_ctx_overhead_bytes(config.ctx_overhead_mib.saturating_mul(1024 * 1024));
     pager.set_image_ram_bytes(config.image_ram_mib.saturating_mul(1024 * 1024));
     pager.set_kept_chats(config.kept_chats);
+    pager.set_unload_idle_models(config.unload_idle_models);
     pager.set_boot_tag(std::time::SystemTime::now());
     pager.set_digest_cache(&config.data_dir.join("model-digests.json"));
     pager.set_defaults(config.default_priority, config.default_budget_tokens);
@@ -337,6 +340,9 @@ fn run_llama(config: Config, journal: Journal) -> ! {
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
         pager
             .set_model_defuse_user_defined(name, spec.defuse_user_defined_tokens())
+            .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
+        pager
+            .set_model_pinned(name, spec.pinned())
             .unwrap_or_else(|e| fail(format!("model {name}: {e}")));
     }
 
@@ -506,11 +512,11 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     bloomery_daemon::stop::run_until_stopped(handle, &pager)
 }
 
-/// Without the `llama` feature there is no real substrate to serve
-/// inference against, so the daemon refuses to start rather than silently
-/// running a `Pager` that can never load a model — a named, loud failure
-/// instead of a daemon that looks alive and answers every request with
-/// `unknown_model`.
+/// Without the `llama` feature, and with no `.basalt` pack to serve, there is
+/// no substrate here. The daemon forwards `/v1` where `[passthrough]` is
+/// enabled and otherwise refuses to start, rather than silently running a
+/// `Pager` that can never load a model — a named, loud failure instead of a
+/// daemon that looks alive and answers every request with `unknown_model`.
 #[cfg(not(feature = "llama"))]
 fn run_passthrough(config: Config, journal: Journal) -> ! {
     if !config.passthrough.enabled {

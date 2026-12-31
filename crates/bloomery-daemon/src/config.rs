@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 /// The five task-loop prompt envelopes a model can be configured for
 /// (`docs/superpowers/evidence/2026-08-15-g4-protocol.md` §10/§11,
-/// Amendments 2 and 3; turn-4 spec §2 for `V4`).
+/// Amendments 2 and 3; turn-4 spec §2 for `V4`; turn-6 spec §3.1 for `V5`).
 ///
 /// - `V1`: the raw completion prompt, no pre-seed, no stop sequence
 ///   (`bloomery-task-envelope-v1`).
@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 ///   token-indistinguishable at the post-patch decision point, so training
 ///   on both collapsed to the majority label (§1). `V4` inherits everything
 ///   `V3` does — the pre-seed AND the stop — and adds only that line.
+/// - `V5`: `V4` with the declared `done` card in place of the plain one
+///   (`bloomery-task-envelope-v5`, turn-6 spec §3.1): `done` names its
+///   outcome and reason, and carries `evidence:` lines.
 ///
 /// `Default` is `V1` — an unconfigured model gets today's behavior,
 /// byte-for-byte. Every earlier lens is byte-frozen: `V1`/`V2`/`V3` render
@@ -66,9 +69,9 @@ impl EnvelopeLens {
     }
 
     /// Whether this lens appends the `THINK_PRESEED` literal
-    /// (`task::task_loop::THINK_PRESEED`) to the rendered prompt — `V2`,
-    /// `V3` and `V4` all do (`V3` = `V2` + the action stop; `V4` = `V3` +
-    /// the grant line).
+    /// (`task::task_loop::THINK_PRESEED`) to the rendered prompt — `V2` and
+    /// up all do (`V3` = `V2` + the action stop; `V4` = `V3` + the grant
+    /// line; `V5` = `V4` + the declared `done` card).
     pub const fn think_preseed(&self) -> bool {
         matches!(
             self,
@@ -78,9 +81,9 @@ impl EnvelopeLens {
 
     /// Whether this lens stops task-loop generation at the first
     /// `</action>` occurrence (protocol §11, Amendment 3) — `V3`, and `V4`
-    /// which is defined as `V3` plus the grant line (turn-4 spec §2: v4's
-    /// only delta is the rendered line, so dropping the stop here would be
-    /// a silent regression against the lens turn 4 succeeds).
+    /// and `V5`, which are built on it (turn-4 spec §2: v4's only delta is
+    /// the rendered line, so dropping the stop here would be a silent
+    /// regression against the lens turn 4 succeeds).
     pub const fn action_stop(&self) -> bool {
         matches!(self, EnvelopeLens::V3 | EnvelopeLens::V4 | EnvelopeLens::V5)
     }
@@ -120,7 +123,7 @@ impl EnvelopeLens {
     }
 }
 
-/// One `models` entry: either a bare path (today's shape) or a tuning table.
+/// One `models` entry: either a bare path or a tuning table.
 ///
 /// Per `docs/superpowers/specs/2026-08-15-partial-offload-capability-window-design.md` §2,
 /// a config entry accepts both shapes via serde untagged:
@@ -135,8 +138,8 @@ impl EnvelopeLens {
 /// weights_vram_mib = 11264 # optional; None → full charge
 /// ```
 ///
-/// Both new fields are optional; omitting both is byte-for-byte today's behavior.
-/// Every existing config keeps parsing.
+/// Every field but `path` is optional, and a table with `path` alone behaves
+/// as the bare string does.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum ModelSpec {
@@ -164,16 +167,15 @@ pub enum ModelSpec {
         /// `Option<bool>`, not `bool`: the conflict check needs to tell
         /// "the operator never mentioned this key" (`None`, agrees with
         /// anything) from "the operator wrote `think_preseed = false`"
-        /// (`Some(false)`, which DOES conflict with `envelope = "v2"`/`"v3"`)
+        /// (`Some(false)`, which DOES conflict with `envelope = "v2"` to `"v5"`)
         /// — a plain `bool` with a serde default can't distinguish those two
         /// cases, since both parse to the same `false`.
         #[serde(default)]
         think_preseed: Option<bool>,
         /// Selects the task-loop prompt envelope
         /// (`docs/superpowers/evidence/2026-08-15-g4-protocol.md` §11,
-        /// Amendment 3; turn-4 spec §2 for `"v4"`): `"v1"`, `"v2"`, `"v3"`,
-        /// or `"v4"`. Raw and unvalidated at
-        /// the parse step on purpose — [`ModelSpec::envelope_lens`] is the
+        /// Amendment 3; turn-4 spec §2 for `"v4"`, turn-6 spec §3.1 for
+        /// `"v5"`): `"v1"` to `"v5"`. Raw and unvalidated at the parse step on purpose — [`ModelSpec::envelope_lens`] is the
         /// one place that validates it (against `think_preseed` too), and
         /// [`load_config`] calls that accessor for every model before
         /// returning, so an unknown value or a conflicting pair is always a
@@ -244,6 +246,10 @@ pub enum ModelSpec {
         /// message must not forge, such as tool-call markers.
         #[serde(default)]
         defuse_user_defined_tokens: bool,
+        /// Keeps this model loaded once it is, though another one needs the
+        /// room (`unload_idle_models`).
+        #[serde(default)]
+        pinned: bool,
     },
 }
 
@@ -288,6 +294,15 @@ impl ModelSpec {
                 defuse_user_defined_tokens,
                 ..
             } => *defuse_user_defined_tokens,
+        }
+    }
+
+    /// Whether it stays loaded though another model needs the room
+    /// (`pinned`). The bare-path shape is `false`.
+    pub fn pinned(&self) -> bool {
+        match self {
+            Self::Path(_) => false,
+            Self::Tuned { pinned, .. } => *pinned,
         }
     }
 
@@ -344,7 +359,7 @@ impl ModelSpec {
     ///   the pre-seed `v2` already requires), and `envelope = "v1"` with
     ///   `think_preseed` absent/`false` is fine too.
     /// - `envelope = "v1"` with `think_preseed = true`, or `envelope =
-    ///   "v2"`/`"v3"`/`"v4"` with `think_preseed = false` -> a named config error:
+    ///   "v2"` to `"v5"` with `think_preseed = false` -> a named config error:
     ///   the two keys disagree, and this is never resolved by silently
     ///   picking one.
     /// - An unrecognized `envelope` string -> a named config error listing
@@ -383,6 +398,9 @@ impl ModelSpec {
             }
             (Some(EnvelopeLens::V4), Some(false)) => {
                 Err("envelope = \"v4\" conflicts with think_preseed = false".to_string())
+            }
+            (Some(EnvelopeLens::V5), Some(false)) => {
+                Err("envelope = \"v5\" conflicts with think_preseed = false".to_string())
             }
             (Some(lens), _) => Ok(lens),
             (None, Some(true)) => Ok(EnvelopeLens::V2),
@@ -545,6 +563,10 @@ fn default_agent_keep_days() -> u64 {
     30
 }
 
+fn default_unload_idle_models() -> bool {
+    true
+}
+
 fn default_priority() -> u8 {
     100
 }
@@ -694,7 +716,9 @@ impl Default for MemoryConfig {
 pub struct Config {
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Root of daemon state: `journal/`, `profiles/`, `images/`.
+    /// Root of daemon state: `journal/`, `profiles/`, `images/`, `agents/`
+    /// (what a restart brings back), `memory/`, `codec-probe/` and
+    /// `model-digests.json`.
     pub data_dir: PathBuf,
     /// Model name -> path and optional tuning (per-model n_gpu_layers, weights_vram_mib).
     /// Per spec §2, accepts both bare-string and table shapes.
@@ -717,6 +741,10 @@ pub struct Config {
     /// ends every agent with the daemon, and writes none of them down.
     #[serde(default = "default_agent_keep_days")]
     pub agent_keep_days: u64,
+    /// Whether a llama.cpp model that nobody is using is unloaded when
+    /// another one needs its room. `pinned` spares a single model.
+    #[serde(default = "default_unload_idle_models")]
+    pub unload_idle_models: bool,
     #[serde(default = "default_priority")]
     pub default_priority: u8,
     #[serde(default = "default_budget_tokens")]
@@ -761,8 +789,8 @@ pub struct Config {
     /// rather than the organ turning itself on under an existing config.
     #[serde(default)]
     pub memory: MemoryConfig,
-    /// Transparent OpenAI passthrough to Basalt. Dark by default so existing
-    /// `/v1` behavior is unchanged until an operator opts in.
+    /// OpenAI passthrough to an engine that runs as a server of its own. Dark
+    /// by default so existing `/v1` behavior is unchanged until an operator opts in.
     #[serde(default)]
     pub passthrough: crate::passthrough::PassthroughConfig,
     /// Native Basalt substrate settings for `.basalt` packs in `[models]`.

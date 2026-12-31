@@ -82,7 +82,7 @@
 //! Daemon-spontaneous execution stays banned, and everything else the organ
 //! does is still read-outcomes-only. The probe never journals a `TaskStep`
 //! and never renders into a prompt, so it is invisible to the transcript;
-//! and with the flag off (the default) it does not exist at all.
+//! and with the flag off (it is on by default) it does not exist at all.
 //!
 //! **What the probe's two clean outcomes MEAN was wrong, and is now v2**
 //! (refalsify v2 class-aware design

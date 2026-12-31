@@ -128,8 +128,8 @@ pub enum Event {
         reserved_before: u64,
         reserved_bytes: u64,
     },
-    /// One step of a running task. Emitted by the 2b task loop; defined now
-    /// so the schema version is stable — 2a never appends this variant.
+    /// One step of a running task, appended by the daemon's task loop
+    /// (`task::task_loop`).
     TaskStep {
         id: AgentId,
         step: u32,

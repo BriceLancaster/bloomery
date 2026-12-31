@@ -1,7 +1,7 @@
 //! Profile retention and identity — the drift watch's filing cabinet
 //! (`docs/superpowers/specs/2026-08-17-drift-watch-design.md` §5).
 //!
-//! Per model the daemon keeps four kinds of assay profile document, all in
+//! Per model this module keeps four kinds of assay profile document, all in
 //! the one profiles directory `main.rs` creates:
 //!
 //! | kind | file name | what it is |

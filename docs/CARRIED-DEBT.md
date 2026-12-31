@@ -1342,6 +1342,10 @@ requested context window; still unaddressed, unchanged by this turn.
    `ResumeLoad` (gate runs and the cache-dropped probe) was served at
    page-cache speed. Measure before anything depends on cold-image
    latency.
+   **Partly closed 2026-12-31:** measured on Basalt, whose images load from
+   the disk and not the page cache
+   (`docs/superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md`). A
+   llama.cpp image that was spilled to disk is still unmeasured.
 6. **No drift re-probe**: assay POST runs at boot only (~110 s GPU per
    model, sequential). Spec §4.7's continuous probing is knowingly
    boots-only in Phase 1.
@@ -1550,6 +1554,9 @@ requested context window; still unaddressed, unchanged by this turn.
    neither objection above applies (`pager/call_agent.rs`). Found live: a
    second model on `/v1` was refused on every call. Agents from
    `POST /agents`, and residents' reservations, are as before.
+   **Amended 2026-12-31:** idle models are unloaded for a request that needs
+   their room now (`pager/idle_models.rs`). Such a call still leaves them their
+   weights, unless its chat may be too long for the window that is left.
 
 9. **Recorded scoring edges (protocol §3), item (b) of the 2026-08-15
    batch.** Two landing-score edge cases are pinned by test, not by
@@ -1890,11 +1897,15 @@ requested context window; still unaddressed, unchanged by this turn.
   This slice put its own tests in a new file (`api_native_agent_delete_test.rs`)
   rather than appending to `api_native_test.rs` for exactly that reason:
   the smallest thing that keeps the number from going to 21.
+  **Counted again 2026-12-31:** 15 Rust and Python files are over 800 lines,
+  and `pager.rs` is the longest at 1507.
 - `/v1` 429/503/422 extension rows lack dedicated tests.
 - `probe_each`: an `attach_profile` failure aborts remaining probes and
   is reported as a journal failure (unreachable today).
-- Substrate-level `vulkan` feature does not imply `llama`
-  (daemon-level does; real build path covered).
+- ~~Substrate-level `vulkan` feature does not imply `llama`
+  (daemon-level does; real build path covered).~~
+  **Closed 2026-12-26 (`ffdf7ad`):** `vulkan` and `cuda` turn `llama` on in
+  both crates.
 - assay child is killed directly on probe timeout, not as a process
   group; an assay grandchild would be orphaned.
 - Buffered SSE emits one final chunk (finish_reason + usage merged)
@@ -2381,6 +2392,14 @@ other.
   would be speculative; the observability fix is the right first move because
   it is what makes a *next* occurrence diagnosable: the precondition that
   item already sets.
+
+  **Amended 2026-12-31: both have been built since.** `/status` answers from
+  a published snapshot while the lock is held (`pager/status_board.rs`), and a
+  reply ends when its client leaves. On llama.cpp the generation loop looks at
+  a stop flag between tokens, so no `abort_callback` was needed, and a call
+  stuck inside the engine still cannot be ended. The lock is still held for a
+  whole reply. `llama_send.rs`, which findings 3 and 5 argue from, went away
+  with llama-cpp-2 0.1.161 (see *Standing rulings*).
 - **The stall itself did not reproduce.** Six subsequent inferences
   succeeded, including a byte-for-byte replay of the failing request on a
   cold boot. Best-supported but unproven explanation is a one-time Vulkan
@@ -2392,6 +2411,9 @@ other.
   tool-calling client is specified in
   `docs/superpowers/specs/2026-08-31-openai-tools-adapter-design.md` and
   deliberately lives outside the daemon.
+  **Amended 2026-12-31:** native `/v1` still refuses tools. With
+  `[passthrough]` and `tools_only` or `chats_only`, such a chat is forwarded to
+  an engine that serves them (`docs/gpu-swap.md`).
 
 ## OpenAI tools adapter: live acceptance (2026-08-31, Task 6)
 
@@ -2558,13 +2580,14 @@ amendment for the four items its tail had gone stale on.
   named beneficiary of that slice, after `/status` and `/v1`, which is an
   argument for doing it, not for pre-solving it badly inside a route addition.
   No new defect: `DELETE` is as lock-bound as `suspend` and `resume` always
-  were.
+  were. **Amended 2026-12-31:** `/status` answers during a reply now, and a
+  client that leaves ends its reply; `DELETE` still waits for the lock.
 - **No bulk or conditional removal.** No `DELETE /agents` sweep, no
   "delete every agent older than N", no filtering. The live reproduction that
   motivated this endpoint wanted seven specific ids gone; a sweep is a
   different feature with a different blast radius, and nothing has asked for
   it yet.
-- **No caller-supplied reason.** `http.rs`'s request parser drops the query
+- **No caller-supplied reason.** `http.rs` drops the query
   string before `dispatch` sees it, so `?reason=` cannot reach the handler
   without a parser change. The journal records a fixed string naming the
   surface, which is what distinguishes an operator deletion from a `/v1`

@@ -5,9 +5,9 @@ corpus.jsonl in seconds, BEFORE the pre-registration commit, and is
 quoted in it; any violation → exit 2, nothing quotable.
 
 CLI: ``python3 -m tools.flywheel.check_corpus_v5 --corpus PATH
-[--json OUT]``
+[--json OUT] [--expect-patch N] [--expect-refuse N]``
 
-Five rules, every violation collected (all counted, the first 20
+Seven rules, every violation collected (all counted, the first 20
 reported verbatim):
 
 1. every row's `meta.envelope` is `"v5"` — a mixed or v4 corpus fails;
@@ -29,7 +29,12 @@ reported verbatim):
    reuse is the spec's explicit instruction) — against `meta.files` for
    refuse rows and the POST-patch bytes for patch rows, recomputed as
    `files[target] = target_contents.replace(search, replace, 1)`; a
-   patch row with no `meta.replace` is itself a violation.
+   patch row with no `meta.replace` is itself a violation;
+6. task identity binds: every row has a `task_id`, no (task_id, pair)
+   appears twice, and the rows of one task agree on expect, family and
+   trajectory;
+7. composition binds: the corpus is not empty, and carries exactly the
+   task counts given with `--expect-patch` / `--expect-refuse`.
 
 The JSON summary (stdout, and `--json OUT`) carries row/task/done-row
 counts, per-expect / per-refuse-family / per-patch-trajectory task

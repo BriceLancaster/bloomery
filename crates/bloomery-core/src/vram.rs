@@ -83,7 +83,8 @@ pub fn process_vram_bytes<R: Fn(&str, &[&str]) -> std::io::Result<String>>(
 }
 
 /// Bytes some other occupant is holding, given one driver used-sample
-/// and the bytes this pager has already charged.
+/// and the bytes the caller accounts for itself (its own process's memory,
+/// in `bloomery-swap`, the one caller).
 ///
 /// `None` when the sample is missing or when `used_bytes < charged_bytes`
 /// (the driver and the books disagree). Never returns a clamped zero for

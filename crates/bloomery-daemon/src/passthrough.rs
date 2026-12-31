@@ -1,8 +1,11 @@
-//! Transparent OpenAI passthrough to an external Basalt server.
+//! OpenAI passthrough to an engine that runs as a server of its own: Basalt,
+//! `llama-server` or Ollama.
 //!
-//! Requests for the configured Basalt model are forwarded without rewriting
-//! the body. Streaming SSE is copied incrementally. While a GPU swap holds
-//! the swap lock, chat requests wait until Basalt is reachable again.
+//! Requests for the configured model are forwarded with their body as it
+//! came, with one exception: under `chats_only`, a chat without tools goes
+//! with thinking off unless it says otherwise (`thinking`). Streaming SSE is
+//! copied incrementally. While a GPU swap holds the swap lock, chat requests
+//! wait until the engine is reachable again.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

@@ -1,8 +1,8 @@
 //! The real inference backend: llama.cpp via `llama-cpp-2` 0.1.161.
 //!
 //! Compiled only under the `llama` feature so the rest of the workspace —
-//! and its whole test suite — stays GPU-free and toolchain-free. Add the
-//! `vulkan` feature on top to offload to the GPU.
+//! and its whole test suite — stays GPU-free and toolchain-free. To offload
+//! to the GPU, build with `vulkan` or `cuda` instead; each turns `llama` on.
 //!
 //! Three things here are load-bearing and deliberately not obvious:
 //!

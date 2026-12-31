@@ -19,7 +19,8 @@
 """A small client for bloomery's native agent API.
 
 Native rather than `/v1`: the adapter must own the prompt bytes exactly, and
-`/v1`'s `fallback_prompt` would rewrite them into `"role: content"` lines.
+`/v1` renders a chat itself, in the model's own format or, without one, as
+plain `"role: content"` lines.
 """
 import json
 import urllib.error

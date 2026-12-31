@@ -32,6 +32,7 @@ mod context_reload;
 mod drift_watch;
 mod error;
 mod external;
+mod idle_models;
 mod journal;
 mod measured;
 mod memory_loss;
@@ -233,6 +234,10 @@ struct ModelEntry {
     /// tokens as well as its control tokens — see
     /// [`Pager::set_model_defuse_user_defined`].
     defuse_user_defined: bool,
+    /// See [`Pager::set_model_pinned`].
+    pinned: bool,
+    /// The clock reading when an agent on it was last placed or served.
+    last_use_ms: u64,
 }
 
 pub struct Pager<S: Substrate> {
@@ -306,6 +311,8 @@ pub struct Pager<S: Substrate> {
     priority_hold: Option<priority_hold::PriorityHold>,
     /// See [`Pager::set_kept_chats`].
     kept_chats: usize,
+    /// See [`Pager::set_unload_idle_models`].
+    unload_idle_models: bool,
     /// Where agents are kept over a restart; see [`Pager::keep_agents`].
     agent_files: Option<persist::AgentFiles>,
     /// `agent id -> clock reading at the FIRST qualifying refusal it hit`
@@ -417,6 +424,7 @@ impl<S: Substrate> Pager<S> {
             engine_window: None,
             priority_hold: None,
             kept_chats: 0,
+            unload_idle_models: false,
             agent_files: None,
             waiting_since: HashMap::new(),
             anonymous_waits: HashMap::new(),
@@ -747,6 +755,8 @@ impl<S: Substrate> Pager<S> {
                 kv_cache_default: KvCacheType::F16,
                 q8_0_allowed: false,
                 defuse_user_defined: false,
+                pinned: false,
+                last_use_ms: 0,
             },
         );
         Ok(())
@@ -1262,6 +1272,7 @@ impl<S: Substrate> Pager<S> {
         // clock (never `Instant::now()` ad hoc) so the eviction decision
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
+        self.touch_model(&model);
         self.remember(id);
         Ok(verified)
     }

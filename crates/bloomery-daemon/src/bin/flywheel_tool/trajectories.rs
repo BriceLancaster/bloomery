@@ -224,7 +224,7 @@ pub(crate) fn handle_run_trajectory(
 /// - Pair 1's prompt = `render_task_prompt(goal, codec, envelope, "")`.
 /// - Pair 2's transcript = `transcript_entry(1, "read", "read {n} bytes",
 ///   target_contents)` — byte-parity with `exec_read`'s uncapped outcome
-///   string (`task/exec.rs:~176`).
+///   string (`task/exec.rs`).
 /// - Pair 3's transcript = pair 2's transcript + `transcript_entry(2,
 ///   "patch", "patched (lens: {lens_name})", patched_contents)`, where
 ///   `patched_contents`/`lens_name` come straight out of the real `land()`

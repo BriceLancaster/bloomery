@@ -2,7 +2,7 @@
 //!
 //! Same shape as the daemon's integration tests use (`Connection: close`, read
 //! the socket to EOF): the bench must not pull a networking stack into the
-//! workspace to issue four kinds of request, and a hand-rolled client keeps
+//! workspace to issue a handful of plain requests, and a hand-rolled client keeps
 //! the measurement path free of anything that could buffer, retry, or pool
 //! behind our back.
 //!

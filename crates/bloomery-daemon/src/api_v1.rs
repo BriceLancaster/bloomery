@@ -70,7 +70,8 @@ use crate::swap_gate::{self, LockFault};
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
 /// `dispatch`'s result: a status, a JSON body, and any headers this route
-/// wants set (`X-Bloomery-Template`, currently the only one).
+/// wants set (`X-Bloomery-Template`, and `Retry-After` on a refusal that
+/// waiting can cure).
 pub(crate) struct V1Result {
     pub status: u16,
     pub body: Value,
@@ -416,7 +417,7 @@ fn chat_completions<S: Substrate>(
             // needs; they are the pager's (config-wired), never this
             // layer's own constants.
             let (priority, budget) = (p.default_priority(), p.default_budget_tokens());
-            match p.create_call_agent(&req.model, priority, budget) {
+            match p.create_call_agent(&req.model, priority, budget, &turns, max_tokens) {
                 Ok(info) => {
                     p.take_up_anonymous_wait(&info.id, &req.model);
                     (info.id, true)

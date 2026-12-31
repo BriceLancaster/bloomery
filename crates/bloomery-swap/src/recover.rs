@@ -9,10 +9,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Restore Basalt after a swap died, if that swap owed a restore.
+/// Restore the engine after a swap died, if that swap owed a restore.
 ///
-/// Returns `Ok(true)` when Basalt was started. Returns `Ok(false)` when
-/// nothing was owed, a swap still holds the lock, or Basalt was already up.
+/// Returns `Ok(true)` when the engine was started. Returns `Ok(false)` when
+/// nothing was owed, a swap still holds the lock, or it was already up.
 pub fn recover_abandoned(cfg: &SwapConfig) -> Result<bool, SwapError> {
     recover_abandoned_at(&cfg.lock_path, cfg)
 }
