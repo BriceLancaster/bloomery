@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::stream::{self, Piece};
+use crate::queue::{Refused, Ticket, Turn};
 
 /// Sets its flag when dropped: hyper drops the future that makes an answer,
 /// or the body being sent, once the connection they are for has ended.
@@ -39,6 +40,7 @@ impl Drop for Leaving {
 pub(crate) struct Client {
     left: StopFlag,
     is_probe: bool,
+    ticket: Option<Ticket>,
     answer: Cell<Option<oneshot::Sender<Response>>>,
 }
 
@@ -47,7 +49,22 @@ impl Client {
         Client {
             left,
             is_probe,
+            ticket: None,
             answer: Cell::new(Some(answer)),
+        }
+    }
+
+    /// Gives the request a place in line, for a route that uses the model.
+    pub(crate) fn with_ticket(mut self, ticket: Option<Ticket>) -> Self {
+        self.ticket = ticket;
+        self
+    }
+
+    /// Waits until it is this request's turn to use the model.
+    pub(crate) fn turn(&self) -> Result<Turn, Refused> {
+        match &self.ticket {
+            Some(ticket) => ticket.wait(&self.left),
+            None => Ok(Turn::unlimited()),
         }
     }
 

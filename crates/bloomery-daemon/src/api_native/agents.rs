@@ -71,10 +71,15 @@ pub(super) fn create_agent<S: Substrate>(pager: &Mutex<Pager<S>>, body: &str) ->
         budget_tokens,
         kv_cache,
     ) {
-        Ok(info) => (
-            201,
-            Some(serde_json::to_value(info).expect("AgentInfo serializes")),
-        ),
+        Ok(info) => {
+            // The board tells `http` this agent's priority while another
+            // one's reply holds the lock.
+            p.publish_status(None);
+            (
+                201,
+                Some(serde_json::to_value(info).expect("AgentInfo serializes")),
+            )
+        }
         Err(e) => map_error(&e),
     }
 }
@@ -89,7 +94,7 @@ pub(super) fn infer<S: Substrate>(
         Ok(r) => r,
         Err(e) => return bad_request(e),
     };
-    let mut p = match lock_pager_for_gpu(pager) {
+    let mut p = match lock_pager_for_gpu(pager, client) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -141,8 +146,12 @@ pub(super) fn infer<S: Substrate>(
     (200, None)
 }
 
-pub(super) fn suspend<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager_for_gpu(pager) {
+pub(super) fn suspend<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    id: &str,
+    client: &Client,
+) -> ApiResult {
+    let mut p = match lock_pager_for_gpu(pager, client) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -152,8 +161,12 @@ pub(super) fn suspend<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiRes
     }
 }
 
-pub(super) fn resume<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager_for_gpu(pager) {
+pub(super) fn resume<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    id: &str,
+    client: &Client,
+) -> ApiResult {
+    let mut p = match lock_pager_for_gpu(pager, client) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
@@ -204,8 +217,12 @@ const OPERATOR_DELETE_REASON: &str = "operator requested removal via DELETE /age
 /// it queues behind a running `infer` — an operator cannot delete their way
 /// out of a wedged daemon. That blast radius is recorded in `CARRIED-DEBT.md`
 /// and belongs to its own slice, not to this route.
-pub(super) fn delete_agent<S: Substrate>(pager: &Mutex<Pager<S>>, id: &str) -> ApiResult {
-    let mut p = match lock_pager_for_gpu(pager) {
+pub(super) fn delete_agent<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    id: &str,
+    client: &Client,
+) -> ApiResult {
+    let mut p = match lock_pager_for_gpu(pager, client) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };

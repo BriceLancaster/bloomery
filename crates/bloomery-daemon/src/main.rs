@@ -252,6 +252,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_boot_tag(std::time::SystemTime::now());
     pager.set_digest_cache(&config.data_dir.join("model-digests.json"));
     pager.set_defaults(config.default_priority, config.default_budget_tokens);
+    pager.set_queue(config.queue);
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));
@@ -702,6 +703,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
     pager.set_boot_tag(std::time::SystemTime::now());
     pager.set_digest_cache(&config.data_dir.join("model-digests.json"));
     pager.set_defaults(config.default_priority, config.default_budget_tokens);
+    pager.set_queue(config.queue);
     pager.set_allow_unprofiled(config.allow_unprofiled);
     pager.set_tier(&config.tier.name, config.tier.emulated);
     pager.set_time_share_quantum_ms(config.time_share_quantum_secs.saturating_mul(1000));

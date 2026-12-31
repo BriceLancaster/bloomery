@@ -800,6 +800,9 @@ pub struct Config {
     /// `[passthrough] lock_path` and `hold_secs`.
     #[serde(default)]
     pub gpu_swap: crate::swap_gate::GpuSwapConfig,
+    /// Who gets the model next, and who is refused (`queue`).
+    #[serde(default)]
+    pub queue: crate::queue::QueueConfig,
     /// Which requests are answered at all (`request_guard`): extra allowed
     /// `Host` and `Origin` values, and an optional token.
     #[serde(default)]

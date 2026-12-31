@@ -47,6 +47,7 @@ use bloomery_substrate::Substrate;
 use crate::http::client::Client;
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, PagerError, StatusBoard};
+use crate::queue::Using;
 use crate::swap::SwapContext;
 use crate::swap_gate::{self, LockFault};
 
@@ -76,8 +77,9 @@ pub(crate) type ApiResult = (u16, Option<Value>);
 /// `/status` can answer while inference holds the pager's lock. `None` makes
 /// `/status` wait for the lock, as it always used to.
 ///
-/// `client` says when the client has left, which ends an `infer`, and takes
-/// the reply of a streamed one. The other routes run to their end.
+/// `client` says when the client has left, which ends an `infer`, takes the
+/// reply of a streamed one, and holds the request's place in line. The other
+/// routes run to their end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     pager: &Arc<Mutex<Pager<S>>>,
@@ -93,10 +95,10 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     match (method, parts.as_slice()) {
         ("POST", ["agents"]) => create_agent(pager, body),
         ("POST", ["agents", id, "infer"]) => infer(pager, id, body, client),
-        ("POST", ["agents", id, "suspend"]) => suspend(pager, id),
-        ("POST", ["agents", id, "resume"]) => resume(pager, id),
-        ("DELETE", ["agents", id]) => delete_agent(pager, id),
-        ("POST", ["models", name, "unload"]) => unload(pager, name),
+        ("POST", ["agents", id, "suspend"]) => suspend(pager, id, client),
+        ("POST", ["agents", id, "resume"]) => resume(pager, id, client),
+        ("DELETE", ["agents", id]) => delete_agent(pager, id, client),
+        ("POST", ["models", name, "unload"]) => unload(pager, name, client),
         ("POST", ["models", name, "bless"]) => bless(pager, name),
         ("POST", ["models", name, "unblock"]) => unblock(pager, name),
         ("POST", ["models", name, "swap-candidate"]) => swap_candidate(pager, swap, name, body),
@@ -147,17 +149,22 @@ pub(crate) fn lock_pager<S: Substrate>(
     pager.lock().map_err(|_| poisoned())
 }
 
-/// [`lock_pager`] for a route that uses the GPU: it also waits out a swap
-/// that started while the request queued for the lock.
-pub(super) fn lock_pager_for_gpu<S: Substrate>(
-    pager: &Mutex<Pager<S>>,
-) -> Result<MutexGuard<'_, Pager<S>>, ApiResult> {
-    swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+/// [`lock_pager`] for a route that uses the GPU: it waits for its turn
+/// ([`crate::queue`]) and for a swap to end.
+pub(super) fn lock_pager_for_gpu<'a, S: Substrate>(
+    pager: &'a Mutex<Pager<S>>,
+    client: &Client,
+) -> Result<Using<'a, S>, ApiResult> {
+    let turn = client
+        .turn()
+        .map_err(|refused| (503, Some(refused.body(false))))?;
+    let pager = swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
         LockFault::Poisoned => poisoned(),
         LockFault::Unavailable { message, code } => {
             (502, Some(swap_gate::unavailable_body(&message, code)))
         }
-    })
+    })?;
+    Ok(Using::new(pager, turn))
 }
 
 fn poisoned() -> ApiResult {

@@ -453,8 +453,8 @@ start_basalt = true
 
 A request looks at the lock again when its turn on the pager comes, since a
 swap may have begun while it queued. The boot probes and the start of a task
-wait the same way. A task that is already running does not: it keeps the
-pager between its steps, so a swap can begin under it.
+wait the same way, and a task that is already running looks again before each
+of its steps.
 
 A daemon that runs llama.cpp models in its own process waits on the same
 lock, with the same settings. A request that waits longer than `hold_secs`

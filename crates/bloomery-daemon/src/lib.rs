@@ -33,6 +33,7 @@ pub mod memory;
 pub mod pager;
 pub mod passthrough;
 pub mod post;
+pub mod queue;
 pub mod request_guard;
 pub mod stop;
 pub mod swap;
