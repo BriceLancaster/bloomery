@@ -597,3 +597,28 @@ fn the_extend_workflow_agrees_with_itself_on_its_frames() {
     assert_eq!((old % 8, (old + new) % 8), (1, 1), "the model's frame grid");
     assert!(input("21", "frames_number").as_i64().unwrap() > old + new);
 }
+
+/// A joined video reads as 24.0008 frames a second. A new part made at that rate has
+/// another H.264 header, and then ComfyUI encodes the old part again.
+#[test]
+fn the_extend_workflow_makes_the_new_part_at_the_exact_frame_rate() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/ltx-2.5-extend.json");
+    let api: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let users = |link: Value| {
+        let mut users: Vec<String> = Vec::new();
+        for (id, node) in api.as_object().unwrap() {
+            for (name, value) in node["inputs"].as_object().unwrap() {
+                if *value == link {
+                    users.push(format!("{id} {name}"));
+                }
+            }
+        }
+        users.sort();
+        users
+    };
+    assert_eq!(users(serde_json::json!(["10", 2])), ["57 values.a"]);
+    assert_eq!(
+        users(serde_json::json!(["57", 0])),
+        ["21 frame_rate", "24 values.a", "54 fps", "8 frame_rate"]
+    );
+}

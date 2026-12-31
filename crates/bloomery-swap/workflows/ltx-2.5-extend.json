@@ -84,8 +84,8 @@
         0
       ],
       "frame_rate": [
-        "10",
-        2
+        "57",
+        0
       ]
     },
     "class_type": "LTXVConditioning",
@@ -286,8 +286,8 @@
       ],
       "frames_number": 171,
       "frame_rate": [
-        "10",
-        2
+        "57",
+        0
       ],
       "batch_size": 1
     },
@@ -338,8 +338,8 @@
     "inputs": {
       "expression": "49 / a",
       "values.a": [
-        "10",
-        2
+        "57",
+        0
       ]
     },
     "class_type": "ComfyMathExpression",
@@ -810,8 +810,8 @@
         0
       ],
       "fps": [
-        "10",
-        2
+        "57",
+        0
       ]
     },
     "class_type": "CreateVideo",
@@ -849,6 +849,19 @@
     "class_type": "SaveVideo",
     "_meta": {
       "title": "Save"
+    }
+  },
+  "57": {
+    "inputs": {
+      "expression": "round(a) if abs(a - round(a)) < a * 0.0005 else (round(a * 1.001) / 1.001 if abs(a * 1.001 - round(a * 1.001)) < a * 0.0005 else a)",
+      "values.a": [
+        "10",
+        2
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Frames a second, exact: a joined video reads as 24.0008, and its old part would be encoded again"
     }
   }
 }
