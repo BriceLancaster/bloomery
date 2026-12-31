@@ -6,9 +6,9 @@
 //! outcome that captures whether the patch landed successfully, and if not,
 //! which step (apply or parse) failed.
 //!
-//! Task 4 ships [`PlainText`], which accepts all content. P3 will add
-//! language-specific lenses (e.g., Python syntax checking) behind the
-//! [`LandingLens`] trait.
+//! This crate ships [`PlainText`], which accepts all content.
+//! Language-specific lenses live in the daemon, behind the [`LandingLens`]
+//! trait: `PythonLens` (`task::lens_py`) checks Python syntax.
 
 use super::{
     patch::{apply_patch, PatchApplyError},
@@ -31,8 +31,9 @@ pub enum Landing {
     /// The patch applied but the lens rejected the result.
     DidNotParse { detail: String, lens: &'static str },
     /// The lens cannot judge the language (e.g., Python lens on a .txt file).
-    /// Produced by lenses in P3 that have language-specific logic; PlainText
-    /// never emits this variant.
+    /// Nothing produces this today: [`LandingLens::parses`] can only accept
+    /// or reject, and a file whose language has no lens of its own gets
+    /// [`PlainText`].
     Unparsed {
         language: String,
         lens: &'static str,
@@ -40,7 +41,7 @@ pub enum Landing {
 }
 
 /// A language-specific parse check. `PlainText` is pure, but a lens is not
-/// guaranteed to be: P3's `PythonLens::parses` shells out to `python3` (up
+/// guaranteed to be: the daemon's `PythonLens::parses` shells out to `python3` (up
 /// to a 10s timeout) to get a real syntax check, and that call happens under
 /// the caller's pager lock. Callers must not assume `land()` is cheap or
 /// I/O-free — a lens may block on a subprocess.
@@ -58,8 +59,8 @@ pub trait LandingLens {
     fn parses(&self, contents: &str) -> Result<(), String>;
 }
 
-/// A lens that accepts all content. Used in P1; P3 will add language-specific
-/// lenses that perform syntax checking.
+/// A lens that accepts all content: what a file gets when its language has no
+/// lens that checks syntax.
 pub struct PlainText;
 
 impl LandingLens for PlainText {

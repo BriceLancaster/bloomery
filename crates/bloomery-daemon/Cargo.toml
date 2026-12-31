@@ -29,8 +29,8 @@ basalt = ["bloomery-substrate/basalt"]
 # Compiles `src/test_support.rs` for consumers outside this crate (its own
 # `#[cfg(test)]` unit tests get it for free). Off by default so a plain
 # `cargo build` / `cargo build --workspace` never links test-only wiring
-# into a release binary; `tests/*.rs` and (later) `bloomery-bench` opt in
-# via the self dev-dependency below.
+# into a release binary; `tests/*.rs` opt in via the self dev-dependency
+# below.
 test-support = []
 
 [dependencies]

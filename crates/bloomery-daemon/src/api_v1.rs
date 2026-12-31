@@ -70,7 +70,8 @@ use crate::swap_gate::{self, LockFault};
 const DEFAULT_MAX_TOKENS: u32 = 256;
 
 /// `dispatch`'s result: a status, a JSON body, and any headers this route
-/// wants set (`X-Bloomery-Template`, currently the only one).
+/// wants set (`X-Bloomery-Template`, and `Retry-After` on a refusal that
+/// waiting can cure).
 pub(crate) struct V1Result {
     pub status: u16,
     pub body: Value,

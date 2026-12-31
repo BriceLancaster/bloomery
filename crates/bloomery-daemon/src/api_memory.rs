@@ -14,7 +14,7 @@
 //! (spec §7's "disabled-with-reason").
 //!
 //! [`dispatch`] returns `None` for any path that isn't one of these two
-//! routes, so `http.rs`'s worker loop falls through to `api_native::dispatch`
+//! routes, so `http.rs`'s own dispatch falls through to `api_native::dispatch`
 //! for everything else — the same `None`-falls-through contract
 //! `api_task::dispatch` gives its own two routes.
 

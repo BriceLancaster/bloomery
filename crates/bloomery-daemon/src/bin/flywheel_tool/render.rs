@@ -44,7 +44,7 @@ pub(crate) fn lens_for(target: &str) -> Box<dyn LandingLens> {
 
 /// Describes a non-`Lands` [`Landing`] outcome for the response's
 /// `landing_detail` field, mirroring `exec_patch`'s own outcome-string
-/// shape (`task/exec.rs:~357-377`) — reporting only, not a second landing
+/// shape (`task/exec.rs`) — reporting only, not a second landing
 /// implementation: the `Landing` value itself came straight out of the
 /// real [`land`] call.
 pub(crate) fn describe_landing_failure(landing: &Landing) -> String {

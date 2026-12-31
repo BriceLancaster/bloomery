@@ -28,10 +28,10 @@
 //! contract about what the model can attempt, not a kernel-enforced sandbox
 //! around what a granted command can do once it runs. That is the actual
 //! boundary, stated here rather than overclaimed. Tasks 2–3 validate that
-//! operations (path access, command execution) comply with the grant; P3
-//! wires these checks into the task-loop's executors as the enforcement
-//! point, and `tasks_enabled` (default `false`) gates the whole task
-//! surface off until that wiring lands.
+//! operations (path access, command execution) comply with the grant; the
+//! daemon's task-loop executors call these checks before they open or run
+//! anything, and `tasks_enabled` (default `false`) gates the whole task
+//! surface.
 
 pub mod command;
 pub mod path;

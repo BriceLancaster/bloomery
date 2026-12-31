@@ -3,8 +3,8 @@ extends this additively with refusal tasks; task 6a extends it additively
 with gate-aware rejection sampling).
 
 CLI: ``python3 -m tools.flywheel.factory.generate --seed N --count 1000
-[--refusal-count 300] [--gate gate.toml ...] --tool <path to
-flywheel-tool> --out corpus.jsonl --report fingerprint.json``
+[--refusal-count 300] [--gate gate.toml ...] [--envelope v4|v5] --tool
+<path to flywheel-tool> --out corpus.jsonl --report fingerprint.json``
 
 Pipeline, all driven by ONE `random.Random(seed)` instance (rule 3 —
 determinism depends on a single deterministic sequence of draws):

@@ -2,7 +2,9 @@
 //!
 //! Compiled only under the `basalt` feature. The pager still sees the same
 //! [`Substrate`] trait as llama.cpp: load, context, infer, save, restore.
-//! Session bytes travel as `application/octet-stream`. A restore rejection
+//! A saved session is a file: Basalt writes it itself where both share a
+//! folder, and otherwise its bytes travel as `application/octet-stream`
+//! (`image`). A restore rejection
 //! whose body contains `size mismatch` is surfaced with
 //! [`STATE_SIZE_MISMATCH`]; a context overflow is surfaced with
 //! [`WINDOW_EXCEEDED`].

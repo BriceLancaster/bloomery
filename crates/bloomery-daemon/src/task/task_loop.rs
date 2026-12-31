@@ -65,21 +65,21 @@ pub struct TaskSpec {
     /// `false` means this model is demoted (or unmeasured — fail-closed
     /// read-only, same §6) and may not use `patch`/`run` this task.
     /// `render_prompt_at_rung` reflects this in the verb card the model sees
-    /// (`verb_card_for(spec.patch_codec, spec.mutating_verbs)`), and
+    /// (`verb_card_for`), and
     /// `run_task` enforces it structurally — a `patch`/`run` action is
     /// refused before `execute_action` ever dispatches it, regardless of
-    /// what the card told the model. This task (P4 Task 7) always sets it
-    /// `true`; a later task (Task 8) wires the real per-model value decided
-    /// by the gate at agent-admission time.
+    /// what the card told the model. `api_task`'s `create_task` sets it from
+    /// the model's own gate result (`Pager::model_mutating_verbs`).
     pub mutating_verbs: bool,
     /// The task-loop prompt envelope
     /// (`docs/superpowers/evidence/2026-08-15-g4-protocol.md` §10/§11,
     /// Amendments 2 and 3; turn-4 spec §2 for `V4`): [`render_prompt_at_rung`]
     /// appends the literal [`THINK_PRESEED`] pre-seed at the very end of the
     /// rendered prompt for `V2` and up; [`propose_action`] passes
-    /// [`ACTION_STOP`] as the substrate's stop sequence for `V3` and up; and
-    /// `V4` alone renders [`grant_line`] from this spec's own [`Grant`],
-    /// between the goal and the verb card. `V1` renders exactly
+    /// [`ACTION_STOP`] as the substrate's stop sequence for `V3` and up;
+    /// `V4` and up render [`grant_line`] from this spec's own [`Grant`],
+    /// between the goal and the verb card; and `V5` shows the declared
+    /// `done` card (turn-6 spec §3.1). `V1` renders exactly
     /// envelope-v1's prompt, byte-for-byte, with no stop sequence.
     pub envelope: EnvelopeLens,
     /// The memory organ's injected block, already rendered
@@ -375,8 +375,8 @@ const THINK_PRESEED: &str = "<think>\n\n</think>\n\n";
 /// `docs/superpowers/evidence/2026-08-15-g4-protocol.md` §11, Amendment 3):
 /// generation of a task turn terminates at the first occurrence of this
 /// literal in the completion, tag INCLUDED. Passed to [`Pager::infer`]'s
-/// `stop` parameter for the lenses whose `action_stop()` is set — `V3` and
-/// `V4`, which is defined as `V3` plus the grant line — never for `/v1` or
+/// `stop` parameter for the lenses whose `action_stop()` is set — `V3`, and
+/// `V4` and `V5`, which are built on it — never for `/v1` or
 /// native HTTP inference (§11: "the `/v1` chat surface is untouched"). The
 /// law-3 ruling (§11): a stop string is *termination, not constraint* — the
 /// model's distribution is untouched up to the tag, the same class as
@@ -406,7 +406,7 @@ const ACTION_STOP: &str = "</action>";
 /// every memory-off prompt — which is every prompt any frozen instrument
 /// ever produces — is byte-identical to what it rendered before the organ
 /// existed. `tests/memory_render_test.rs` pins that against a real
-/// `run_task` under all four lenses.
+/// `run_task` under `V1` to `V4`.
 ///
 /// Deliberately does no SILENT windowing or truncation. The pager's own
 /// `infer` is what refuses — with arithmetic — a prompt too large for the
@@ -667,7 +667,7 @@ fn propose_action<S: Substrate>(
     step: u32,
 ) -> ProposeOutcome {
     // Protocol §11 (Amendment 3): the substrate stop sequence applies ONLY
-    // to `V3` task-loop turns — computed once per call (not per attempt)
+    // to task-loop turns under `V3` and up — computed once per call (not per attempt)
     // since `spec.envelope` never changes across re-asks.
     let stop = spec.envelope.action_stop().then_some(ACTION_STOP);
     for attempt in 1..=MAX_PARSE_ATTEMPTS {

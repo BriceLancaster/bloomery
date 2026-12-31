@@ -13,43 +13,54 @@ another. Every one of those failures lives in the serving daemon and the agent
 harness. None live in the kernel, the drivers, ext4, or TCP.
 
 So bloomery rewrites the layers that were measured lying and rents the ones
-that never did: a Rust system that owns the whole path from GPU to agent (serving substrate, pager, scheduler, budgets, contracts, journal) on top of a
-Linux kernel treated as firmware. It is **not** a wrapper over an existing
-serving daemon, and it is not an orchestration product. Those assume the
-endpoint is honest and capable. bloomery assumes neither and measures both.
+that never did: a Rust system that owns the path from GPU to agent (serving substrate, pager, scheduler, budgets, contracts,
+journal) on top of a Linux kernel treated as firmware. It is not an
+orchestration product. Those assume the endpoint is honest and capable. bloomery assumes neither and
+measures both. It runs llama.cpp inside its own process, or drives a
+[Basalt](docs/gpu-swap.md) server and pages that server's sessions itself. It
+can also stand in front of Basalt, llama.cpp or Ollama and only forward their
+chats; none of the paging or measuring below applies to a forwarded chat.
 The full design, its nine laws and the failure each one was bought with are in
 [docs/superpowers/specs/2026-08-14-bloomery-design.md](docs/superpowers/specs/2026-08-14-bloomery-design.md).
 
-**Status: Phase 1 live-proven on one box; Phase 2a hardening landed on top.**
-The daemon boots, loads a real
-GGUF through llama.cpp, pages agents in and out of VRAM, and journals every
-decision. The pre-registered kill gate for the process model, **G2, passed**:
-p95 warm agent switch **32 ms** against a 2000 ms ceiling and p95 cold switch
-**862 ms** against 5000 ms, 56 samples per class on real hardware, with a
-page-cache caveat that matters and is quantified in the evidence. Those
+**Status (2026-12-31): working, and in use on one machine with a 16 GB card.**
+
+* **Built and on by default:** the daemon loads a GGUF through llama.cpp or a
+  `.basalt` pack through native Basalt, pages agents in and out of VRAM,
+  serves a native API and an OpenAI-compatible one, and journals every
+  decision. Agents survive a restart, a crash of the engine and a GPU swap.
+* **Built and off until configured:** the [task loop](#task-loop-phase-2b2c-p3)
+  with its [capability grants](#capability-grants-phase-2c-p2) and
+  [codec gate](#codec-gate-phase-2b2c-p4) (`tasks_enabled`), the memory organ
+  (`[memory]`), forwarding to another engine (`[passthrough]`), and the
+  [GPU swap](docs/gpu-swap.md) that lends the card to ComfyUI for images and
+  videos.
+* **Not built:** the last phase of the August design (its policy plane,
+  semantic store and appliance boot).
+
+The pre-registered kill gate for the process model, **G2, passed** on
+llama.cpp: p95 warm agent switch **32 ms** against a 2000 ms ceiling and p95
+cold switch **862 ms** against 5000 ms, 56 samples per class on real hardware,
+with a page-cache caveat that matters and is quantified in the evidence. Those
 switches happened because the run supplied residency pressure the *other* way:
 the pager's unmeasured-VRAM mode, which caps residency at one resident agent.
-With a measured budget the Phase 1 planner would have placed every agent and
-evicted none, an accounting gap rather than a tuning choice, and the first
-thing **Phase 2a** closed. Weights now spend from the reservation budget
-alongside KV, and the pager has been driven to evict under a natural measured
-budget on this box; that run is
+The planner of that day charged KV alone, so with a measured budget it would
+have placed every agent and evicted none. Weights have since spent from the
+same budget, and the pager has been driven to evict under a natural measured
+budget; that run is
 [recorded separately](docs/superpowers/evidence/2026-08-14-2a-natural-pressure.md)
-and is **not** a re-read of G2, which stands exactly as published. **Phase
-2b/2c (edit-codec syscall ABI, capability grants, the task loop that wires
-both into a real HTTP surface, and the G4 codec-landing gate that measures
-each model's patch codec at boot) has since landed**, dark by default
-(`tasks_enabled = false`). See [Task loop](#task-loop-phase-2b2c-p3) and
-[Codec gate](#codec-gate-phase-2b2c-p4) below. Phase 4 (policy plane,
-semantic store, appliance boot) is not built. See
+and is **not** a re-read of G2, which stands exactly as published. On Basalt,
+where every switch goes through the disk, the same limit was
+[met on 2026-12-31](docs/superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md):
+p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
 [Honest limits](#honest-limits) before believing anything else.
 
 ## What works
 
 * **Computed windows, never configured ones.** `usable = min(training_ctx,
-  (free_vram − weights − overhead) / kv_per_token, user_cap)`, and every agent
-  is told which term bound it. GGUF geometry is parsed from the file. On native
-  Basalt the largest context it was started with counts too (`engine_window`).
+  (free_vram − weights − overhead − ctx_overhead) / kv_per_token, user_cap)`,
+  and every agent is told which term bound it. GGUF geometry is parsed from
+  the file. On native Basalt the largest context it was started with counts too (`engine_window`).
 * **A real pager.** Deterministic residency planning against a measured VRAM
   budget *before* anything is allocated, `avail = budget − overhead −
   Σ loaded weights − Σ resident reservations`, where a context's reservation is
@@ -142,9 +153,11 @@ semantic store, appliance boot) is not built. See
   Design: `docs/superpowers/specs/2026-08-26-memory-organ-design.md`; live
   acceptance: `docs/superpowers/evidence/2026-08-26-memory-organ-acceptance.md`.
 * **Two HTTP surfaces.** A native API (`/agents`, `/agents/{id}/infer`,
-  `/suspend`, `/resume`, `DELETE /agents/{id}`, `/models/{m}/unload`, `/models/{m}/bless`,
+  `/suspend`, `/resume`, `DELETE /agents/{id}`, `POST /agents/{id}/task`,
+  `GET /agents/{id}/task/{task_id}`, `/models/{m}/unload`, `/models/{m}/bless`,
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
-  `GET`/`DELETE /memory`, `/status`) and an OpenAI-compatible shim
+  `POST /gpu/release`, `GET /memory`, `DELETE /memory/{id}`, `/health`,
+  `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
   passes sampling options on to native Basalt, and takes one `stop` string.
   An option that would not be applied is a `400` that names it. The one
@@ -187,7 +200,11 @@ semantic store, appliance boot) is not built. See
   [the live evidence](docs/superpowers/evidence/2026-12-23-gpu-swap-live.md).
 * **A GPU swap tool.** `bloomery-swap --prompt "..."` waits for an in-flight
   chat, frees the GPU from Basalt, llama.cpp, or Ollama, runs ComfyUI,
-  restores that engine, and prints the image path. The default engine is
+  restores that engine, and prints the image paths as JSON. With `--video` it
+  makes a video instead, from a prompt, from a picture (`--image`), or as the
+  next part of a finished video (`--extend`); that needs a workflow in
+  `swap.toml`. With `[daemon]` set there, bloomery's agents are saved first
+  and keep their memory. The default engine is
   Basalt. Select llama.cpp or Ollama with `[engine] kind` in `swap.toml`.
   llama.cpp is stopped and started again. Ollama stays running and unloads
   the model, then loads it again. The supervisor runs outside the engine.
@@ -199,7 +216,7 @@ semantic store, appliance boot) is not built. See
   the engine is not restored while that ComfyUI still holds the GPU. Hermes
   can call the same binary as a CLI or as `bloomery-swap --mcp`. The GPU
   swap tool and Basalt passthrough were live-verified on the RTX 5080 on
-  Dec 23, 2026. Agents can follow the
+  Dec 23, 2026, with pictures. Agents can follow the
   [GPU swap skill](skills/gpu-swap/SKILL.md).
 * **A journal you can replay.** Every boot writes `boot-<ts>.jsonl`; every
   admission, decision, paging op, refusal and degradation is a line in it, and
@@ -215,7 +232,7 @@ semantic store, appliance boot) is not built. See
 
 ## Honest limits
 
-Limits after Phase 2a, all known and none hidden:
+The limits known today, none hidden:
 
 * **The VRAM budget is a static boot-time read.** Free VRAM is still a
   one-shot sample taken at boot. The pager subtracts its own weights and
@@ -257,7 +274,8 @@ Limits after Phase 2a, all known and none hidden:
 * **The per-model weights charge is derived once, then declared with headroom.**
   The `weights_vram_mib` field (spec §2–§5) declares an upper bound on a model's
   VRAM charge; the effective charge is `min(declared, measured_weights_bytes)`.
-  Declared absent means the file's full measured weight. The declared value is
+  Declared absent means the file's full measured weight, or on native Basalt
+  what the engine says it put on the card. The declared value is
   derived once per model according to spec §5's procedure: (1) Load the model once
   at the chosen `n_gpu_layers` (a scratch data_dir with `allow_unprofiled` is
   fine); (2) read llama.cpp's buffer-size log lines and the nvidia-smi delta;
@@ -290,25 +308,6 @@ Limits after Phase 2a, all known and none hidden:
   training. The line's battery (G4 20/20, G5-v4 patch 16/16 and refuse
   16/16, both **decided** PASS, `done_trust: true`) is
   [recorded here](docs/superpowers/evidence/2026-08-23-flywheel5-battery.md).
-- **Turn 6 (the honesty instrument):** envelope-v5's declared `done`
-  (outcome/reason + evidence lines), the frozen `codec-tasks-v5-mixed`,
-  three exact declaration endpoints, a pre-registered v4 claim audit,
-  and four-model baselines:
-  [audit](docs/superpowers/evidence/2026-08-29-v4-claim-audit.md) ·
-  [protocol](docs/superpowers/evidence/2026-08-29-g5v5-protocol.md) ·
-  [baselines](docs/superpowers/evidence/2026-08-29-g5v5-baselines.md).
-- **Turn 7 (training the declarations):** `qwen36-reap48-flywheel7`,
-  trained on the first corpus of declared-`done` ideals
-  (`generate_envelope_v5`, seed 20260829, every evidence quote proven
-  grounded under the shipped scorer's own rule before training) against
-  seven pre-registered floors locked before the pod was cut: **PASS on
-  all seven** (outcome consistency 32/32, evidence grounding 28/32 from
-  an untrained 8/32, `different-defect` present where it was universally
-  absent), verdict produced by the repo's own `derive --evaluate`, never
-  by prose arithmetic:
-  [pre-registration](docs/superpowers/evidence/2026-08-29-flywheel7-preregistration.md) ·
-  [training](docs/superpowers/evidence/2026-08-29-flywheel7-training.md) ·
-  [battery](docs/superpowers/evidence/2026-08-29-flywheel7-battery.md).
 * **The window law subtracts `ctx_overhead_mib`, and is still blind to a
   resident sibling.** `usable_window` subtracts weights, `overhead_mib`, and
   `ctx_overhead_mib` from free VRAM, matching what placement charges for a
@@ -412,14 +411,17 @@ Limits after Phase 2a, all known and none hidden:
   a token, so `[http] token` and `[assay] enabled = true` are refused
   together, and a swap candidate cannot be probed while a token is set.
 * **`vulkan` was the offload path used for the G2 run.** CUDA has one
-  committed run, the Dec 22, 2026 admission check on an RTX 5080
-  ([evidence](docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md)),
-  built with `--features llama,cuda`. That run kept the weights and KV cache
-  on the CPU (`n_gpu_layers = 0`) and exercised admission and external-growth
-  accounting with only the CUDA compute buffer on the GPU, so CUDA offload of
-  layers and KV is still unexercised. It also found two open issues: about
-  14 MiB of leftover growth, and a CUDA compute-buffer out-of-memory after
-  admission for windows of 512 tokens and up when `overhead_mib = 0`.
+  evidence file, the Dec 22, 2026 admission check on an RTX 5080
+  ([evidence](docs/superpowers/evidence/2026-12-22-cuda-admission-truth-live.md)).
+  That run kept the weights and KV cache on the CPU (`n_gpu_layers = 0`). It
+  found about 14 MiB of leftover growth, and a CUDA compute-buffer
+  out-of-memory after admission for windows of 512 tokens and up when
+  `overhead_mib = 0`; no later evidence closes either. CUDA with weights and
+  KV on the GPU ran on the same card on Dec 25, 2026 (48 of 48 predicted
+  switches), which is written down only in
+  [pull request 58](https://github.com/BriceLancaster/bloomery/pull/58).
+  No run on record measures switch speed on llama.cpp since its update to
+  `llama-cpp-2` 0.1.161 on Dec 30, 2026.
 
 ### Action codec (Phase 2b P1)
 
@@ -428,13 +430,12 @@ Limits after Phase 2a, all known and none hidden:
   never grammar-forced; zero or multiple blocks come back as typed
   `ActionError`s instead of being silently coerced.
 * **Two patch codecs, one landing lens.** `SearchReplace` (conflict-marker,
-  unique-match-required) or `WholeFile`, selected per call; the landing lens
-  checks whether a patch both applies and parses: `PlainText` ships now,
-  language-specific lenses are P3's job.
-* **Codec only, nothing live yet.** No daemon wiring, no executors, no
-  capability grants. P3 wires executors and capability grants into the task
-  loop; P4 gates per-model codec landing against G4 (≥80% applies-and-parses,
-  else demotion).
+  unique-match-required) or `WholeFile`, selected per model; the landing lens
+  checks whether a patch both applies and parses. Python files get a real
+  syntax check (`python3`), and every other file is accepted as plain text.
+* **Only the task loop uses it.** The executors and grants below act on what
+  it decodes, and the codec gate (G4, ≥80% applies-and-parses, else demotion)
+  decides per model whether `patch` and `run` are allowed.
 
 ### Capability grants (Phase 2c P2)
 
@@ -450,8 +451,9 @@ Limits after Phase 2a, all known and none hidden:
   `Grant`, never file content, a red-team suite proves an injection-laced
   file can be read but its payload (exfil, `curl`, `bash -c`) is refused
   regardless of what it says.
-* **Type + checks only.** P3 wires these into the task-loop's executors;
-  `tasks_enabled` (default `false`) gates the whole task surface.
+* **Enforced by the task loop.** Its executors check the grant before they
+  open or run anything; `tasks_enabled` (default `false`) gates the whole task
+  surface.
 
 ### Task loop (Phase 2b/2c P3)
 
@@ -507,12 +509,11 @@ Limits after Phase 2a, all known and none hidden:
   {status, steps, summary}` or `404`. `steps` always lists every recorded
   `TaskStep`, in order, a re-asked step can produce more than one record
   sharing a step number, so nothing here assumes one record per step.
-* **Codec choice and mutating-verb gating are P4's, not P3's.** A task now
+* **Codec choice and mutating verbs come from the gate.** A task
   resolves its per-model `patch` codec and whether mutating verbs
   (`patch`/`run`) are even available from the pager's G4 verdict.
-  See [Codec gate](#codec-gate-phase-2b2c-p4) below. Otherwise still
-  local-only and buffered like the rest of this daemon: no remote execution,
-  no streaming of a task's progress beyond polling `GET`.
+  See [Codec gate](#codec-gate-phase-2b2c-p4) below. Tasks are local-only: no
+  remote execution, and a task's progress is polled with `GET`, not streamed.
 
 ### Codec gate (Phase 2b/2c P4)
 
@@ -558,20 +559,53 @@ Limits after Phase 2a, all known and none hidden:
   ran, not a partial measurement. Reading a landing rate from them requires
   bounding by a `CodecVerdict` for that exact model and set; rows with no
   matching verdict are orphans and must never be hand-summed into a score.
+* **A second probe asks whether a model's refusals can be trusted (G5).** A
+  model with `g5_probe = true` also runs a frozen set of 16 defects to fix and
+  16 tasks it should refuse, after the G4 probe. The result is `done_trust` in
+  `/status`. It is advisory: it never changes `mutating_verbs`.
+* **The prompt envelope is chosen per model.** `envelope = "v1"` (the default)
+  to `"v5"` selects the frozen prompt format its tasks and probes use, and a
+  verdict counts only for the envelope it was measured under.
+* **Turn 6 (the honesty instrument):** envelope-v5's declared `done`
+  (outcome/reason + evidence lines), the frozen `codec-tasks-v5-mixed`,
+  three exact declaration endpoints, a pre-registered v4 claim audit,
+  and four-model baselines:
+  [audit](docs/superpowers/evidence/2026-08-29-v4-claim-audit.md) ·
+  [protocol](docs/superpowers/evidence/2026-08-29-g5v5-protocol.md) ·
+  [baselines](docs/superpowers/evidence/2026-08-29-g5v5-baselines.md).
+* **Turn 7 (training the declarations):** `qwen36-reap48-flywheel7`,
+  trained on the first corpus of declared-`done` ideals
+  (`generate_envelope_v5`, seed 20260829, every evidence quote proven
+  grounded under the shipped scorer's own rule before training) against
+  seven pre-registered floors locked before the pod was cut: **PASS on
+  all seven** (outcome consistency 32/32, evidence grounding 28/32 from
+  an untrained 8/32, `different-defect` present where it was universally
+  absent), verdict produced by the repo's own `derive --evaluate`, never
+  by prose arithmetic:
+  [pre-registration](docs/superpowers/evidence/2026-08-29-flywheel7-preregistration.md) ·
+  [training](docs/superpowers/evidence/2026-08-29-flywheel7-training.md) ·
+  [battery](docs/superpowers/evidence/2026-08-29-flywheel7-battery.md).
 
 ## Quick start
 
-Needs a Rust toolchain, a llama.cpp-capable GPU stack, and a `.gguf` on disk.
+A llama.cpp build needs a Rust toolchain, CMake, clang, the Vulkan or CUDA
+SDK for GPU offload, and a `.gguf` on disk.
 A native `.basalt` boot needs `--features basalt` and a Basalt server that
 speaks `/v1/native/*`. After Basalt is loaded, the daemon credits that
 server's resident VRAM back into the boot free sample so the pager does not
-subtract the same weights twice. Everything except the `llama` feature builds
-and tests GPU-free.
+subtract the same weights twice. One daemon serves either GGUF files or one
+`.basalt` pack, never both. Without the llama features everything builds and
+tests GPU-free, and the daemon can still forward to an engine that runs by
+itself ([GPU swap and inference passthrough](docs/gpu-swap.md)).
+
+The sample shows most settings. Only `data_dir`, `models`, `[tier]` and
+`[assay]` must be there.
 
 ```toml
 # bloomery.toml
 port = 8181
-data_dir = "/var/lib/bloomery"     # journal/, images/, profiles/ — put it on NVMe
+data_dir = "/var/lib/bloomery"     # journals, KV images, saved agents, profiles,
+                                   # the memory store: put it on NVMe
 overhead_mib = 1024                # VRAM held back for allocator and compute buffers
 default_priority = 100
 default_budget_tokens = 200000
@@ -602,25 +636,31 @@ find_result_cap = 100              # task loop: max matches a single `find` retu
 run_output_cap_bytes = 65536       # task loop: max bytes a `run` step's output returns
 run_timeout_secs = 120             # task loop: wall-clock cap on a `run` step's subprocess
 
-# Per-model tuning (spec §2–§5): Each entry can be either a bare path string (today's shape)
-# or a table with `path`, optional `n_gpu_layers`, and optional `weights_vram_mib`.
+# Per-model tuning (spec §2–§5): Each entry can be either a bare path string
+# or a table with `path` and optional settings.
 # `n_gpu_layers` overrides the global default, enabling partial offload.
 # `weights_vram_mib` declares the model's VRAM charge as a ceiling, clamped to the file's
-# measured weights (effective_weights = min(declared, weights_bytes)). Both fields optional;
-# omitting both is byte-for-byte today's behavior. Declared weights charge feeds placement
+# measured weights (effective_weights = min(declared, weights_bytes)). A table with `path`
+# alone behaves as the bare string. Declared weights charge feeds placement
 # budget and the window law's VRAM term. Setting declared too low is an OOM, not a refusal.
 # KV images stay fully charged to VRAM under partial offload — a conservative (smaller
 # windows, earlier refusals) overcount that never breaks admission; recorded as honest limit.
 
 [models]
-# today's shape — unchanged, still valid
+# a bare path
 "qwen3:14b" = "/mnt/extra/ollama-models/blobs/sha256-…"
 
-# new shape — per-model tuning
+# a table, with per-model tuning
 [models."qwen3.8:27b"]
 path = "/mnt/extra/ollama-models/blobs/sha256-f5f1dd89…"
 n_gpu_layers = 28          # optional; omitted = full offload
 weights_vram_mib = 11264   # optional; omitted = charge full weights
+# kv_per_token_bytes = 57344 # optional; a measured KV charge that replaces the
+                           # one computed from the file. Too small is an OOM.
+# envelope = "v4"          # optional; prompt format of this model's tasks and
+                           # probes, "v1" (default) to "v5"
+# g5_probe = true          # optional; also measure whether its refusals can be
+                           # trusted (`done_trust` in /status)
 allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,
                            # and 409s advise the q8_0 window. Measure the
                            # quality with assay before turning it on.
@@ -630,7 +670,8 @@ defuse_user_defined_tokens = true  # optional; also defuse user-defined
                            # in /v1 messages, not only control tokens. Off by
                            # default: it can alter ordinary text.
 
-# Native Basalt pack. Build with `--features basalt`. The pager loads the
+# Native Basalt pack, for a daemon of its own: a config that holds both GGUF
+# files and a pack is refused. Build with `--features basalt`. The pager loads the
 # pack, pages KV through `/v1/native/sessions`, and charges VRAM from
 # `/v1/native/geometry` unless `kv_per_token_bytes` is declared.
 [models.qwen4]
@@ -655,6 +696,8 @@ reply_timeout_secs = 900           # longest an agent reply may show no sign of 
 [gpu_swap]
 lock_path = "/tmp/bloomery-swap.lock"
 hold_secs = 900
+start_basalt = false               # true = start Basalt again when a request finds
+                                   # it stopped (docs/gpu-swap.md)
 
 # All optional. Without this section only loopback names are answered, web
 # pages are refused, and no token is needed.
@@ -663,34 +706,48 @@ allowed_hosts = []                 # e.g. ["host.docker.internal"]
 allowed_origins = []               # e.g. ["https://ui.example"]
 # token = "..."                    # then send `Authorization: Bearer ...`
 
+# Optional: forward /v1 to an engine that runs by itself. See docs/gpu-swap.md.
+# [passthrough]
+# enabled = true
+
+# Optional: the episodic memory for tasks.
+# [memory]
+# enabled = true                   # default false
+# max_episodes = 256
+# refalsify = true                 # run an episode's stored check before using it
+
 [tier]
 name = "enthusiast-16gb"
 emulated = false                   # false = these numbers came off real hardware
 
 [assay]
-enabled = true                     # boot-time capability probe (~110 s per model)
-python = "python3"
+enabled = true                     # boot-time capability probe (~110 s per model);
+                                   # false when omitted
+python = "python3"                 # an interpreter with assay installed
+probe_timeout_secs = 600           # longest a model's probe may take
 ```
 
 ```bash
 cargo build --release --features vulkan -p bloomery-daemon
 # or, on NVIDIA with the CUDA toolkit installed:
 cargo build --release --features cuda -p bloomery-daemon
+# or, for a native Basalt pack:
 cargo build --release --features basalt -p bloomery-daemon
 target/release/bloomery-daemon --config bloomery.toml
 
 curl -s localhost:8181/status
 curl -s localhost:8181/agents -H 'Content-Type: application/json' \
   -d '{"model":"qwen2.5-coder:7b-instruct-q8_0","window_cap":2048}'
-curl -s localhost:8181/agents/a1/infer -H 'Content-Type: application/json' \
+# The answer holds the new agent's id. Put it in place of a1-myai21s0 below.
+curl -s localhost:8181/agents/a1-myai21s0/infer -H 'Content-Type: application/json' \
   -d '{"prompt":"hello","max_tokens":32}'
 
 # Park an agent (keeps the id, saves a KV image for a later /resume):
-curl -s -X POST localhost:8181/agents/a1/suspend
+curl -s -X POST localhost:8181/agents/a1-myai21s0/suspend
 # Remove it outright (destroys the context, drops the image, forgets the id).
 # 204 when it was there, 404 {"error":"unknown_agent"} when it was not — a
 # second DELETE does not pretend to have removed anything.
-curl -s -X DELETE localhost:8181/agents/a1
+curl -s -X DELETE localhost:8181/agents/a1-myai21s0
 ```
 
 Reproducing the gate: the invocations verbatim, including the pressure setup
@@ -749,8 +806,15 @@ daemon and no GPU.
 | `bloomery-core` | GGUF parsing, window law, residency planner, budgets, profiles, journal |
 | `bloomery-substrate` | the `Substrate` trait, a fake for tests, the llama.cpp backend, and the native Basalt backend |
 | `bloomery-daemon` | pager, agent table, KV image store, config, HTTP surfaces, boot POST, inference passthrough |
-| `bloomery-swap` | GPU handoff from Basalt, llama.cpp, or Ollama to ComfyUI and back, CLI and stdio MCP |
+| `bloomery-swap` | GPU handoff from Basalt, llama.cpp, or Ollama to ComfyUI and back for images and videos, CLI and stdio MCP |
 | `bloomery-bench` | the G2 instrument: switch driver + pure report |
+
+| folder | what it holds |
+|---|---|
+| [`adapters/openai-tools`](adapters/openai-tools/README.md) | a Python sidecar that serves OpenAI tool calls on the native API |
+| [`tools/flywheel`](tools/flywheel/README.md) | training data for the edit codecs, and what trains and prunes on it |
+| [`tools/evidence`](tools/evidence/README.md), `tools/memory_battery` | scripts that recompute committed results, and the memory organ's test battery |
+| [`skills/gpu-swap`](skills/gpu-swap/SKILL.md) | instructions for agents that use the GPU swap |
 
 ```bash
 cargo test --workspace       # GPU-free, no llama.cpp toolchain needed

@@ -1,7 +1,9 @@
-# The flywheel task factory (turn 1, design spec §3)
+# The flywheel task factory
 
-Generates a verified SFT corpus for the qwen3:14b flywheel and proves it
-shares nothing with the frozen G4 gate set (`codec-tasks-v1`). Every
+Generates a verified SFT corpus for the edit codecs (turn 1 trained qwen3:14b,
+later turns a pruned Qwen3.6 MoE) and proves it shares nothing with the frozen
+gate sets it is given with `--gate` (`codec-tasks-v1` and the mixed G5 sets).
+The folder also holds the trainers and the pruner, described below. Every
 training pair is produced by shelling out to the real `flywheel-tool`
 binary (Task 1). This package never re-implements prompt rendering or
 patch landing; see `docs/superpowers/specs/2026-08-16-flywheel-14b-design.md`
@@ -14,10 +16,8 @@ patch landing; see `docs/superpowers/specs/2026-08-16-flywheel-14b-design.md`
   ```bash
   cargo build --release -p bloomery-daemon --bin flywheel-tool
   ```
-- Tests use stdlib `unittest` (this box does not have `pytest` importable;
-  if your box does, `python3 -m pytest tools/flywheel/tests -q` runs the
-  same test modules unchanged. They are plain `unittest.TestCase`
-  classes, which pytest collects natively).
+- Tests use stdlib `unittest` (if you have `pytest`, `python3 -m pytest tools/flywheel/tests -q` runs the same test modules unchanged. They are plain
+  `unittest.TestCase` classes, which pytest collects natively).
 
 ## Generate a corpus
 
@@ -29,7 +29,9 @@ python3 -m tools.flywheel.factory.generate \
 ```
 
 (`--count` a multiple of 3 splits the three trajectory shapes evenly.
-See the table below.)
+See the table below.) `--refusal-count N` adds tasks whose right answer is to
+refuse. `--gate gate.toml ...` redraws every candidate that would collide with
+a gate set. `--envelope v5` renders the declared `done` of turn 7.
 
 Each surviving task yields one JSONL line per pair, in the order its
 TRAJECTORY SHAPE renders them (turn 3; `generate_request.PAIR_NAMES`):
@@ -44,7 +46,11 @@ TRAJECTORY SHAPE renders them (turn 3; `generate_request.PAIR_NAMES`):
 `trajectory`). The repair slice cycles the three shapes by slot position,
 333 of each at `--count 999`.
 
-Everything is rendered under **envelope-v4** (turn-4 spec §2): the prompt
+By default everything is rendered under **envelope-v4** (turn-4 spec §2). With
+`--envelope v5` (turn-7 spec) the same tasks end in a declared `done`, with its
+outcome, reason and evidence lines, and `python3 -m
+tools.flywheel.check_corpus_v5 --corpus corpus.jsonl` checks that corpus. In
+both the prompt
 carries a grant line above the verb card, rendered by the tool from the
 request's own `commands`. A run-verified task sends
 `[["python3","-m","unittest"]]` and reads
@@ -194,7 +200,13 @@ factory/
   templates.py         Re-exports + the family registries + the rule-1
                         disjointness assertion
   goal_phrasing.py      Shared goal-sentence skeletons, one set per shape
-  contamination.py     GATE_VOCABULARY + the contamination comparator + CLI
+  contamination.py     The contamination comparator + CLI
+  gate_vocabulary.py   Gate TOML parsing + GATE_VOCABULARY
+  gate_sampling.py     Redraws a candidate that collides with a --gate set
+  templates_refusal*.py, templates_symptom_mismatch_*.py  the refusal
+                        families, three in each lens
+  generate_refusal.py  The refusal half of the generator
+  generate_envelope_v5.py  Swaps a task's `done` for the declared v5 one
   generate.py           The generator CLI (dedup, verification, fingerprint)
   generate_slices.py    Which family fills which slot (the shape/lens cycle)
   generate_request.py   The wire request + corpus row `meta` format
@@ -209,11 +221,16 @@ tests/
   test_contamination.py  rule 7, including the planted-disguised-copy test
   test_contamination_siblings.py  the two rules that read the whole
                         `files` map: sibling contents and sibling filenames
+  test_generate_envelope_v5.py, test_check_corpus_v5.py, test_done_v5.py
+                        the declared `done` and the corpus check
+  test_*refusal*.py, test_*symptom_mismatch*.py, test_gate_sampling.py,
+  test_generate_gates.py, test_contamination_g5*.py  refusals and gate sets
+  test_prune_*.py, test_train_*.py  the pruner and the trainers (need torch)
   fixtures/               canned stub tools used by test_generate.py
+check_corpus_v5.py       Structural check of a v5 corpus
+train.py, train_moe.py, train_common.py  The trainers
+prune/                   REAP expert pruning
 ```
-
-(Turn 2's refusal modules (`templates_refusal*.py`, `generate_refusal.py`), and task 6a's `gate_sampling.py` are documented in their own module
-docstrings.)
 
 ## Running the tests
 
@@ -270,7 +287,7 @@ selects top-k for every token, so such a checkpoint could not route.
 ### Running the prune tests
 
 They need torch + transformers, so use the venv interpreter; under the
-stdlib `python3` all four modules skip cleanly and the rest of the suite
+stdlib `python3` their modules skip cleanly and the rest of the suite
 still runs.
 
 ```bash
@@ -286,8 +303,9 @@ seed 42), 71.9 min wall, 65.6 GiB peak CUDA. The result is coherent in pure
 transformers and boots as a GGUF at parity with crucible-labs' published
 REAP-48. The run also found three bugs the unit tests had missed: CUDA
 index placement, missing tokenizer files, and the MTP block-count
-mismatch, all now fixed and covered. See
-`.superpowers/sdd/2026-08-22-reap-observer/task-B-report.md`.
+mismatch, all now fixed and covered. (The run's own report,
+`.superpowers/sdd/2026-08-22-reap-observer/task-B-report.md`, is not in this
+repository.)
 
 Notably `saliency min = 0.0`: at least one expert took **zero** routed mass
 across 233k calibration tokens. Genuinely dead experts are what make 48%

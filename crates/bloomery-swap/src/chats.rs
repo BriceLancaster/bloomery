@@ -2,8 +2,8 @@ use std::fs;
 
 /// Count established TCP connections whose local port is `port`.
 ///
-/// Basalt accepts chat on 8081, so an in-flight reply shows up as an
-/// established socket on that local port. Listen sockets are ignored.
+/// The engine accepts chat on its own port (8081 for Basalt), so an in-flight
+/// reply shows up as an established socket on that local port. Listen sockets are ignored.
 pub fn established_on_port(port: u16) -> usize {
     let mut count = 0;
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {

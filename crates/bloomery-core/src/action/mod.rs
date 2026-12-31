@@ -2,7 +2,7 @@
 //!
 //! A model turn carries at most one `<action verb="..." ...>...</action>`
 //! envelope; this tree turns that envelope into a typed [`Action`] the
-//! daemon's task loop (Phase 3) can execute. Task 1 (this file plus
+//! daemon's task loop executes. Task 1 (this file plus
 //! [`envelope`]) owns the envelope scanner and the full `Action`/
 //! `ActionError` vocabulary; verb validation is Task 2, the patch body codec
 //! is Task 3, the applies-and-parses landing lens ([`lens`]) is Task 4, and
@@ -67,8 +67,8 @@ pub enum PatchBody {
     WholeFile { contents: String },
 }
 
-/// Selects which grammar a `patch` verb's body is decoded under. P3 passes
-/// the model profile's configured codec; [`parse_action`] defaults to
+/// Selects which grammar a `patch` verb's body is decoded under. The
+/// daemon passes the codec it selected for the model; [`parse_action`] defaults to
 /// [`PatchCodec::SearchReplace`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PatchCodec {
@@ -123,8 +123,8 @@ pub enum ActionError {
 pub const VERBS: &[&str] = &["read", "find", "patch", "run", "done"];
 
 /// Scan + validate one action end to end, decoding a `patch` verb's body
-/// under `patch_codec`. This is the entry point P3's task loop calls,
-/// passing the model profile's configured codec.
+/// under `patch_codec`. This is the entry point the daemon's task loop
+/// calls, passing the codec selected for the model.
 pub fn parse_action_with_codec(turn: &str, patch_codec: PatchCodec) -> Result<Action, ActionError> {
     let raw = scan_envelope(turn)?;
 
