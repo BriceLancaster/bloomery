@@ -6,6 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use bloomery_core::action::{reading_verb_card, verb_card_for, DoneCard, PatchCodec};
 use bloomery_core::grant::Grant;
 use bloomery_core::journal::{replay, Event, Journal};
 use bloomery_daemon::codec_probe::fixtures::parse_fixture_set;
@@ -260,6 +261,51 @@ fn a_task_that_ran_out_of_room_says_what_used_it_up() {
             && summary.ends_with("; 1 of the model's 2 replies held no single usable action"),
         "{summary}"
     );
+}
+
+fn card_shown(name: &str, grant: &str, passed_the_gate: bool) -> String {
+    let dir = fresh_dir(&format!("chat-card-{name}"));
+    let (sb, _) = sandbox(&dir);
+    let grant = grant.replace("SB", &sb.display().to_string());
+    let mut spec = chat_spec(Grant::from_json(&grant).unwrap(), sb);
+    spec.mutating_verbs = passed_the_gate;
+    let (mut pager, agent) = chat_fixture(&dir, vec![scripted(READ), scripted(DONE)]);
+    assert_eq!(
+        run(&mut pager, &agent, &spec, &dir).status,
+        TaskStatus::Done
+    );
+    let held = held(&pager);
+    let system = held.strip_prefix("<system>").unwrap();
+    let system = system.split_once("</system>").unwrap().0;
+    system.split_once("\n\n").unwrap().1.to_string()
+}
+
+/// Told of `patch` and `run` in a task that allows neither, Qwen3 14B ended
+/// it without opening the file. What the gate shows must stay as it was
+/// measured, and its repairs may write and not run.
+#[test]
+fn a_task_that_may_only_read_is_not_shown_how_to_write() {
+    let whole = verb_card_for(PatchCodec::SearchReplace, true, DoneCard::Summary);
+    let only_reads = r#"{"read_roots":["SB"],"write_roots":[],"commands":[]}"#;
+
+    let card = card_shown("reads", only_reads, true);
+    assert_eq!(card, reading_verb_card().trim_end());
+    assert!(card.contains("from the three below") && !card.contains("## patch"));
+    assert!(card.ends_with("\n\npatch and run are not available in this task"));
+
+    let as_in_the_gate = r#"{"read_roots":["SB"],"write_roots":["SB"],"commands":[]}"#;
+    assert_eq!(card_shown("writes", as_in_the_gate, true), whole.trim_end());
+    let runs = r#"{"read_roots":["SB"],"write_roots":[],"commands":[["true"]]}"#;
+    assert_eq!(card_shown("runs", runs, true), whole.trim_end());
+
+    // A model that failed the gate hears that it did, whatever the grant.
+    let demoted = verb_card_for(PatchCodec::SearchReplace, false, DoneCard::Summary);
+    for (name, grant) in [
+        ("reads-failed", only_reads),
+        ("writes-failed", as_in_the_gate),
+    ] {
+        assert_eq!(card_shown(name, grant, false), demoted.trim_end());
+    }
 }
 
 const ONE_REPAIR: &str = r#"

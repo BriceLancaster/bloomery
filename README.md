@@ -615,8 +615,9 @@ The limits known today, none hidden:
   at its first action, and each step replaces the conversation so far, so it is
   in the window once. v1 to v5 send one text that grows, and add all of it to
   the window at every step. A model whose chat format is not known cannot use
-  v6: its tasks end as `Error` and say so, and it stays unmeasured. No model has
-  been measured under v6 yet.
+  v6: its tasks end as `Error` and say so, and it stays unmeasured. A task that
+  may write nothing and run nothing is told of `read`, `find` and `done` alone.
+  Qwen3 14B landed 18 of the 20 repairs under v6 (Dec 31, 2026).
 * **Turn 6 (the honesty instrument):** envelope-v5's declared `done`
   (outcome/reason + evidence lines), the frozen `codec-tasks-v5-mixed`,
   three exact declaration endpoints, a pre-registered v4 claim audit,

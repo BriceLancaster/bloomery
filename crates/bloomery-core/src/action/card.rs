@@ -83,6 +83,36 @@ const READ_FIND_SECTIONS: &str = r#"## read — read a file, optionally a line r
 const READ_ONLY_NOTICE: &str =
     "patch and run are not available in this task (this model is read-only under gate G4)";
 
+/// The same for a task whose grant lets it change nothing and run nothing,
+/// on a model that passed the gate.
+const READING_TASK_NOTICE: &str = "patch and run are not available in this task";
+
+/// The verb card of an envelope-v6 task that may only read (protocol §12):
+/// the read-only card with its own reason. Shown `patch` and `run` in such a
+/// task, Qwen3 14B ended it at once without opening the file (GPU run,
+/// Dec 31, 2026).
+pub fn reading_verb_card() -> String {
+    read_only_card(SUMMARY_DONE_SECTION, READING_TASK_NOTICE)
+}
+
+fn read_only_card(done_section: &str, notice: &str) -> String {
+    format!(
+        r#"# Action verbs
+
+Exactly one action per turn: exactly one action block from the three below,
+nothing more. Narration before it is fine; a second action block in the same
+turn is a single MultipleActions error (not applied piecemeal), and no
+action block at all is NoAction.
+
+{READ_FIND_SECTIONS}
+
+{done_section}
+
+{notice}
+"#
+    )
+}
+
 /// Builds the human-readable verb reference: a heading, the exactly-one-
 /// action rule, and one worked `<action>` example per available verb.
 ///
@@ -107,21 +137,7 @@ pub fn verb_card_for(patch_codec: PatchCodec, mutating: bool, done_card: DoneCar
     if !mutating {
         // The demoted branch carries the SAME done selection (turn-6 spec
         // §3.1: a demoted v5 task still ends with a declared done).
-        return format!(
-            r#"# Action verbs
-
-Exactly one action per turn: exactly one action block from the three below,
-nothing more. Narration before it is fine; a second action block in the same
-turn is a single MultipleActions error (not applied piecemeal), and no
-action block at all is NoAction.
-
-{READ_FIND_SECTIONS}
-
-{done_section}
-
-{READ_ONLY_NOTICE}
-"#
-        );
+        return read_only_card(done_section, READ_ONLY_NOTICE);
     }
 
     let patch_example = match patch_codec {
