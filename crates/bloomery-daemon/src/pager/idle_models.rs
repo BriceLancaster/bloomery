@@ -20,7 +20,7 @@
 //! model it would displace is the one in use.
 
 use bloomery_core::scheduler::Resident;
-use bloomery_substrate::{ChatTurn, KvCacheType, Substrate};
+use bloomery_substrate::{ChatTurn, Substrate};
 
 use super::journal as jrnl;
 use super::{Pager, PagerError};
@@ -137,43 +137,9 @@ impl<S: Substrate> Pager<S> {
         Ok(true)
     }
 
-    /// How much of the card the agent of one `/v1` call on `model` leaves to
-    /// other loaded models. All they hold, so that two models that fit beside
-    /// each other stay loaded, unless this chat may then be too long for its
-    /// window: idle models are not counted in that case, and make room.
-    pub(super) fn weights_to_leave(
-        &mut self,
-        model: &str,
-        priority: u8,
-        turns: &[ChatTurn<'_>],
-        max_tokens: u32,
-    ) -> Result<u64, PagerError> {
-        let own = self
-            .models
-            .get(model)
-            .filter(|m| m.handle.is_some())
-            .map_or(0, |m| m.effective_weights_bytes());
-        let others = self.loaded_weights_bytes().saturating_sub(own);
-        let idle = total_bytes(&self.idle_models(model, priority, &self.scheduling_residents()));
-        if idle == 0 {
-            return Ok(others);
-        }
-        let kv = self
-            .models
-            .get(model)
-            .map_or(KvCacheType::F16, |m| m.kv_cache_default);
-        let beside = self.window_now(model, kv, None, others)?.tokens;
-        let needed = self.most_tokens(model, turns) + u64::from(max_tokens);
-        Ok(if u64::from(beside) >= needed {
-            others
-        } else {
-            others.saturating_sub(idle)
-        })
-    }
-
     /// More tokens than `turns` will be, or their number where the model is
     /// loaded and can count.
-    fn most_tokens(&self, model: &str, turns: &[ChatTurn<'_>]) -> u64 {
+    pub(super) fn most_tokens(&self, model: &str, turns: &[ChatTurn<'_>]) -> u64 {
         let handle = self.models.get(model).and_then(|m| m.handle);
         turns
             .iter()
