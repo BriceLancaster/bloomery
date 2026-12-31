@@ -381,6 +381,23 @@ fn chat_completions<S: Substrate>(
         );
     }
 
+    // Design law 3 has one exception, and this is it: a grammar for a client
+    // that asked for JSON. The probe never gets one.
+    let grammar = match options.json.filter(|_| !client.is_probe()) {
+        None => None,
+        Some(json) => match p.json_grammar(&json.schema(body)) {
+            Some(Ok(grammar)) => Some(grammar),
+            Some(Err(why)) => return unsupported("response_format", &why),
+            None => {
+                return unsupported(
+                    "response_format",
+                    "only `{\"type\":\"text\"}` is implemented for this engine; structured \
+                     output is not",
+                )
+            }
+        },
+    };
+
     // The next turn of a chat that is still held goes on there. The boot
     // probe always starts afresh, so that two boots measure the same.
     let own_chat = agent_header.is_none() && !client.is_probe();
@@ -486,6 +503,7 @@ fn chat_completions<S: Substrate>(
         // An empty answer is an answer to the boot probe.
         opts.plain_chat = is_plain && !client.is_probe();
         opts.sampling = sampling;
+        opts.grammar = grammar.as_deref();
         let mut hear = stream.as_mut().map(|s| |text: &str| s.hear(text));
         opts.on_text = hear.as_mut().map(|h| h as &mut dyn FnMut(&str));
         opts.reused = Some(&reused);
@@ -887,6 +905,15 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 "chat_template_rejected",
                 format!("the model's chat template refused the messages: {reason}"),
                 Some("messages"),
+            ),
+        ),
+        PagerError::Grammar(reason) => (
+            400,
+            error_envelope(
+                "invalid_request_error",
+                "unsupported_parameter",
+                format!("the engine cannot hold a reply to this schema: {reason}"),
+                Some("response_format"),
             ),
         ),
         PagerError::Substrate(message) => (

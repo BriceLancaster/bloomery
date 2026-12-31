@@ -83,6 +83,11 @@ Each law was bought with a measured failure; the source is named.
    validator that rejects and re-asks; a constrained decoder steers to
    the nearest valid string and deforms the measurement and the output.
    (robigo design rule; black-oxide §54/§56)
+   **One exception (2026-12-31, the owner's ruling):** a `/v1` client that
+   asks for JSON with `response_format` gets a reply held to a grammar, on
+   an engine that can. That can change what the model answers, and the
+   client chose it. A task, a gate, the boot probe and the native API never
+   use one, so nothing measured here comes from a constrained reply.
 4. **Contract enforcement at the model boundary.** Every inference reply
    is validated: token stats present, canary survival on large prompts,
    envelope parses. `ContractViolation` is a first-class error, and
@@ -331,7 +336,8 @@ than hope.
 ## 8. Non-goals (v1 cut list)
 
 - Bare metal (Phase 4 flag only).
-- Binary codec or any grammar-forced decoding.
+- Binary codec or any grammar-forced decoding, except JSON for a `/v1`
+  client that asks (law 3).
 - Vector-primary namespace.
 - Distributed / multi-node anything.
 - GUI (headless appliance; console/SSH + `/v1` + native API).

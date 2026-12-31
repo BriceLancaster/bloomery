@@ -10,7 +10,7 @@ publish = false
 # The real llama.cpp backend. Off by default so the whole workspace test
 # suite stays GPU-free and buildable on a machine with no llama.cpp
 # toolchain: with the feature off, `src/llama.rs` is not even compiled.
-llama = ["dep:llama-cpp-2", "dep:self_cell"]
+llama = ["dep:llama-cpp-2", "dep:self_cell", "dep:serde_json"]
 # Vulkan offload for the llama backend. Forwards to the crate's own
 # `vulkan` feature (llama-cpp-2 0.1.161: `vulkan = ["llama-cpp-sys-2/vulkan"]`).
 # It turns `llama` on: alone it used to compile no backend, so a test run with

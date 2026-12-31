@@ -175,6 +175,9 @@ pub enum SubstrateError {
     /// The model's chat template refused these messages, for example an
     /// unknown role. The request is at fault, not the substrate.
     Template(String),
+    /// The engine cannot use [`InferOptions::grammar`]. The request is at
+    /// fault, and the context holds what it held before the call.
+    Grammar(String),
     /// The caller's [`StopFlag`] ended the generation. The context holds
     /// what it held before the call.
     Stopped,
@@ -267,7 +270,8 @@ pub trait Substrate {
     /// The law-3 ruling (protocol §11): a stop string is *termination, not
     /// constraint* — the model's distribution is untouched up to the tag,
     /// the same class as `max_tokens` and chat-template stop tokens, never
-    /// grammar-forced decoding.
+    /// grammar-forced decoding. The law's one exception is
+    /// [`InferOptions::grammar`].
     ///
     /// `opts.stop_flag` ends it early: the call answers
     /// [`SubstrateError::Stopped`] and the unfinished turn is undone, so the
@@ -284,6 +288,13 @@ pub trait Substrate {
     /// that does not always takes the likeliest token.
     fn samples(&self) -> bool {
         false
+    }
+
+    /// The grammar that holds a reply to `schema`, a JSON schema, for
+    /// [`InferOptions::grammar`]. An error names what in the schema a reply
+    /// cannot be held to. `None` is an engine that cannot do this at all.
+    fn json_grammar(&self, _schema: &str) -> Option<Result<String, String>> {
+        None
     }
 
     /// Whether [`Self::infer_with`] applies [`InferOptions::replaces_from`].

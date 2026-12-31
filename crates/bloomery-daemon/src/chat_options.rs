@@ -30,8 +30,45 @@ pub(crate) struct ChatOptions {
     /// Where the reply ends. It is no part of the reply.
     pub(crate) stop: Option<String>,
     pub(crate) sampling: Sampling,
+    pub(crate) json: Option<Json>,
     /// The first option in `sampling` that a greedy engine does not apply.
     pub(crate) needs_sampling: Option<&'static str>,
+}
+
+/// The JSON a reply has to be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Json {
+    /// Any object.
+    Object,
+    /// What fits the request's schema.
+    Schema,
+}
+
+impl Json {
+    /// The schema, from the request's `body`. It stays as the client wrote
+    /// it, because a reply has its properties in the same order, and a
+    /// [`Value`] forgets that.
+    pub(crate) fn schema(self, body: &str) -> String {
+        #[derive(serde::Deserialize)]
+        struct Request {
+            response_format: Format,
+        }
+        #[derive(serde::Deserialize)]
+        struct Format {
+            json_schema: Named,
+        }
+        #[derive(serde::Deserialize)]
+        struct Named {
+            schema: Box<serde_json::value::RawValue>,
+        }
+        match self {
+            Json::Object => r#"{"type":"object"}"#.to_string(),
+            // `read` found a schema there.
+            Json::Schema => serde_json::from_str::<Request>(body)
+                .map(|r| r.response_format.json_schema.schema.get().to_string())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Fields with no say in the reply: they are about the caller, about billing
@@ -79,6 +116,7 @@ pub(crate) fn read(fields: &Map<String, Value>) -> Result<ChatOptions, Refused> 
                 options.max_tokens = Some(tokens);
             }
             "stop" => options.stop = stop(value)?,
+            "response_format" => options.json = response_format(value)?,
             "temperature" => {
                 sampling.temperature =
                     number("temperature", value, |n| n >= 0.0, "a number of at least 0")?;
@@ -182,6 +220,43 @@ fn stop(value: &Value) -> Result<Option<String>, Refused> {
     }
 }
 
+fn response_format(value: &Value) -> Result<Option<Json>, Refused> {
+    let only = |fields: &Value, known: &[&str]| {
+        let mut names = fields.as_object().into_iter().flat_map(Map::keys);
+        match names.find(|name| !known.contains(&name.as_str())) {
+            Some(name) => Err(refused(
+                "response_format",
+                &format!("`{name}` is not known there and would be dropped"),
+            )),
+            None => Ok(()),
+        }
+    };
+    match value["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object") => {
+            only(value, &["type"])?;
+            Ok(Some(Json::Object))
+        }
+        Some("json_schema") => {
+            let named = &value["json_schema"];
+            only(value, &["type", "json_schema"])?;
+            // Always as strict as `strict` asks for.
+            only(named, &["name", "description", "strict", "schema"])?;
+            if !named["schema"].is_object() {
+                return Err(refused(
+                    "response_format",
+                    "expected a schema in `json_schema.schema`",
+                ));
+            }
+            Ok(Some(Json::Schema))
+        }
+        _ => Err(refused(
+            "response_format",
+            "expected a type of `text`, `json_object` or `json_schema`",
+        )),
+    }
+}
+
 /// The options with one value here.
 fn fixed(name: &str, value: &Value) -> Result<(), Refused> {
     let (same, why) = match name {
@@ -194,10 +269,6 @@ fn fixed(name: &str, value: &Value) -> Result<(), Refused> {
         "logit_bias" => (
             value.as_object().is_some_and(Map::is_empty),
             "token biases are not implemented",
-        ),
-        "response_format" => (
-            value["type"] == "text",
-            "only `{\"type\":\"text\"}` is implemented; structured output is not",
         ),
         "modalities" => (
             value
@@ -267,7 +338,16 @@ mod tests {
             ("logprobs", json!(true)),
             ("top_logprobs", json!(3)),
             ("logit_bias", json!({"50256": -100})),
-            ("response_format", json!({"type": "json_object"})),
+            ("response_format", json!({"type": "xml"})),
+            ("response_format", json!({"type": "json_schema"})),
+            (
+                "response_format",
+                json!({"type": "json_object", "schema": {}}),
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {"schema": {}, "lax": 1}}),
+            ),
             ("modalities", json!(["text", "audio"])),
             ("verbosity", json!("low")),
             ("reasoning_effort", json!("high")),
@@ -293,6 +373,27 @@ mod tests {
             let refused = read_one(json!({ name: value })).expect_err(name);
             assert_eq!(refused.param, name);
         }
+    }
+
+    #[test]
+    fn the_schema_keeps_the_order_it_came_in() {
+        let schema = r#"{"type":"object","properties":{"z":{},"a":{}}}"#;
+        let body = format!(
+            r#"{{"model":"m","response_format":{{"type":"json_schema","json_schema":{{"name":"n","strict":true,"schema":{schema}}}}}}}"#
+        );
+        let fields: Value = serde_json::from_str(&body).unwrap();
+        let json = read(&Map::from_iter([(
+            "response_format".to_string(),
+            fields["response_format"].clone(),
+        )]))
+        .unwrap()
+        .json;
+        assert_eq!(json, Some(Json::Schema));
+        assert_eq!(Json::Schema.schema(&body), schema);
+        let any = read_one(json!({"response_format": {"type": "json_object"}})).unwrap();
+        assert_eq!(any.json, Some(Json::Object));
+        let text = read_one(json!({"response_format": {"type": "text"}})).unwrap();
+        assert_eq!(text.json, None);
     }
 
     #[test]

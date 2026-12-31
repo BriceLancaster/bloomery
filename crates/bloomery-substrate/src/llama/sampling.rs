@@ -1,11 +1,89 @@
 //! How the next token is chosen, from the options of a request.
 
+use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::data::LlamaTokenData;
+use llama_cpp_2::token::data_array::LlamaTokenDataArray;
+use llama_cpp_2::token::LlamaToken;
 
-use crate::Sampling;
+use crate::{InferOptions, Sampling, SubstrateError};
 
 /// llama.cpp's own word for a seed of its choosing.
 const ANY_SEED: u32 = u32::MAX;
+
+/// Picks the tokens of one reply.
+pub(super) struct Choice {
+    sampler: LlamaSampler,
+    grammar: Option<LlamaSampler>,
+}
+
+impl Choice {
+    pub(super) fn new(model: &LlamaModel, opts: &InferOptions<'_>) -> Result<Self, SubstrateError> {
+        let grammar = |text| {
+            LlamaSampler::grammar(model, text, "root")
+                .map_err(|e| SubstrateError::Grammar(format!("llama.cpp cannot use it: {e}")))
+        };
+        Ok(Self {
+            sampler: sampler(opts.sampling, model.vocab().n_tokens(), opts.max_tokens),
+            grammar: opts.grammar.map(grammar).transpose()?,
+        })
+    }
+
+    /// The token after the one whose scores are in row `idx`.
+    pub(super) fn next(
+        &mut self,
+        model: &LlamaModel,
+        ctx: &LlamaContext<'_>,
+        idx: i32,
+    ) -> Result<LlamaToken, SubstrateError> {
+        let Some(grammar) = &mut self.grammar else {
+            return Ok(self.sampler.sample(ctx, idx));
+        };
+        let token = pick_within(&mut self.sampler, grammar, || ctx.token_data_array_ith(idx))
+            .ok_or_else(|| SubstrateError::Infer("no token fits the grammar".to_string()))?;
+        self.sampler.accept(token);
+        // The end of the reply is no part of the grammar.
+        if !model.vocab().is_eog(token) {
+            grammar
+                .try_accept(token)
+                .map_err(|e| SubstrateError::Infer(format!("the grammar lost its place: {e}")))?;
+        }
+        Ok(token)
+    }
+}
+
+/// What `sampler` chooses among the tokens that `grammar` lets through, or
+/// `None` when it lets none through.
+///
+/// Its first choice nearly always fits, and asking the grammar about one token
+/// is quick. Only when it does not is the grammar asked about all of them.
+/// llama.cpp throws where it is told of a token that does not fit, so none
+/// leaves here unchecked.
+fn pick_within(
+    sampler: &mut LlamaSampler,
+    grammar: &mut LlamaSampler,
+    scores: impl Fn() -> LlamaTokenDataArray,
+) -> Option<LlamaToken> {
+    let mut fits = |token| {
+        let mut alone = LlamaTokenDataArray::new(vec![LlamaTokenData::new(token, 1.0, 0.0)], false);
+        alone.apply_sampler(grammar);
+        alone.data[0].logit().is_finite()
+    };
+    let mut all = scores();
+    all.apply_sampler(sampler);
+    if let Some(token) = all.selected_token().filter(|token| fits(*token)) {
+        return Some(token);
+    }
+    let mut left = scores();
+    left.apply_sampler(grammar);
+    left.data.retain(|token| token.logit().is_finite());
+    if left.data.is_empty() {
+        return None;
+    }
+    left.apply_sampler(sampler);
+    left.selected_token()
+}
 
 /// The likeliest token every time, or what `sampling` asks for: penalties
 /// first, then the narrowing in the order llama.cpp's server uses, the
@@ -17,7 +95,7 @@ const ANY_SEED: u32 = u32::MAX;
 ///
 /// The same seed makes the same draws. Without one, no two replies share
 /// theirs.
-pub(super) fn sampler(sampling: Option<&Sampling>, n_vocab: i32, max_tokens: u32) -> LlamaSampler {
+fn sampler(sampling: Option<&Sampling>, n_vocab: i32, max_tokens: u32) -> LlamaSampler {
     let Some(wanted) = sampling else {
         return LlamaSampler::greedy();
     };
@@ -54,9 +132,6 @@ pub(super) fn sampler(sampling: Option<&Sampling>, n_vocab: i32, max_tokens: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llama_cpp_2::token::data::LlamaTokenData;
-    use llama_cpp_2::token::data_array::LlamaTokenDataArray;
-    use llama_cpp_2::token::LlamaToken;
 
     /// Draws `n` tokens from five whose logits fall by one each, and tells
     /// the sampler of each as a reply does.
