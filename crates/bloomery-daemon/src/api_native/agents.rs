@@ -227,7 +227,11 @@ pub(super) fn delete_agent<S: Substrate>(
         Err(poisoned) => return poisoned,
     };
     match p.remove_agent(id, OPERATOR_DELETE_REASON) {
-        Ok(()) => (204, None),
+        Ok(()) => {
+            // Else `/status` lists it for as long as the lock is busy.
+            p.publish_status(None);
+            (204, None)
+        }
         Err(e) => map_error(&e),
     }
 }
