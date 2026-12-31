@@ -66,6 +66,10 @@ pub struct Agent {
     /// A conversation was lost and the agent has not been told yet. Its next
     /// request is refused once (`pager::memory_loss`).
     pub memory_lost: bool,
+    /// Its conversation is only in its token log ([`ImageStore::put_tokens`]),
+    /// because its context vanished or could not be saved. Should the log fail
+    /// it too, that is a loss, not the cold start of a bad image.
+    pub only_tokens: bool,
 }
 
 /// Where an agent's context currently lives.

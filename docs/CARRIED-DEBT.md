@@ -1950,6 +1950,9 @@ requested context window; still unaddressed, unchanged by this turn.
   that held no conversation yet, and every restore failure above, stay cold
   starts and never errors. Brice's choice; the code is
   `pager/memory_loss.rs`.
+  **Narrowed 2026-12-30:** where the substrate lists the tokens a context
+  held, a vanished context loses nothing: the next one reads them again and
+  nobody is refused. The 410 stays for an agent without such a list.
 
 ## memory-battery-v1 (2026-08-27, branch memory-battery)
 

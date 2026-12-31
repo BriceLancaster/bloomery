@@ -79,6 +79,8 @@ pub struct FakeSubstrate {
     fail_next_load: Option<String>,
     /// See [`Self::fail_next_save_state`].
     fail_next_save: Option<String>,
+    /// See [`Self::fail_next_prefill`].
+    fail_next_prefill: Option<String>,
     /// See [`Self::save_images_to_files`].
     image_files: bool,
     /// See [`Self::run_weights_elsewhere`].
@@ -119,6 +121,7 @@ impl FakeSubstrate {
             token_log: false,
             fail_next_load: None,
             fail_next_save: None,
+            fail_next_prefill: None,
             image_files: false,
             weights_elsewhere: false,
             contexts_fail: None,
@@ -129,10 +132,13 @@ impl FakeSubstrate {
 
     /// Makes every context that exists now behave like a session whose
     /// engine died: calls on it fail with [`SESSION_GONE`] and
-    /// [`Substrate::context_alive`] says no. Contexts created later work.
+    /// [`Substrate::context_alive`] says no. Contexts created later work. A
+    /// token log is not in the engine, so it stays.
     pub fn lose_contexts(&mut self) {
         self.gone.extend(self.contexts.keys());
-        self.history.clear();
+        if !self.token_log {
+            self.history.clear();
+        }
     }
 
     fn check_gone(&self, c: CtxHandle) -> Result<(), String> {
@@ -154,6 +160,11 @@ impl FakeSubstrate {
     /// The context itself stays as it was.
     pub fn fail_next_save_state(&mut self, msg: &str) {
         self.fail_next_save = Some(msg.to_string());
+    }
+
+    /// Makes the next `prefill_tokens` fail with `SubstrateError::State(msg)`.
+    pub fn fail_next_prefill(&mut self, msg: &str) {
+        self.fail_next_prefill = Some(msg.to_string());
     }
 
     /// Makes this fake write its images to files itself, the way Basalt does.
@@ -568,6 +579,10 @@ impl Substrate for FakeSubstrate {
             return Ok(false);
         }
         self.log(format!("prefill:c{c}"));
+        self.check_gone(c).map_err(SubstrateError::State)?;
+        if let Some(msg) = self.fail_next_prefill.take() {
+            return Err(SubstrateError::State(msg));
+        }
         let history = self
             .history
             .get_mut(&c)

@@ -19,6 +19,8 @@ pub(super) struct InferReply {
     pub(super) text: String,
     pub(super) prompt_tokens: Option<u32>,
     pub(super) completion_tokens: Option<u32>,
+    /// The tokens the turn added to the session, prompt and all.
+    pub(super) tokens: Option<Vec<i32>>,
     /// Ended early, with the session as it was before.
     #[serde(default)]
     stopped: bool,

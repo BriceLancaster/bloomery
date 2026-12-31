@@ -12,6 +12,9 @@
 //! infer or a save on it answers [`SESSION_GONE`], and what to tell the agent
 //! is the pager's decision. Only [`Substrate::load_state`] opens a new
 //! session by itself: the image it is about to load is the whole memory.
+//!
+//! **The tokens of a session are kept here too** (`tokens`), where Basalt
+//! tells them: they outlive the engine, and a new session can read them.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -32,6 +35,7 @@ use crate::{
 mod image;
 mod owner;
 mod reply;
+mod tokens;
 
 /// How the substrate reaches Basalt.
 #[derive(Debug, Clone)]
@@ -149,6 +153,8 @@ struct CtxSlot {
     model: ModelHandle,
     session_id: String,
     n_ctx: u32,
+    /// Every token the session holds, in order; see [`tokens`].
+    tokens: Option<Vec<i32>>,
 }
 
 /// HTTP-backed [`Substrate`] for a Basalt server that speaks `/v1/native/*`.
@@ -518,12 +524,14 @@ impl Substrate for BasaltSubstrate {
         self.retry_undropped();
         let session_id = self.open_session(&model, n_ctx)?;
         let handle = self.mint();
+        let tokens = self.tells_tokens().then(Vec::new);
         self.ctxs.insert(
             handle,
             CtxSlot {
                 model: m,
                 session_id,
                 n_ctx,
+                tokens,
             },
         );
         Ok(handle)
@@ -612,7 +620,11 @@ impl Substrate for BasaltSubstrate {
                 }
             }
         }
-        let reply = self.read_reply(&slot.session_id, &payload, &mut opts)?;
+        if slot.tokens.is_some() {
+            payload["return_tokens"] = json!(true);
+        }
+        let reply = self.read_reply(&slot.session_id, &payload, &mut opts);
+        let reply = self.log_turn(c, reply)?;
         Ok(Reply {
             text: reply.text,
             prompt_tokens: reply.prompt_tokens,
@@ -686,6 +698,18 @@ impl Substrate for BasaltSubstrate {
     fn load_state_from(&mut self, c: CtxHandle, path: &Path) -> Result<(), SubstrateError> {
         self.load_with(c, |s, session_id| s.load_image(c, session_id, path))
     }
+
+    fn context_tokens(&self, c: CtxHandle) -> Option<Vec<i32>> {
+        self.ctxs.get(&c)?.tokens.clone()
+    }
+
+    fn adopt_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<(), SubstrateError> {
+        self.adopt(c, tokens)
+    }
+
+    fn prefill_tokens(&mut self, c: CtxHandle, tokens: &[i32]) -> Result<bool, SubstrateError> {
+        self.give_tokens(c, tokens)
+    }
 }
 
 impl BasaltSubstrate {
@@ -696,6 +720,10 @@ impl BasaltSubstrate {
         put: impl Fn(&Self, &str) -> Result<(u16, Vec<u8>), SessionFault>,
     ) -> Result<(), SubstrateError> {
         let session_id = self.ctx(c)?.session_id.clone();
+        // An image does not say which tokens are in it; [`Self::adopt`] does.
+        if let Some(slot) = self.ctxs.get_mut(&c) {
+            slot.tokens = None;
+        }
         let result = match put(self, &session_id) {
             Err(SessionFault::Gone(_)) => {
                 let session_id = self
