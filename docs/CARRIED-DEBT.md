@@ -1930,9 +1930,12 @@ requested context window; still unaddressed, unchanged by this turn.
   sample, because a GPU swap restarts it under a new one.
 - **Anti-ratchet**: self-measured (POST) profiles never clamp geometry
   via `measured_ceiling`; external profiles do.
-- **`SendLlama`**: the `unsafe impl Send` lives in the daemon beside
+- ~~**`SendLlama`**: the `unsafe impl Send` lives in the daemon beside
   the mutex that discharges it; Send only, never Sync; actor-thread
-  fallback documented at the impl.
+  fallback documented at the impl.~~
+  **Retired 2026-12-30:** llama-cpp-2 0.1.161 declares `LlamaContext` `Send`
+  and not `Sync` itself, so the wrapper and bloomery's own `unsafe impl` are
+  gone. The lock around the pager stays what keeps two threads apart.
 - **Poisoned pager lock** → sticky named 500s; never `into_inner`.
 - **State restore failures**: size-mismatch/corrupt/stale-digest are
   cold starts, never errors; transient failures re-insert the image

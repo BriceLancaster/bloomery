@@ -29,8 +29,6 @@ pub mod config;
 pub mod digests;
 pub mod drift;
 pub mod http;
-#[cfg(feature = "llama")]
-pub mod llama_send;
 pub mod memory;
 pub mod pager;
 pub mod passthrough;
