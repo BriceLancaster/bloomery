@@ -10,7 +10,7 @@
 //! card, or another agent the room. Both are waited out, because the task
 //! did nothing wrong and its work so far is worth keeping.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bloomery_substrate::contract::VerifiedReply;
@@ -18,6 +18,7 @@ use bloomery_substrate::{ChatTurn, InferOptions, StopFlag, Substrate};
 
 use crate::chat_prompt::{chat_prompt, Template};
 use crate::pager::{Pager, PagerError};
+use crate::queue::TurnQueue;
 use crate::swap_gate::{lock_when_clear_or, LockFault};
 use crate::task::registry::panic_message;
 use crate::task::TaskStepRecord;
@@ -167,6 +168,8 @@ pub(crate) struct Shared<'a, S: Substrate> {
     was_placed: bool,
     /// Told of each step ([`Turns::recorded`]).
     on_step: &'a mut dyn FnMut(&TaskStepRecord),
+    /// The line for the model and the agent's priority in it, once known.
+    line: Option<(Arc<TurnQueue>, u8)>,
 }
 
 impl<'a, S: Substrate> Shared<'a, S> {
@@ -180,6 +183,7 @@ impl<'a, S: Substrate> Shared<'a, S> {
             cancelled,
             was_placed: false,
             on_step,
+            line: None,
         }
     }
 
@@ -245,12 +249,15 @@ impl<S: Substrate> Turns for Shared<'_, S> {
     ) -> TurnResult {
         self.pause(LET_OTHERS_IN);
         let started = Instant::now();
-        let (queue, priority) = {
-            let Ok(pager) = self.pager.lock() else {
-                return Err(TurnError::Broken(LockFault::Poisoned.reason()));
-            };
-            let priority = pager.agent_priority(agent_id).unwrap_or(0);
-            (pager.queue(), priority)
+        let (queue, priority) = match &self.line {
+            Some(line) => line.clone(),
+            None => {
+                let Ok(pager) = self.pager.lock() else {
+                    return Err(TurnError::Broken(LockFault::Poisoned.reason()));
+                };
+                let priority = pager.agent_priority(agent_id).unwrap_or(0);
+                self.line.insert((pager.queue(), priority)).clone()
+            }
         };
         loop {
             if self.cancelled.is_stopped() {
