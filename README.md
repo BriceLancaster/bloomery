@@ -281,6 +281,12 @@ The limits known today, none hidden:
   take turns: suspend or delete one of them. `pinned = true` spares a model, and
   `unload_idle_models = false` all of them. On `/v1` two models that fit side by
   side stay loaded, each with a smaller window, until a chat needs more.
+* **A `/v1` chat takes the room beside the agents, if that is enough for its
+  messages and `max_tokens`.** No agent is moved for it then. A chat that needs
+  more asks for theirs: agents of a lower priority go at once, one of the same
+  priority after `time_share_quantum_secs`, and until then the answer is a `503`
+  that says when to come back. So a `max_tokens` that is far larger than the
+  reply costs a chat its place beside agents.
 * **The per-context runtime reservation is measured after the first context,
   configured before it.** A llama.cpp context costs more than its KV cache: on
   this box, at `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan
