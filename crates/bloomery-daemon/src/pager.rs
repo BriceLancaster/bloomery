@@ -42,6 +42,7 @@ mod priority_hold;
 mod probing;
 mod release;
 mod reuse;
+mod roster;
 mod status;
 mod status_board;
 mod task_config;
@@ -73,6 +74,7 @@ pub use codec_gate::{CodecGateResult, RefusalGateResult};
 pub use drift_watch::BlessError;
 pub use error::PagerError;
 pub use release::GpuRelease;
+pub use roster::UnusedAgent;
 pub use status::{
     AgentInfo, AgentStatus, CodecGateStatus, ModelStatus, RefusalGateStatus, StatusReport,
     TierStatus,
@@ -911,6 +913,7 @@ impl<S: Substrate> Pager<S> {
             kept_chat: false,
             on_task: std::sync::Weak::new(),
             one_call: false,
+            last_used: roster::now(),
         });
         Ok(info)
     }
@@ -1128,6 +1131,7 @@ impl<S: Substrate> Pager<S> {
         if self.table.get(id).is_some_and(|a| a.kept_chat) {
             return Err(PagerError::UnknownAgent(id.to_string()));
         }
+        self.mark_used(id);
         self.refuse_lost_memory(id)?;
         let not_said = std::cell::Cell::new(None);
         let InferOptions {
@@ -1283,6 +1287,7 @@ impl<S: Substrate> Pager<S> {
             .get_mut(id)
             .expect("agent existence checked at entry");
         agent.budget.charge(charged);
+        agent.last_used = roster::now();
         agent.holds_memory = true;
         agent.chat = chat;
         jrnl::infer_completed(&mut self.journal, id, &verified, reused.get())?;
@@ -1395,6 +1400,7 @@ impl<S: Substrate> Pager<S> {
     /// If its context turns out to be gone, there is nothing to save, and
     /// this request is the one that is told so ([`memory_loss`]).
     pub fn suspend(&mut self, id: &str) -> Result<(), PagerError> {
+        self.mark_used(id);
         self.page_out(id)?;
         self.refuse_lost_memory(id)
     }
@@ -1416,6 +1422,7 @@ impl<S: Substrate> Pager<S> {
 
     /// Makes `id` resident without inferring.
     pub fn resume(&mut self, id: &str) -> Result<(), PagerError> {
+        self.mark_used(id);
         self.refuse_lost_memory(id)?;
         self.resident_with_memory(id).map(|_| ())
     }

@@ -119,7 +119,7 @@ pub(crate) fn bad_request(e: serde_json::Error) -> ApiResult {
 /// The same shape for a request this layer refuses for a reason `serde` never
 /// raised — today, a `gguf_path` naming bytes that cannot be read. One
 /// spelling of `bad_request`, whoever noticed.
-pub(super) fn bad_request_message(message: String) -> ApiResult {
+pub(crate) fn bad_request_message(message: String) -> ApiResult {
     (
         400,
         Some(json!({"error": "bad_request", "message": message})),
@@ -151,7 +151,7 @@ pub(crate) fn lock_pager<S: Substrate>(
 
 /// [`lock_pager`] for a route that uses the GPU: it waits for its turn
 /// ([`crate::queue`]) and for a swap to end.
-pub(super) fn lock_pager_for_gpu<'a, S: Substrate>(
+pub(crate) fn lock_pager_for_gpu<'a, S: Substrate>(
     pager: &'a Mutex<Pager<S>>,
     client: &Client,
 ) -> Result<Using<'a, S>, ApiResult> {
@@ -204,7 +204,7 @@ fn poisoned() -> ApiResult {
 /// snapshot the pager published, marked `stale` with its age and what the
 /// pager was doing (see [`StatusBoard`]). Every answer carries `stale`, so a
 /// reader never has to guess which kind it got.
-fn status<S: Substrate>(
+pub(crate) fn status<S: Substrate>(
     pager: &Mutex<Pager<S>>,
     board: Option<&StatusBoard>,
     memory: Option<&MemoryContext>,
@@ -284,7 +284,7 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | `ChatTemplate` | 400 | `{error, message}` |
 /// | `Contract` | 502 | `{error, kind, detail}` |
 /// | `Substrate` | 500 | `{error, message}` |
-fn map_error(e: &PagerError) -> ApiResult {
+pub(crate) fn map_error(e: &PagerError) -> ApiResult {
     let (status, body) = match e {
         PagerError::UnknownModel(model) => (404, json!({"error": "unknown_model", "model": model})),
         PagerError::UnknownAgent(agent) => (404, json!({"error": "unknown_agent", "agent": agent})),

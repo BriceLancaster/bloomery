@@ -52,6 +52,13 @@ pub enum Event {
         remaining: u64,
         requested: u64,
     },
+    /// An operator gave an agent more tokens; `budget_granted` is what it has
+    /// been given in all.
+    BudgetRaised {
+        id: AgentId,
+        added: u64,
+        budget_granted: u64,
+    },
     InferStarted {
         id: AgentId,
         prompt: String,

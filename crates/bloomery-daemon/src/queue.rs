@@ -486,7 +486,8 @@ pub(crate) fn uses_model<'a>(method: &str, segments: &'a [String]) -> Option<Use
     match (method, parts.as_slice()) {
         ("POST", ["v1", "chat", "completions"]) => Some(Use::Reply(None)),
         ("POST", ["agents", id, "infer"]) => Some(Use::Reply(Some(*id))),
-        ("POST", ["agents", _, "suspend" | "resume"])
+        ("POST", ["agents", "clear"])
+        | ("POST", ["agents", _, "suspend" | "resume"])
         | ("DELETE", ["agents", _])
         | ("POST", ["models", _, "unload"]) => Some(Use::Control),
         _ => None,
@@ -707,6 +708,8 @@ mod tests {
             ("POST", "agents/a1/infer", "reply a1"),
             ("POST", "agents/a1/suspend", "control"),
             ("DELETE", "agents/a1", "control"),
+            ("POST", "agents/clear", "control"),
+            ("POST", "agents/a1/budget", "none"),
             ("POST", "models/m/unload", "control"),
             ("GET", "status", "none"),
             ("GET", "v1/models", "none"),

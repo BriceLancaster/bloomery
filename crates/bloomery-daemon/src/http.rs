@@ -32,6 +32,7 @@ pub(crate) mod stream;
 
 use self::client::{Client, Leaving};
 use self::listen::{listen, read_body, BodyError, Place, LIMITS};
+use crate::api_agents;
 use crate::api_memory;
 use crate::api_native;
 use crate::api_task;
@@ -659,6 +660,16 @@ fn dispatch_local<S: Substrate + Send + 'static>(
     } else if let Some(answer) =
         api_task::dispatch(&app.pager, &app.registry, memory, method, segments, body)
     {
+        answer
+    } else if let Some(answer) = api_agents::dispatch(
+        &app.pager,
+        app.board.as_deref(),
+        &app.registry,
+        method,
+        segments,
+        body,
+        client,
+    ) {
         answer
     } else if let Some(answer) = api_memory::dispatch(memory, method, &names) {
         answer

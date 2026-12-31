@@ -291,6 +291,22 @@ pub(crate) fn reservation_measured(
     )
 }
 
+pub(crate) fn budget_raised(
+    j: &mut Journal,
+    id: &str,
+    added: u64,
+    budget_granted: u64,
+) -> Result<(), PagerError> {
+    append(
+        j,
+        &Event::BudgetRaised {
+            id: id.to_string(),
+            added,
+            budget_granted,
+        },
+    )
+}
+
 pub(crate) fn agent_removed(j: &mut Journal, id: &str, reason: &str) -> Result<(), PagerError> {
     append(
         j,
