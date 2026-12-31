@@ -117,6 +117,9 @@ pub struct ModelStatus {
     pub digest: String,
     /// Whether the substrate currently holds weights for this model.
     pub loaded: bool,
+    /// Whether it stays loaded whoever needs the room
+    /// ([`crate::pager::Pager::set_model_pinned`]).
+    pub pinned: bool,
     /// Whether a measured capability profile is attached. `false` means
     /// every request for it is refused unless the daemon is still `posting`
     /// or the operator set `allow_unprofiled` — so this is the field that
@@ -277,6 +280,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 name: name.clone(),
                 digest: m.digest.clone(),
                 loaded: m.handle.is_some(),
+                pinned: m.pinned,
                 profiled: m.profile.is_some(),
                 kv_per_token: m.effective_kv_per_token(),
                 kv_per_token_declared: m.kv_per_token_bytes.is_some(),

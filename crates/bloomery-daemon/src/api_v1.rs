@@ -400,7 +400,7 @@ fn chat_completions<S: Substrate>(
             // needs; they are the pager's (config-wired), never this
             // layer's own constants.
             let (priority, budget) = (p.default_priority(), p.default_budget_tokens());
-            match p.create_call_agent(&req.model, priority, budget) {
+            match p.create_call_agent(&req.model, priority, budget, &turns, max_tokens) {
                 Ok(info) => {
                     p.take_up_anonymous_wait(&info.id, &req.model);
                     (info.id, true)

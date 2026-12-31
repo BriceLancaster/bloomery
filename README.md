@@ -138,7 +138,8 @@ p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
   [the evidence](docs/superpowers/evidence/2026-08-20-swap-candidate-live-2.md).
   **On a tier where the candidate cannot fit beside the resident model,
   unload first.** The pager charges every loaded model's weights to one
-  budget and reclaims only agents' KV, so the candidate's probe requests are
+  budget, and a probe, which takes minutes, does not make it unload the model
+  in use, so the candidate's probe requests are
   refused (`503 residency_refused` on `/v1`) and the job lands as an `infra:`
   report rather than a verdict. `POST /models/{m}/unload`, then the
   swap-candidate POST, is the operator flow, measured live, same evidence
@@ -253,10 +254,15 @@ The limits known today, none hidden:
   first; beyond that it shrinks the room agents are planned into. Residents
   can still be evicted to make room, and a request that does not fit even
   then is refused with the arithmetic.
-* **Weights are charged but never evicted.** They spend from the same budget
-  KV does, so residency planning is honest about them; nothing, however,
-  unloads a model automatically to make room. `POST /models/{m}/unload` is the
-  only thing that credits weights back.
+* **A model in use keeps its weights.** Weights spend from the same budget KV
+  does. When evicting agents does not make enough room for a request, llama.cpp
+  models that nobody is using are unloaded, the least recently used first and
+  as few as it takes; they load again when they are next asked for. A model
+  counts as used while one of its agents is on the card at the priority of the
+  request or a higher one, so agents of the same priority on two models do not
+  take turns: suspend or delete one of them. `pinned = true` spares a model, and
+  `unload_idle_models = false` all of them. On `/v1` two models that fit side by
+  side stay loaded, each with a smaller window, until a chat needs more.
 * **The per-context runtime reservation is measured after the first context,
   configured before it.** A llama.cpp context costs more than its KV cache: on
   this box, at `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan
@@ -633,6 +639,8 @@ kept_chats = 4                     # finished /v1 chats that llama.cpp keeps in
 agent_keep_days = 30               # agents come back after a restart, unless
                                    # nobody used them for this long; 0 ends
                                    # every agent with the daemon
+unload_idle_models = true          # a llama.cpp model that nobody is using is
+                                   # unloaded when another one needs its room
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns
@@ -672,6 +680,8 @@ defuse_user_defined_tokens = true  # optional; also defuse user-defined
                            # tokens such as <think> or <tool_call> written
                            # in /v1 messages, not only control tokens. Off by
                            # default: it can alter ordinary text.
+pinned = true              # optional; stays loaded when another model needs
+                           # the room
 
 # Native Basalt pack, for a daemon of its own: a config that holds both GGUF
 # files and a pack is refused. Build with `--features basalt`. The pager loads the

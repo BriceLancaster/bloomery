@@ -21,6 +21,7 @@ use bloomery_substrate::{
 use crate::agents::{AgentState, Image, ImageFetch};
 
 use super::error::{sub, substrate_msg};
+use super::idle_models::total_bytes;
 use super::journal as jrnl;
 use super::memory_loss::is_context_gone;
 use super::{Pager, PagerError};
@@ -127,9 +128,9 @@ impl<S: Substrate> Pager<S> {
     /// (alongside `id`'s own `kv_bytes`) before planning — the planner then
     /// evicts or refuses against the true cost of admitting this agent, not
     /// just its KV footprint. Once a model is loaded its weights stay
-    /// charged against `loaded_weights_bytes` until an explicit
-    /// [`Pager::unload_model`] call credits them back; there is **no**
-    /// automatic eviction of weights in 2a — only KV contexts are evicted.
+    /// charged against `loaded_weights_bytes` until [`Pager::unload_model`]
+    /// credits them back. Where evicting contexts is not enough, idle models
+    /// are unloaded too (`pager::idle_models`).
     ///
     /// When the budget is unmeasured there is no honest arithmetic left, so
     /// residency falls back to a count cap of one — planned as zero free
@@ -275,6 +276,19 @@ impl<S: Substrate> Pager<S> {
         {
             return self.place(id);
         }
+        // Last, the weights of models nobody uses. Not without a budget, for
+        // then nothing says what they take, and not for a slot, which no
+        // weights give back.
+        let idle = match (budget, slots_full) {
+            (Some(_), None) => self.idle_models(&model, priority, &residents),
+            _ => Vec::new(),
+        };
+        if let Placement::Refuse { reclaimable, .. } = &placement {
+            let missing = to_free.saturating_sub(avail.saturating_add(*reclaimable));
+            if self.unload_idle_model(id, &idle, missing)? {
+                return self.place(id);
+            }
+        }
 
         let outcome = match placement {
             Placement::Fits => {
@@ -292,6 +306,8 @@ impl<S: Substrate> Pager<S> {
                 free, reclaimable, ..
             } => {
                 let needed = demand;
+                // A smaller window would get what idle models hold as well.
+                let reclaimable = reclaimable.saturating_add(total_bytes(&idle));
                 if let Some((victim, waited_ms)) =
                     self.try_time_share(id, priority, &residents, to_free, avail)
                 {
@@ -1133,6 +1149,7 @@ impl<S: Substrate> Pager<S> {
             .get(model)
             .ok_or_else(|| PagerError::UnknownModel(model.to_string()))?;
         if let Some(handle) = entry.handle {
+            self.touch_model(model);
             return Ok(handle);
         }
         let path = entry.path.clone();
@@ -1151,6 +1168,7 @@ impl<S: Substrate> Pager<S> {
         if let Some(entry) = self.models.get_mut(model) {
             entry.handle = Some(handle);
         }
+        self.touch_model(model);
         Ok(handle)
     }
 }
