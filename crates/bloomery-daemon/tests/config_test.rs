@@ -365,15 +365,17 @@ envelope = "{envelope}"
     )
 }
 
-/// All four envelope values parse and resolve to the matching
-/// [`EnvelopeLens`] variant (`"v4"` added by turn 4's spec §2).
+/// Every envelope value parses and resolves to the matching
+/// [`EnvelopeLens`] variant.
 #[test]
-fn envelope_parses_for_all_three_values() {
+fn envelope_parses_for_every_value() {
     for (raw, expected) in [
         ("v1", EnvelopeLens::V1),
         ("v2", EnvelopeLens::V2),
         ("v3", EnvelopeLens::V3),
         ("v4", EnvelopeLens::V4),
+        ("v5", EnvelopeLens::V5),
+        ("v6", EnvelopeLens::V6),
     ] {
         let path = write_temp_toml(&format!("envelope-{raw}.toml"), &envelope_toml(raw));
         let config = load_config(&path).unwrap_or_else(|e| panic!("envelope {raw:?}: {e}"));
@@ -472,6 +474,7 @@ fn conflicting_envelope_and_think_preseed_combos_are_named_errors() {
         ("v3", false), // think_preseed=false with envelope="v3"
         ("v4", false), // think_preseed=false with envelope="v4" (turn 4 §2)
         ("v5", false), // think_preseed=false with envelope="v5" (turn 6 §3.1)
+        ("v6", true),  // think_preseed=true with envelope="v6" (protocol §12)
     ];
     for (envelope, think_preseed) in cases {
         let toml = format!(
@@ -1010,4 +1013,25 @@ fn priority_hold_is_off_by_default_and_parses_when_set() {
     let config = load_config(&path).unwrap();
     assert_eq!(config.priority_hold_secs, Some(300));
     assert_eq!(config.priority_after_hold, 20);
+}
+
+/// A folder that is not absolute would be looked up from wherever the task
+/// works, and a colon would make two of one.
+#[test]
+fn run_path_takes_absolute_folders_only() {
+    let toml = |dir: &str| {
+        format!(
+            "data_dir = \"/tmp/x\"\nrun_path = [\"{dir}\"]\n\
+             tier = {{ name = \"t\", emulated = false }}\nassay = {{ enabled = false }}\n\n\
+             [models]\nm = \"/m.gguf\"\n"
+        )
+    };
+    let good = write_temp_toml("run-path-good.toml", &toml("/opt/venv/bin"));
+    let config = load_config(&good).unwrap();
+    assert_eq!(config.run_path, [std::path::PathBuf::from("/opt/venv/bin")]);
+    for bad in ["venv/bin", "~/venv/bin", "/a:/b"] {
+        let path = write_temp_toml("run-path-bad.toml", &toml(bad));
+        let err = load_config(&path).unwrap_err();
+        assert!(err.contains("run_path") && err.contains(bad), "{err}");
+    }
 }

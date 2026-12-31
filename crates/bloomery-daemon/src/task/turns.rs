@@ -14,8 +14,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bloomery_substrate::contract::VerifiedReply;
-use bloomery_substrate::{InferOptions, StopFlag, Substrate};
+use bloomery_substrate::{ChatTurn, InferOptions, StopFlag, Substrate};
 
+use crate::chat_prompt::{chat_prompt, Template};
 use crate::pager::{Pager, PagerError};
 use crate::swap_gate::{lock_when_clear_or, LockFault};
 use crate::task::registry::panic_message;
@@ -55,12 +56,56 @@ impl std::fmt::Display for TurnError {
     }
 }
 
+/// What one turn asks the model.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask<'a> {
+    /// A text, added to what the agent holds.
+    Text(&'a str),
+    /// The task's whole conversation so far: what the system says, the goal,
+    /// then a reply and its result for each turn already taken.
+    Chat(&'a [ChatTurn<'a>]),
+}
+
+/// A turn that opens its task's conversation has these messages and no more.
+const OPENING: usize = 2;
+
+/// One turn of a conversation, in the chat format of the agent's model.
+fn infer_chat<S: Substrate>(
+    pager: &mut Pager<S>,
+    agent_id: &str,
+    turns: &[ChatTurn<'_>],
+    max_tokens: u32,
+    stop: Option<&str>,
+    stop_flag: &StopFlag,
+) -> TurnResult {
+    if !pager.can_replace() {
+        return Err(TurnError::Broken(
+            "envelope v6 cannot be used: this engine adds to a conversation and never replaces it"
+                .to_string(),
+        ));
+    }
+    let (template, prompt) = chat_prompt(pager, agent_id, turns).map_err(TurnError::Pager)?;
+    if matches!(template, Template::Fallback) {
+        return Err(TurnError::Broken(
+            "envelope v6 cannot be used: this model's chat format is not known".to_string(),
+        ));
+    }
+    let mut opts = InferOptions::new(max_tokens)
+        .with_stop(stop)
+        .with_stop_flag(stop_flag);
+    opts.after_reply = prompt.after_reply.as_deref();
+    let goes_on = turns.len() > OPENING;
+    pager
+        .infer_task_chat(agent_id, &prompt.text, &turns[0], goes_on, opts)
+        .map_err(TurnError::Pager)
+}
+
 /// Where a task's model turns come from.
 pub(crate) trait Turns {
     fn infer(
         &mut self,
         agent_id: &str,
-        prompt: &str,
+        ask: Ask<'_>,
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<VerifiedReply, TurnError>;
@@ -91,13 +136,19 @@ impl<S: Substrate> Turns for Held<'_, S> {
     fn infer(
         &mut self,
         agent_id: &str,
-        prompt: &str,
+        ask: Ask<'_>,
         max_tokens: u32,
         stop: Option<&str>,
     ) -> Result<VerifiedReply, TurnError> {
-        self.pager
-            .infer(agent_id, prompt, max_tokens, stop)
-            .map_err(TurnError::Pager)
+        match ask {
+            Ask::Text(prompt) => self
+                .pager
+                .infer(agent_id, prompt, max_tokens, stop)
+                .map_err(TurnError::Pager),
+            Ask::Chat(turns) => {
+                infer_chat(self.pager, agent_id, turns, max_tokens, stop, &self.never)
+            }
+        }
     }
 
     fn cancelled(&self) -> &StopFlag {
@@ -134,7 +185,13 @@ impl<'a, S: Substrate> Shared<'a, S> {
     /// One turn under the lock. A panic is caught while the guard is still
     /// alive, so that the guard is dropped in the ordinary way: an unwind
     /// through it would poison the pager for every request to come.
-    fn once(&self, agent_id: &str, prompt: &str, opts: InferOptions<'_>) -> TurnResult {
+    fn once(
+        &self,
+        agent_id: &str,
+        ask: Ask<'_>,
+        max_tokens: u32,
+        stop: Option<&str>,
+    ) -> TurnResult {
         let mut pager =
             lock_when_clear_or(self.pager, self.cancelled).map_err(|fault| match fault {
                 LockFault::Unavailable { .. } if self.cancelled.is_stopped() => {
@@ -142,11 +199,25 @@ impl<'a, S: Substrate> Shared<'a, S> {
                 }
                 fault => TurnError::Broken(fault.reason()),
             })?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pager.infer_on_task(agent_id, prompt, opts)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match ask {
+            Ask::Text(prompt) => {
+                let opts = InferOptions::new(max_tokens)
+                    .with_stop(stop)
+                    .with_stop_flag(self.cancelled);
+                pager
+                    .infer_on_task(agent_id, prompt, opts)
+                    .map_err(TurnError::Pager)
+            }
+            Ask::Chat(turns) => infer_chat(
+                &mut pager,
+                agent_id,
+                turns,
+                max_tokens,
+                stop,
+                self.cancelled,
+            ),
         }))
         .map_err(|payload| TurnError::Broken(panic_message(payload.as_ref())))?
-        .map_err(TurnError::Pager)
     }
 
     fn pause(&self, how_long: Duration) {
@@ -167,7 +238,7 @@ impl<S: Substrate> Turns for Shared<'_, S> {
     fn infer(
         &mut self,
         agent_id: &str,
-        prompt: &str,
+        ask: Ask<'_>,
         max_tokens: u32,
         stop: Option<&str>,
     ) -> TurnResult {
@@ -177,10 +248,7 @@ impl<S: Substrate> Turns for Shared<'_, S> {
             if self.cancelled.is_stopped() {
                 return Err(TurnError::Pager(PagerError::Stopped));
             }
-            let opts = InferOptions::new(max_tokens)
-                .with_stop(stop)
-                .with_stop_flag(self.cancelled);
-            let result = self.once(agent_id, prompt, opts);
+            let result = self.once(agent_id, ask, max_tokens, stop);
             let wait = match &result {
                 Ok(_) => {
                     self.was_placed = true;
