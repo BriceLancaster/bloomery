@@ -18,7 +18,9 @@ use bloomery_substrate::Substrate;
 use crate::api_native::{
     bad_request, bad_request_message, lock_pager, lock_pager_for_gpu, map_error, status, ApiResult,
 };
+use crate::http::client::Client;
 use crate::pager::{Pager, StatusBoard, UnusedAgent};
+use crate::queue::{Turn, Using};
 use crate::task::TaskRegistry;
 
 /// `None` for a path that is not one of these routes.
@@ -29,12 +31,13 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     method: &str,
     segments: &[String],
     body: &str,
+    client: &Client,
 ) -> Option<ApiResult> {
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("GET", ["agents"]) => Some(list(pager, board)),
         ("GET", ["agents", id]) => Some(one(pager, board, id)),
-        ("POST", ["agents", "clear"]) => Some(clear(pager, registry, body)),
+        ("POST", ["agents", "clear"]) => Some(clear(pager, registry, body, client)),
         ("POST", ["agents", id, "budget"]) => Some(top_up(pager, id, body)),
         _ => None,
     }
@@ -110,7 +113,12 @@ struct ClearReq {
     dry_run: bool,
 }
 
-fn clear<S: Substrate>(pager: &Mutex<Pager<S>>, registry: &TaskRegistry, body: &str) -> ApiResult {
+fn clear<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    registry: &TaskRegistry,
+    body: &str,
+    client: &Client,
+) -> ApiResult {
     let req: ClearReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return bad_request(e),
@@ -118,9 +126,9 @@ fn clear<S: Substrate>(pager: &Mutex<Pager<S>>, registry: &TaskRegistry, body: &
     // Which ones go is decided under the lock they go under, so nobody can
     // start using one in between.
     let locked = if req.dry_run {
-        lock_pager(pager)
+        lock_pager(pager).map(|p| Using::new(p, Turn::unlimited()))
     } else {
-        lock_pager_for_gpu(pager)
+        lock_pager_for_gpu(pager, client)
     };
     let mut p = match locked {
         Ok(p) => p,

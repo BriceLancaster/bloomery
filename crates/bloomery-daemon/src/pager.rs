@@ -63,6 +63,7 @@ use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, KvCacheType, ModelH
 
 use crate::agents::{model_digest, Agent, AgentState, AgentTable, ChatSpot, ImageStore};
 use crate::digests::DigestCache;
+use crate::queue::{QueueConfig, TurnQueue};
 use crate::{config::EnvelopeLens, task::ExecBounds};
 use error::{sub, substrate_msg};
 use journal as jrnl;
@@ -361,6 +362,9 @@ pub struct Pager<S: Substrate> {
     /// can take the card from it. Kept here so whoever locks the pager to use
     /// the GPU checks it (`swap_gate::lock_when_clear`).
     swap_gate: Option<crate::swap_gate::SwapGateConfig>,
+    /// The line for this pager. Whoever is to use the model waits there
+    /// before it locks the pager.
+    queue: std::sync::Arc<TurnQueue>,
 }
 
 impl<S: Substrate> Pager<S> {
@@ -440,7 +444,23 @@ impl<S: Substrate> Pager<S> {
             task_journal_path: PathBuf::new(),
             profiles_dir: None,
             swap_gate: None,
+            queue: TurnQueue::new(QueueConfig::default()),
         }
+    }
+
+    /// Sets the limits of the line (`config.queue`). For before the pager is
+    /// served: it starts a new, empty one.
+    pub fn set_queue(&mut self, config: QueueConfig) {
+        self.queue = TurnQueue::new(config);
+    }
+
+    pub(crate) fn queue(&self) -> std::sync::Arc<TurnQueue> {
+        std::sync::Arc::clone(&self.queue)
+    }
+
+    /// The priority `id` was created with.
+    pub(crate) fn agent_priority(&self, id: &str) -> Option<u8> {
+        self.table.get(id).map(|agent| agent.priority)
     }
 
     pub(crate) fn set_swap_gate(&mut self, gate: crate::swap_gate::SwapGateConfig) {
