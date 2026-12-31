@@ -22,6 +22,13 @@ use crate::swap_gate::{lock_when_clear_or, LockFault};
 use crate::task::registry::panic_message;
 use crate::task::TaskStepRecord;
 
+/// How long a task stays away from the lock before its next turn, for code
+/// that locks the pager without a word to [`crate::queue`]. A `Mutex` goes to
+/// whoever asks first: a thread that asked again 20 µs after letting go got it
+/// before one that had been waiting in 194 of 200 tries, and between two
+/// re-asks a task has little more to do than that.
+const LET_OTHERS_IN: Duration = Duration::from_millis(5);
+
 /// How long one turn waits for room on the card, as long as a request waits
 /// for a GPU swap by default.
 const ROOM_WAIT: Duration = Duration::from_secs(900);
@@ -236,6 +243,7 @@ impl<S: Substrate> Turns for Shared<'_, S> {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> TurnResult {
+        self.pause(LET_OTHERS_IN);
         let started = Instant::now();
         let (queue, priority) = {
             let Ok(pager) = self.pager.lock() else {
