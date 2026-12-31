@@ -2,6 +2,8 @@
 
 **Date:** 2026-08-14
 **Status:** Design approved in conversation; awaiting written-spec review.
+**Note, 2026-12-31:** this is the design as written on that date. What is built
+today is in the [README](../../../README.md).
 **Working name:** bloomery (the first furnace that smelted iron; same shelf as
 assay, black-oxide, robigo). Rename is cheap until Phase 1 ships.
 
