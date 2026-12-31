@@ -14,12 +14,12 @@ use std::thread;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and the rest of a picture";
 
-/// Every request the fake got, with the starting picture as it was on disk
-/// when the prompt arrived.
+/// Every request the fake got, with the starting picture or video as it was
+/// on disk when the prompt arrived.
 #[derive(Default)]
 struct Seen {
     requests: Vec<(String, Value)>,
-    picture: Option<Vec<u8>>,
+    source: Option<Vec<u8>>,
 }
 
 struct Comfy {
@@ -50,8 +50,11 @@ impl Comfy {
                     _ => json!({}),
                 };
                 let mut log = log.lock().unwrap();
-                if let Some(name) = body.pointer("/prompt/2/inputs/image") {
-                    log.picture =
+                let source = ["image", "file"]
+                    .iter()
+                    .find_map(|input| body.pointer(&format!("/prompt/2/inputs/{input}")));
+                if let Some(name) = source {
+                    log.source =
                         std::fs::read(root.join("input").join(name.as_str().unwrap())).ok();
                 }
                 log.requests.push((path, body));
@@ -97,6 +100,15 @@ impl Comfy {
             .to_string(),
         )
         .unwrap();
+        std::fs::write(
+            self.dir.join("extend.json"),
+            json!({
+                "1": { "class_type": "CLIPTextEncode", "inputs": { "text": "old" } },
+                "2": { "class_type": "LoadVideo", "inputs": { "file": "example.mp4" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
         SwapConfig {
             comfy_port: self.port,
             comfy_dir: self.dir.clone(),
@@ -107,12 +119,17 @@ impl Comfy {
                 text: Some(VideoWorkflow {
                     workflow: text,
                     prompt_node_id: 1,
-                    image_node_id: None,
+                    source_node_id: None,
                 }),
                 picture: Some(VideoWorkflow {
                     workflow: picture,
                     prompt_node_id: 1,
-                    image_node_id: Some(2),
+                    source_node_id: Some(2),
+                }),
+                extend: Some(VideoWorkflow {
+                    workflow: self.dir.join("extend.json"),
+                    prompt_node_id: 1,
+                    source_node_id: Some(2),
                 }),
                 ..VideoConfig::default()
             },
@@ -123,6 +140,12 @@ impl Comfy {
     fn picture(&self) -> PathBuf {
         let path = self.dir.join("cat.png");
         std::fs::write(&path, PNG).unwrap();
+        path
+    }
+
+    fn video(&self, bytes: &[u8]) -> PathBuf {
+        let path = self.dir.join("clip.mp4");
+        std::fs::write(&path, bytes).unwrap();
         path
     }
 
@@ -158,6 +181,10 @@ prompt_node_id = 1
 workflow = "{dir}/picture.json"
 prompt_node_id = 1
 image_node_id = 2
+[video.extend]
+workflow = "{dir}/extend.json"
+prompt_node_id = 1
+video_node_id = 2
 "#,
                 free_port(),
                 self.port
@@ -203,11 +230,35 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     Some((path, serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
-/// What ComfyUI's own SaveVideo leaves in the history.
+/// An MP4 with only what the swap reads: how many frames, and is there sound.
+fn mp4(frames: u32, sound: bool) -> Vec<u8> {
+    let boxed = |kind: &str, body: Vec<u8>| {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend(kind.bytes().chain(body));
+        out
+    };
+    let track = |handler: &str| {
+        let stts = [0, 1, frames, 512].map(u32::to_be_bytes).concat();
+        let hdlr = [&[0; 8], handler.as_bytes()].concat();
+        let minf = boxed("minf", boxed("stbl", boxed("stts", stts)));
+        boxed("trak", boxed("mdia", [boxed("hdlr", hdlr), minf].concat()))
+    };
+    let mut tracks = track("vide");
+    if sound {
+        tracks.extend(track("soun"));
+    }
+    [boxed("ftyp", b"isom".to_vec()), boxed("moov", tracks)].concat()
+}
+
+/// What ComfyUI leaves in the history: its LoadVideo shows the file it
+/// loaded, and its SaveVideo the one it made.
 fn saved_video() -> Value {
     json!({
         "status": { "status_str": "success", "completed": true },
-        "outputs": { "75": {
+        "outputs": { "6": {
+            "images": [{ "filename": "start-1-2.mp4", "subfolder": "bloomery-swap", "type": "input" }],
+            "animated": [true]
+        }, "75": {
             "images": [{ "filename": "clip_00001_.mp4", "subfolder": "video", "type": "output" }],
             "animated": [true]
         }}
@@ -248,9 +299,61 @@ fn a_video_from_a_picture_hands_comfyui_a_copy_and_removes_it() {
     let cfg = comfy.config().for_video(Some(&picture)).unwrap();
     generate(&cfg).unwrap();
 
-    assert_eq!(comfy.seen.lock().unwrap().picture.as_deref(), Some(PNG));
+    assert_eq!(comfy.seen.lock().unwrap().source.as_deref(), Some(PNG));
     assert_eq!(input_files(&comfy), 0, "the copy is temporary");
     assert!(picture.exists());
+}
+
+#[test]
+fn a_longer_video_starts_from_a_copy_and_the_old_one_stays() {
+    let comfy = Comfy::start("extend", saved_video());
+    let old = mp4(121, true);
+    let video = comfy.video(&old);
+    let cfg = comfy.config().for_longer_video(&video).unwrap();
+    assert_eq!(
+        generate(&cfg).unwrap(),
+        comfy.dir.join("output/video/clip_00001_.mp4")
+    );
+
+    let seen = comfy.seen.lock().unwrap().source.take();
+    assert!(seen.as_ref() == Some(&old), "ComfyUI got another file");
+    assert_eq!(input_files(&comfy), 0, "the copy is temporary");
+    assert!(
+        std::fs::read(&video).unwrap() == old,
+        "the old video changed"
+    );
+    let sent = comfy.body("/prompt").unwrap();
+    assert_eq!(sent["prompt"]["1"]["inputs"]["text"], "a cat jumps");
+}
+
+#[test]
+fn a_video_that_cannot_get_longer_is_refused_before_any_swap() {
+    let comfy = Comfy::start("bad-extend", saved_video());
+    let cfg = comfy.config();
+    let fails = |cfg: &SwapConfig, video: &Path, why: &str| {
+        let err = cfg.for_longer_video(video).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+    };
+    let good = mp4(49, true);
+    cfg.for_longer_video(&comfy.video(&good)).unwrap();
+    fails(
+        &SwapConfig::default(),
+        &comfy.video(&good),
+        "[video.extend]",
+    );
+    fails(&cfg, Path::new("clip.mp4"), "full path");
+    fails(&cfg, &comfy.dir.join("gone.mp4"), "no such file");
+    fails(&cfg, &comfy.picture(), "not an MP4");
+    fails(&cfg, &comfy.video(&mp4(48, true)), "at least 49");
+    fails(&cfg, &comfy.video(&mp4(121, false)), "no sound");
+
+    // A node whose file comes from another node can't be given one.
+    let linked = json!({
+        "1": { "class_type": "CLIPTextEncode", "inputs": { "text": "old" } },
+        "2": { "class_type": "SaveVideo", "inputs": { "video": ["1", 0] } }
+    });
+    std::fs::write(comfy.dir.join("extend.json"), linked.to_string()).unwrap();
+    fails(&cfg, &comfy.video(&good), "video node 2");
 }
 
 #[test]
@@ -310,7 +413,7 @@ fn a_bad_request_is_refused_before_any_swap() {
     fails(&cfg, Some(&notes), "not a PNG");
 
     let mut wrong_node = cfg.clone();
-    wrong_node.video.picture.as_mut().unwrap().image_node_id = Some(1);
+    wrong_node.video.picture.as_mut().unwrap().source_node_id = Some(1);
     fails(&wrong_node, Some(&comfy.picture()), "image node 1");
 
     let ui = json!({ "nodes": [], "definitions": { "subgraphs": [{ "id": "a" }] } });
@@ -338,18 +441,49 @@ fn the_command_prints_the_video_path() {
     let file = comfy.dir.join("output/video/clip_00001_.mp4");
     assert_eq!(answer["videos"], json!([file]));
     assert!(answer.get("images").is_none());
-    assert_eq!(comfy.seen.lock().unwrap().picture.as_deref(), Some(PNG));
+    assert_eq!(comfy.seen.lock().unwrap().source.as_deref(), Some(PNG));
 }
 
 #[test]
-fn image_without_video_is_refused() {
-    let comfy = Comfy::start("cli-image", saved_video());
+fn the_command_makes_a_video_longer() {
+    let comfy = Comfy::start("cli-extend", saved_video());
+    let old = mp4(121, true);
+    comfy.video(&old);
     let out = comfy
         .binary()
-        .args(["--prompt", "a cat", "--image", "/tmp/cat.png"])
+        .current_dir(&comfy.dir)
+        .args(["--video", "--prompt", "it lands", "--extend", "clip.mp4"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let file = comfy.dir.join("output/video/clip_00001_.mp4");
+    assert_eq!(answer["videos"], json!([file]));
+    assert!(comfy.seen.lock().unwrap().source.as_ref() == Some(&old));
+}
+
+#[test]
+fn arguments_that_do_not_go_together_are_refused() {
+    let comfy = Comfy::start("cli-bad", saved_video());
+    let clip = comfy.video(&mp4(121, true)).display().to_string();
+    let cat = comfy.picture().display().to_string();
+    for args in [
+        vec!["--image", &cat],
+        vec!["--extend", &clip],
+        vec!["--video", "--image", &cat, "--extend", &clip],
+    ] {
+        let out = comfy
+            .binary()
+            .args(["--prompt", "a cat"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
     assert!(comfy.body("/prompt").is_none());
 }
 
@@ -378,6 +512,7 @@ fn mcp(mut command: Command, calls: &[Value]) -> Vec<Value> {
 fn the_mcp_tool_makes_a_video() {
     let comfy = Comfy::start("mcp", saved_video());
     let picture = comfy.picture();
+    let clip = comfy.video(&mp4(121, true));
     let call = |arguments: Value| {
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "generate_video", "arguments": arguments } })
@@ -388,19 +523,25 @@ fn the_mcp_tool_makes_a_video() {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
             call(json!({ "prompt": "it jumps", "image": picture })),
             call(json!({ "prompt": "it jumps", "image": "/nowhere/cat.png" })),
+            call(json!({ "prompt": "it lands", "extend": clip, "image": null })),
+            call(json!({ "prompt": "it lands", "extend": clip, "image": picture })),
         ],
     );
     let tool = &answers[0]["result"]["tools"][1];
     assert_eq!(tool["name"], "generate_video");
     assert_eq!(tool["inputSchema"]["required"], json!(["prompt"]));
     assert!(tool["inputSchema"]["properties"]["image"].is_object());
+    assert!(tool["inputSchema"]["properties"]["extend"].is_object());
 
-    let text = answers[1]["result"]["content"][0]["text"].as_str().unwrap();
-    let answer: Value = serde_json::from_str(text).unwrap();
     let file = comfy.dir.join("output/video/clip_00001_.mp4");
-    assert_eq!(answer, json!({ "videos": [file] }));
-
-    assert_eq!(answers[2]["result"]["isError"], true);
+    for answer in [&answers[1], &answers[3]] {
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(answer, json!({ "videos": [file] }));
+    }
+    for answer in [&answers[2], &answers[4]] {
+        assert_eq!(answer["result"]["isError"], true);
+    }
 }
 
 #[test]
@@ -422,18 +563,37 @@ fn without_a_video_section_there_is_only_the_picture_tool() {
 fn the_shipped_workflows_fit_the_documented_settings() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows");
     let comfy = Comfy::start("shipped", saved_video());
-    let workflow = |name: &str, image_node_id| {
+    let workflow = |name: &str, source_node_id| {
         Some(VideoWorkflow {
             workflow: folder.join(name),
             prompt_node_id: 5,
-            image_node_id,
+            source_node_id,
         })
     };
     let mut cfg = comfy.config();
     cfg.video.picture = workflow("ltx-2.5-picture.json", Some(6));
     cfg.for_video(Some(&comfy.picture())).unwrap();
+    cfg.video.extend = workflow("ltx-2.5-extend.json", Some(6));
+    cfg.for_longer_video(&comfy.video(&mp4(49, true))).unwrap();
     for name in ["ltx-2.5-text.json", "wan-2.1-1.3b-text.json"] {
         cfg.video.text = workflow(name, None);
         cfg.for_video(None).unwrap();
     }
+}
+
+/// Someone who changes how much of the old video the model gets has to change
+/// it in each of these places.
+#[test]
+fn the_extend_workflow_agrees_with_itself_on_its_frames() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/ltx-2.5-extend.json");
+    let api: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let input = |node: &str, name: &str| api[node]["inputs"][name].clone();
+    let old = input("11", "length").as_i64().unwrap();
+    let new = input("51", "length").as_i64().unwrap();
+    assert_eq!(input("11", "batch_index"), -old);
+    assert_eq!(input("51", "batch_index"), old);
+    assert_eq!(input("24", "expression"), format!("{old} / a"));
+    assert_eq!(input("20", "length"), old + new);
+    assert_eq!((old % 8, (old + new) % 8), (1, 1), "the model's frame grid");
+    assert!(input("21", "frames_number").as_i64().unwrap() > old + new);
 }

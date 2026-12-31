@@ -159,8 +159,10 @@ fn tools(cfg: &SwapConfig) -> Vec<Value> {
             }
         }
     })];
-    let (from_text, from_picture) = (cfg.video.text.is_some(), cfg.video.picture.is_some());
-    if from_text || from_picture {
+    let video = &cfg.video;
+    let (from_text, from_picture) = (video.text.is_some(), video.picture.is_some());
+    let longer = video.extend.is_some();
+    if from_text || from_picture || longer {
         let mut properties = json!({
             "prompt": {
                 "type": "string",
@@ -173,13 +175,27 @@ fn tools(cfg: &SwapConfig) -> Vec<Value> {
                 "type": "string",
                 "description": "Full path of a PNG, JPEG or WebP picture that the video starts from."
             });
-            if !from_text {
+            if !from_text && !longer {
                 required.push("image");
             }
         }
+        if longer {
+            properties["extend"] = json!({
+                "type": "string",
+                "description": "Full path of an MP4 video to make about 5 seconds longer, such as one that this tool made. The prompt then says only what happens and is heard next. The result is a new file with the whole video, and can be extended again. Not together with image."
+            });
+            if !from_text && !from_picture {
+                required.push("extend");
+            }
+        }
+        let what = if longer {
+            "generate one short video or make a finished one longer"
+        } else {
+            "generate one short video"
+        };
         tools.push(json!({
             "name": "generate_video",
-            "description": "Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, generate one short video, then restore that engine. Takes minutes, and no model answers meanwhile. Returns the path of the video file.",
+            "description": format!("Swap the GPU from Basalt, llama.cpp, or Ollama to ComfyUI, {what}, then restore that engine. Takes minutes, and no model answers meanwhile. Returns the path of the video file."),
             "inputSchema": {
                 "type": "object",
                 "properties": properties,
@@ -214,13 +230,17 @@ fn call_tool(
                 .get("prompt")
                 .and_then(Value::as_str)
                 .ok_or("generate_video requires prompt")?;
-            let image = match args.get("image") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(path)) if path.is_empty() => None,
-                Some(Value::String(path)) => Some(PathBuf::from(path)),
-                Some(_) => return Err("image must be the full path of a picture".into()),
-            };
-            let cfg = cfg.for_video(image.as_deref()).map_err(|e| e.to_string())?;
+            let cfg = match (
+                path_argument(&args, "image")?,
+                path_argument(&args, "extend")?,
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err("image and extend can't be used together".into());
+                }
+                (None, Some(video)) => cfg.for_longer_video(&video),
+                (image, None) => cfg.for_video(image.as_deref()),
+            }
+            .map_err(|e| e.to_string())?;
             (cfg, vec![prompt.to_string()])
         }
         _ => return Err(format!("unknown tool {name}")),
@@ -257,6 +277,16 @@ fn call_tool(
             outcome.agent_note.as_deref(),
         )),
         Err(err) => Ok(error_result(cfg.media, &err)),
+    }
+}
+
+/// An optional path. A model may leave it out, or send null or nothing in it.
+fn path_argument(args: &Value, name: &str) -> Result<Option<PathBuf>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) if path.is_empty() => Ok(None),
+        Some(Value::String(path)) => Ok(Some(PathBuf::from(path))),
+        Some(_) => Err(format!("{name} must be the full path of a file")),
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::config::SourceKind;
 use crate::error::SwapError;
 use serde_json::{json, Map, Value};
 
@@ -66,17 +67,36 @@ pub fn set_seeds(api: &mut Value, mut seed: u64) {
     }
 }
 
-/// Have node `node_id` load `name`, a file in ComfyUI's input folder.
-pub fn set_image(api: &mut Value, name: &str, node_id: u32) -> Result<(), SwapError> {
-    api.get_mut(node_id.to_string())
+/// Have node `node_id` load `name`, a file in ComfyUI's input folder. A video
+/// goes into `file` on ComfyUI's own `LoadVideo`, `video` on VideoHelperSuite's.
+pub fn set_source(
+    api: &mut Value,
+    kind: SourceKind,
+    name: &str,
+    node_id: u32,
+) -> Result<(), SwapError> {
+    let (noun, names): (_, &[&str]) = match kind {
+        SourceKind::Picture => ("image", &["image"]),
+        SourceKind::Video => ("video", &["file", "video"]),
+    };
+    let input = api
+        .get_mut(node_id.to_string())
         .and_then(|node| node.get_mut("inputs"))
         .and_then(Value::as_object_mut)
-        .filter(|inputs| inputs.contains_key("image"))
-        .ok_or_else(|| {
-            SwapError::Workflow(format!("image node {node_id} not found, or takes no image"))
-        })?
-        .insert("image".into(), json!(name));
-    Ok(())
+        .and_then(|inputs| {
+            let input = names.iter().find(|name| inputs.contains_key(**name))?;
+            inputs.get_mut(*input)
+        });
+    // A link would mean that another node picks the file.
+    match input {
+        Some(value) if !value.is_array() => {
+            *value = json!(name);
+            Ok(())
+        }
+        _ => Err(SwapError::Workflow(format!(
+            "{noun} node {node_id} not found, or loads no {noun}"
+        ))),
+    }
 }
 
 fn inject_ui_prompt(root: &mut Value, prompt: &str, node_id: u32) -> Result<(), SwapError> {

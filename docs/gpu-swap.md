@@ -57,18 +57,19 @@ second model beside Basalt.
 ## Videos
 
 `--video` runs another workflow in the same swap. The video starts from the
-prompt alone, or from a picture:
+prompt alone or from a picture, or it goes on from a finished video:
 
 ```bash
 bloomery-swap --video --prompt "a red fox trots through fresh snow"
 bloomery-swap --video --prompt "it looks up at the camera" --image ~/fox.png
+bloomery-swap --video --prompt "it runs off into the trees" --extend ~/fox.mp4
 ```
 
 ```json
 {"videos":["/home/brice/AI/ComfyUI/output/video/ltx-2.5-text_00001_.mp4"],"restored_basalt":true}
 ```
 
-Set up one workflow or both in `swap.toml`. Without them there is no video tool,
+Set up one or more workflows in `swap.toml`. Without them there is no video tool,
 and pictures work the same either way.
 
 ```toml
@@ -84,6 +85,11 @@ prompt_node_id = 5
 workflow = "/home/brice/.local/share/bloomery/workflows/ltx-2.5-picture.json"
 prompt_node_id = 5
 image_node_id = 6
+
+[video.extend]
+workflow = "/home/brice/.local/share/bloomery/workflows/ltx-2.5-extend.json"
+prompt_node_id = 5
+video_node_id = 6
 ```
 
 The files are in `crates/bloomery-swap/workflows`:
@@ -92,6 +98,7 @@ The files are in `crates/bloomery-swap/workflows`:
 |---|---|---|
 | `ltx-2.5-text.json` | about 5 s at 1280x704, 24 fps, with sound | LTX-2.5 distilled |
 | `ltx-2.5-picture.json` | the same from a picture, in the picture's shape | LTX-2.5 distilled |
+| `ltx-2.5-extend.json` | a longer copy of an MP4: 5 s more, with sound | LTX-2.5 distilled |
 | `wan-2.1-1.3b-text.json` | 5 s at 832x480, 16 fps, no sound; the small model, for tests | Wan 2.1 1.3B |
 
 They use only nodes that come with ComfyUI (0.50.0). LTX-2.5 has a licence of its
@@ -101,7 +108,7 @@ download, and it asks you to say that a video was made by a model.
 Any other workflow works too. Save it in ComfyUI with **Export (API)**, because the
 swap can't read the subgraphs in a normal save. `prompt_node_id` is the node with
 the prompt, in its `text` or `prompt` input. `image_node_id` is the `LoadImage`
-node. The video may be saved by ComfyUI's SaveVideo or by VideoHelperSuite.
+node, and `video_node_id` the `LoadVideo` node. The video may be saved by ComfyUI's SaveVideo or by VideoHelperSuite.
 
 To load a GGUF model, change node 1 of a workflow. This needs the ComfyUI-GGUF
 nodes:
@@ -110,13 +117,40 @@ nodes:
 "1": { "class_type": "UnetLoaderGGUF", "inputs": { "unet_name": "<file>.gguf" } }
 ```
 
-What differs from a picture:
+### Make a video longer
+
+`--extend` (in MCP: `extend`) takes the full path of an MP4 and makes a new file: the
+whole old video, then about 5 seconds more. The old file stays as it is. Give it the
+new file to go on again, as often as you like. Each round takes about as long as the
+one before, because the model gets only the end of the video.
+
+In the prompt, say what happens and what is heard next, not what is already there.
+
+The model gets the last 49 frames (2 s) and their sound, and both are held fixed while
+it makes what follows. So motion, voices and background sound go on, where the last
+frame alone would lose them. Lightricks' own pipeline makes long videos the same way,
+with 25 frames. What left the picture more than 2 s ago is forgotten, and may look
+different when it comes back.
+
+ComfyUI joins the two parts. The pictures of a video from these workflows are copied,
+not encoded again. The sound is encoded again each time. A video from elsewhere is
+encoded again to match, and its new part is made at about 1280x704 and scaled to its
+size.
+
+Refused before the engine stops: a file that is no MP4, has fewer than 49 frames, has
+no sound, or is stored on its side, as phones do.
+
+To hand over fewer frames, change `49` in nodes 11, 24 and 51 of
+`ltx-2.5-extend.json`, and `length` in node 20 (old and new frames together). Both
+numbers must be a multiple of 8, plus 1.
+
+### What differs from a picture
 
 * The request is checked before the engine stops: the workflow, its nodes, and
   that the picture is a PNG, JPEG or WebP file.
 * Each video gets a new seed. The mp4 holds its workflow with that seed, so
   dropping the file into ComfyUI repeats it.
-* The starting picture is copied into ComfyUI's `input` folder and removed again
+* The starting picture or video is copied into ComfyUI's `input` folder and removed again
   afterwards.
 * A video that takes longer than `generate_wait_secs` is stopped in ComfyUI, and
   the engine comes back.
@@ -136,7 +170,8 @@ mcp_servers:
 ```
 
 The MCP tool is `generate_video`, with `prompt` and, for a video from a picture,
-`image` (its full path). It makes one video per call.
+`image` (its full path), or, to make a video longer, `extend` (the MP4's full path).
+It makes one video per call.
 
 ## Configuration
 

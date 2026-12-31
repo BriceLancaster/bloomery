@@ -64,12 +64,30 @@ impl Media {
     }
 }
 
+/// A file that a video starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub kind: SourceKind,
+    /// The node that loads it.
+    pub node_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Picture,
+    /// A finished video that gets longer.
+    Video,
+}
+
 /// `[video]` in swap.toml: the workflows that make videos (`crate::video`).
 /// Without any, the swap makes pictures only.
 #[derive(Debug, Clone, Default)]
 pub struct VideoConfig {
     pub text: Option<VideoWorkflow>,
     pub picture: Option<VideoWorkflow>,
+    /// Makes a finished video longer.
+    pub extend: Option<VideoWorkflow>,
     /// `None` waits as long as for a picture (`generate_wait_secs`).
     pub generate_wait_secs: Option<u64>,
     /// Extra arguments for a ComfyUI that the swap starts for a video.
@@ -81,8 +99,9 @@ pub struct VideoConfig {
 pub struct VideoWorkflow {
     pub workflow: PathBuf,
     pub prompt_node_id: u32,
-    /// The `LoadImage` node that gets the starting picture.
-    pub image_node_id: Option<u32>,
+    /// The node that loads the starting picture (`LoadImage`) or the video
+    /// that gets longer (`LoadVideo`).
+    pub source_node_id: Option<u32>,
 }
 
 /// Paths, ports, and timeouts. Defaults match Brice's Linux PC.
@@ -122,8 +141,8 @@ pub struct SwapConfig {
     pub comfy_args: Vec<String>,
     /// What `comfy_workflow` makes. [`SwapConfig::for_video`] sets it.
     pub media: Media,
-    /// The starting picture of a video, and the node that loads it.
-    pub source_image: Option<(PathBuf, u32)>,
+    /// What a video starts from, when it is more than a prompt.
+    pub source: Option<SourceFile>,
     pub video: VideoConfig,
     /// bloomery-daemon, asked to save its agents before the engine stops
     /// (`crate::daemon`). `None` leaves them to lose their memory.
@@ -170,7 +189,7 @@ impl Default for SwapConfig {
             prompt_node_id: 5,
             comfy_args: Vec::new(),
             media: Media::Picture,
-            source_image: None,
+            source: None,
             video: VideoConfig::default(),
             daemon: None,
             lock_path: PathBuf::from("/tmp/bloomery-swap.lock"),
@@ -335,10 +354,15 @@ impl SwapConfig {
             self.prompt_node_id = v;
         }
         if let Some(text) = file.video.text {
-            self.video.text = Some(text.into_workflow("video.text", false)?);
+            self.video.text = Some(text.into_workflow("video.text", None)?);
         }
         if let Some(picture) = file.video.picture {
-            self.video.picture = Some(picture.into_workflow("video.picture", true)?);
+            self.video.picture =
+                Some(picture.into_workflow("video.picture", Some(SourceKind::Picture))?);
+        }
+        if let Some(extend) = file.video.extend {
+            self.video.extend =
+                Some(extend.into_workflow("video.extend", Some(SourceKind::Video))?);
         }
         self.video.generate_wait_secs = file.video.generate_wait_secs;
         self.video.comfy_args = file.video.comfy_args;
@@ -507,6 +531,7 @@ struct ComfySection {
 struct VideoSection {
     text: Option<VideoWorkflowSection>,
     picture: Option<VideoWorkflowSection>,
+    extend: Option<VideoWorkflowSection>,
     generate_wait_secs: Option<u64>,
     #[serde(default)]
     comfy_args: Vec<String>,
@@ -517,21 +542,35 @@ struct VideoWorkflowSection {
     workflow: PathBuf,
     prompt_node_id: u32,
     image_node_id: Option<u32>,
+    video_node_id: Option<u32>,
 }
 
 impl VideoWorkflowSection {
-    fn into_workflow(self, table: &str, needs_image: bool) -> Result<VideoWorkflow, SwapError> {
-        if needs_image != self.image_node_id.is_some() {
-            return Err(SwapError::Config(if needs_image {
-                format!("[{table}] needs image_node_id, the node that loads the picture")
-            } else {
-                format!("[{table}] takes no image_node_id; put that workflow in [video.picture]")
-            }));
-        }
+    fn into_workflow(
+        self,
+        table: &str,
+        starts_from: Option<SourceKind>,
+    ) -> Result<VideoWorkflow, SwapError> {
+        let fail = |why: &str| Err(SwapError::Config(format!("[{table}] {why}")));
+        let source_node_id = match (starts_from, self.image_node_id, self.video_node_id) {
+            (Some(SourceKind::Picture), None, _) => {
+                return fail("needs image_node_id, the node that loads the picture")
+            }
+            (Some(SourceKind::Video), _, None) => {
+                return fail("needs video_node_id, the node that loads the video")
+            }
+            (None | Some(SourceKind::Video), Some(_), _) => {
+                return fail("takes no image_node_id; put that workflow in [video.picture]")
+            }
+            (None | Some(SourceKind::Picture), _, Some(_)) => {
+                return fail("takes no video_node_id; put that workflow in [video.extend]")
+            }
+            (_, image, video) => image.or(video),
+        };
         Ok(VideoWorkflow {
             workflow: self.workflow,
             prompt_node_id: self.prompt_node_id,
-            image_node_id: self.image_node_id,
+            source_node_id,
         })
     }
 }
