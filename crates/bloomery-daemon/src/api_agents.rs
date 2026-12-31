@@ -151,6 +151,10 @@ fn clear<S: Substrate>(
             Err(e) => failed.push(json!({"id": agent.id, "message": e.to_string()})),
         }
     }
+    if !req.dry_run {
+        // Else `/status` lists them for as long as the lock is busy.
+        p.publish_status(None);
+    }
     (
         200,
         Some(json!({"cleared": cleared, "failed": failed, "dry_run": req.dry_run})),
