@@ -96,6 +96,8 @@ pub enum PagerError {
     NoReply,
     /// The model's chat template refused the request's messages.
     ChatTemplate(String),
+    /// The engine cannot use the grammar for the JSON a client asked for.
+    Grammar(String),
     Substrate(String),
 }
 
@@ -166,6 +168,7 @@ impl std::fmt::Display for PagerError {
                 "the model ended its reply without a word; the message is not kept"
             ),
             PagerError::ChatTemplate(m) => write!(f, "chat template refused the messages: {m}"),
+            PagerError::Grammar(m) => write!(f, "no JSON to this schema: {m}"),
             PagerError::Substrate(m) => write!(f, "substrate error: {m}"),
         }
     }
@@ -184,7 +187,8 @@ pub(crate) fn substrate_msg(e: &SubstrateError) -> String {
         | SubstrateError::Context(m)
         | SubstrateError::Infer(m)
         | SubstrateError::State(m)
-        | SubstrateError::Template(m) => m.clone(),
+        | SubstrateError::Template(m)
+        | SubstrateError::Grammar(m) => m.clone(),
         SubstrateError::Stopped => "stopped".to_string(),
         SubstrateError::NoReply => "no reply".to_string(),
     }
@@ -193,6 +197,7 @@ pub(crate) fn substrate_msg(e: &SubstrateError) -> String {
 pub(crate) fn sub(e: SubstrateError) -> PagerError {
     match e {
         SubstrateError::Template(m) => PagerError::ChatTemplate(m),
+        SubstrateError::Grammar(m) => PagerError::Grammar(m),
         SubstrateError::Stopped => PagerError::Stopped,
         SubstrateError::NoReply => PagerError::NoReply,
         other => PagerError::Substrate(substrate_msg(&other)),

@@ -36,6 +36,7 @@
 //! safe `state_seq_get`/`state_seq_set` pair cannot be used across a
 //! `Vec<u8>`-shaped trait boundary.
 
+mod json;
 mod reuse;
 mod sampling;
 
@@ -450,6 +451,11 @@ impl Substrate for LlamaSubstrate {
         mut opts: InferOptions<'_>,
     ) -> Result<Reply, SubstrateError> {
         let started = Instant::now();
+        // Before the turn starts: a grammar this vocabulary cannot use must
+        // leave the context alone.
+        let mut choice = self
+            .ctx_arena(c)?
+            .with_dependent(|model, _| sampling::Choice::new(model, &opts))?;
         let start = self.start_turn(c, prompt, &opts)?;
         let replaces_from = opts.replaces_from;
         let arena = self.ctx_arena(c)?;
@@ -457,7 +463,7 @@ impl Substrate for LlamaSubstrate {
             let ctx = contexts
                 .get_mut(&c)
                 .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
-            Ok(generate(model, ctx, start, &mut opts))
+            Ok(generate(model, ctx, start, &mut choice, &mut opts))
         })?;
         let generated = match generated {
             Ok(generated) => generated,
@@ -492,6 +498,10 @@ impl Substrate for LlamaSubstrate {
 
     fn samples(&self) -> bool {
         true
+    }
+
+    fn json_grammar(&self, schema: &str) -> Option<Result<String, String>> {
+        Some(json::grammar_for(schema))
     }
 
     fn can_replace(&self) -> bool {
@@ -748,13 +758,14 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     start: Start,
+    choice: &mut sampling::Choice,
     opts: &mut InferOptions<'_>,
 ) -> Result<Generated, Failure> {
     // Where this call found the cache: everything from here on is ours, so
     // this is exactly the rollback point.
     let entry_pos = ctx.kv_cache_seq_pos_max(SEQ_ID) + 1;
     let mut wrote_cache = false;
-    match generate_from(model, ctx, start, opts, entry_pos, &mut wrote_cache) {
+    match generate_from(model, ctx, start, choice, opts, entry_pos, &mut wrote_cache) {
         Ok(generated) => Ok(generated),
         Err(why) => {
             let stuck = wrote_cache.then(|| roll_back(ctx, entry_pos)).flatten();
@@ -789,6 +800,7 @@ fn generate_from(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     start: Start,
+    choice: &mut sampling::Choice,
     opts: &mut InferOptions<'_>,
     entry_pos: i32,
     wrote_cache: &mut bool,
@@ -842,7 +854,6 @@ fn generate_from(
     }
 
     let mut fed: Vec<LlamaToken> = tokens;
-    let mut sampler = sampling::sampler(opts.sampling, model.vocab().n_tokens(), max_tokens);
     let mut bytes: Vec<u8> = Vec::new();
     let mut pieces = TextPieces::default();
     let mut completion_tokens: u32 = 0;
@@ -853,7 +864,7 @@ fn generate_from(
         if opts.is_stopped() {
             return Err(SubstrateError::Stopped);
         }
-        let token = sampler.sample(ctx, logits_idx);
+        let token = choice.next(model, ctx, logits_idx)?;
         if model.vocab().is_eog(token) {
             if opts.plain_chat && completion_tokens == 0 {
                 return Err(SubstrateError::NoReply);
