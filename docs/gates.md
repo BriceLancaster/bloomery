@@ -63,6 +63,12 @@ and reading above stay as they are, for llama.cpp.
   reading settled. A fail here means that agents on Basalt are not switched in
   the middle of an interactive turn until saves are faster.
 
+**Reading (2026-12-31, Basalt):** PASS at both lengths, 56 disk switches each.
+p95 63 ms at 1,132 tokens in a 2,048-token window, and p95 1849 ms at 43,985
+tokens, where two switches took over 2000 ms. A first long run reached only
+32,093 tokens (p95 868 ms) and is not a reading. All runs are in
+[the evidence](superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md).
+
 **Clarification (2026-08-14, recorded at the final review, before any re-run):** G2's protocol line says 'computed ... from PagerOp journal events only'; the pre-registered sample definition (plan Task 17) and the shipped `bloomery-bench report` also consume `ModelLoaded` events for cold-class attribution. Both texts predate the instrument and the measurement; this note reconciles the wording: the sample definition governs. No number was affected.
 
 ---
