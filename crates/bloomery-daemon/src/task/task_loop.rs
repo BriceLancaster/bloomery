@@ -22,7 +22,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use bloomery_core::action::{
-    parse_action_with_codec, verb_card_for, Action, DoneCard, PatchBody, PatchCodec,
+    parse_action_with_codec, reading_verb_card, verb_card_for, Action, DoneCard, PatchBody,
+    PatchCodec,
 };
 use bloomery_core::grant::Grant;
 use bloomery_core::journal::{Event, Journal};
@@ -580,7 +581,14 @@ fn chat_at_rung(
     } else {
         &[]
     };
-    let card = verb_card_for(spec.patch_codec, spec.mutating_verbs, DoneCard::Summary);
+    // A task that may write nothing and run nothing is not shown how. Every
+    // repair of the gate may write, so what the gate measures is not touched.
+    let only_reads = spec.grant.write_roots().is_empty() && commands.is_empty();
+    let card = if spec.mutating_verbs && only_reads {
+        reading_verb_card()
+    } else {
+        verb_card_for(spec.patch_codec, spec.mutating_verbs, DoneCard::Summary)
+    };
     let mut goal = spec.goal.clone();
     if let Some(memory) = spec.memory_block.as_deref().filter(|_| rung == 1) {
         goal.push_str("\n\n");
