@@ -9,25 +9,33 @@ use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// A port that nothing listens on and no other test here gets.
+///
+/// It is not found by binding one: a process that another test starts at that
+/// moment has the socket too until it runs its program, and the port stays
+/// taken after we let go of it. It lies below the range that the system picks
+/// from for others.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 16 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + (n % 12_000) as u16;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 fn tempfile_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "bloomery-swap-llama-{}-{}-{}",
+        "bloomery-swap-llama-{}-{}",
         tag,
-        std::process::id(),
-        free_port()
+        std::process::id()
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
