@@ -20,6 +20,7 @@ use crate::chat_prompt::{chat_prompt, Template};
 use crate::pager::{Pager, PagerError};
 use crate::swap_gate::{lock_when_clear_or, LockFault};
 use crate::task::registry::panic_message;
+use crate::task::TaskStepRecord;
 
 /// How long a task stays away from the lock before its next turn. A `Mutex`
 /// goes to whoever asks first: a thread that asked again 20 µs after letting
@@ -111,6 +112,9 @@ pub(crate) trait Turns {
 
     /// Set once the task was cancelled.
     fn cancelled(&self) -> &StopFlag;
+
+    /// Told of each step as soon as it is over.
+    fn recorded(&mut self, _step: &TaskStepRecord) {}
 }
 
 /// A pager that its caller holds for the whole task.
@@ -160,14 +164,21 @@ pub(crate) struct Shared<'a, S: Substrate> {
     /// Whether the agent has been on the card for this task. From then on,
     /// room that is gone was taken from it, and is waited for.
     was_placed: bool,
+    /// Told of each step ([`Turns::recorded`]).
+    on_step: &'a mut dyn FnMut(&TaskStepRecord),
 }
 
 impl<'a, S: Substrate> Shared<'a, S> {
-    pub(crate) fn new(pager: &'a Mutex<Pager<S>>, cancelled: &'a StopFlag) -> Self {
+    pub(crate) fn new(
+        pager: &'a Mutex<Pager<S>>,
+        cancelled: &'a StopFlag,
+        on_step: &'a mut dyn FnMut(&TaskStepRecord),
+    ) -> Self {
         Shared {
             pager,
             cancelled,
             was_placed: false,
+            on_step,
         }
     }
 
@@ -261,5 +272,9 @@ impl<S: Substrate> Turns for Shared<'_, S> {
 
     fn cancelled(&self) -> &StopFlag {
         self.cancelled
+    }
+
+    fn recorded(&mut self, step: &TaskStepRecord) {
+        (self.on_step)(step);
     }
 }

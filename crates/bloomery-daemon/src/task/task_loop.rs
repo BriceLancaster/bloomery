@@ -332,7 +332,8 @@ pub fn transcript_entry(step: u32, verb: &str, outcome: &str, content: &str) -> 
 }
 
 /// Appends `report` to both the journal (as an `Event::TaskStep`) and
-/// `state.steps` (as a richer `TaskStepRecord`), then folds `content` into
+/// `state.steps` (as a richer `TaskStepRecord`), shows it to whoever gives
+/// the task its turns ([`Turns::recorded`]), then folds `content` into
 /// the running transcript so the next prompt sees it.
 ///
 /// A journal write failure is treated the same way `pager.rs`'s module docs
@@ -340,6 +341,7 @@ pub fn transcript_entry(step: u32, verb: &str, outcome: &str, content: &str) -> 
 /// the request rather than letting the pager act unobserved") — the
 /// returned `Err` is what `run_task` turns into `TaskStatus::Error`.
 fn record_step(
+    turns: &mut impl Turns,
     journal: &mut Journal,
     agent_id: &str,
     state: &mut TaskState,
@@ -357,7 +359,7 @@ fn record_step(
             rung: report.rung,
         })
         .map_err(|e| format!("journal write failed: {e}"))?;
-    state.steps.push(TaskStepRecord {
+    let record = TaskStepRecord {
         step,
         verb: report.verb.to_string(),
         outcome: report.outcome.to_string(),
@@ -365,7 +367,9 @@ fn record_step(
         failed: report.failed,
         args: report.args,
         rung: report.rung,
-    });
+    };
+    turns.recorded(&record);
+    state.steps.push(record);
     state.transcript.push_str(&transcript_entry(
         step,
         report.verb,
@@ -856,7 +860,7 @@ fn propose_action(
                     args: Vec::new(),
                     rung: sent_rung,
                 };
-                if let Err(msg) = record_step(journal, agent_id, state, step, report) {
+                if let Err(msg) = record_step(turns, journal, agent_id, state, step, report) {
                     return ProposeOutcome::Terminate(TaskStatus::Error, Some(msg));
                 }
                 if final_attempt {
@@ -956,7 +960,7 @@ pub(crate) fn run_steps(
                 args: action_args(&action),
                 rung,
             };
-            if let Err(msg) = record_step(journal, agent_id, &mut state, step, report) {
+            if let Err(msg) = record_step(turns, journal, agent_id, &mut state, step, report) {
                 return finish(state, TaskStatus::Error, Some(msg));
             }
             return finish(state, TaskStatus::Done, Some(summary.clone()));
@@ -989,7 +993,7 @@ pub(crate) fn run_steps(
                     args: action_args(&action),
                     rung,
                 };
-                if let Err(msg) = record_step(journal, agent_id, &mut state, step, report) {
+                if let Err(msg) = record_step(turns, journal, agent_id, &mut state, step, report) {
                     return finish(state, TaskStatus::Error, Some(msg));
                 }
                 continue;
@@ -1019,7 +1023,7 @@ pub(crate) fn run_steps(
             args: action_args(&action),
             rung,
         };
-        if let Err(msg) = record_step(journal, agent_id, &mut state, step, report) {
+        if let Err(msg) = record_step(turns, journal, agent_id, &mut state, step, report) {
             return finish(state, TaskStatus::Error, Some(msg));
         }
 

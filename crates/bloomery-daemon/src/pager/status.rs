@@ -109,6 +109,11 @@ pub struct AgentStatus {
     /// Holds a finished `/v1` chat for its next turn. It goes as soon as
     /// anything else needs its room.
     pub kept_chat: bool,
+    /// The running task that has it to itself.
+    pub task_id: Option<String>,
+    /// When somebody last asked for something of it, in seconds since the
+    /// epoch.
+    pub last_used: u64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -270,6 +275,8 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 budget_spent: a.budget.spent(),
                 memory_lost: a.memory_lost,
                 kept_chat: a.kept_chat,
+                task_id: a.on_task.upgrade().map(|id| id.to_string()),
+                last_used: a.last_used,
             })
             .collect();
         agents.sort_by(|x, y| x.id.cmp(&y.id));

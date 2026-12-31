@@ -89,7 +89,7 @@ use crate::pager::Pager;
 use crate::task::exec_run::exec_run_until;
 use crate::task::task_loop::{run_steps, CANCELLED};
 use crate::task::turns::Shared;
-use crate::task::{Observation, TaskResult, TaskSpec, TaskStatus};
+use crate::task::{Observation, TaskResult, TaskSpec, TaskStatus, TaskStepRecord};
 
 type Entries = Arc<Mutex<HashMap<String, Entry>>>;
 
@@ -107,6 +107,11 @@ impl Entry {
         self.result.status == TaskStatus::Running
     }
 }
+
+/// How many finished tasks can still be asked about. A result holds what the
+/// task read and printed, so a daemon that runs for months must not keep
+/// them all.
+pub const KEPT_RESULTS: usize = 100;
 
 /// How often a task looks whether the one before it is done, and a stopping
 /// daemon whether the last one is.
@@ -141,6 +146,25 @@ pub enum Cancel {
     Asked,
     /// It was over already.
     Over(TaskStatus),
+    /// That agent has no such task.
+    Unknown,
+}
+
+/// One task of an agent, without what its steps held.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct TaskSummary {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub steps: usize,
+    pub summary: Option<String>,
+}
+
+/// What came of [`TaskRegistry::forget`].
+#[derive(Debug, PartialEq)]
+pub enum Forget {
+    Gone,
+    /// It has to be cancelled first.
+    Running,
     /// That agent has no such task.
     Unknown,
 }
@@ -798,6 +822,7 @@ impl TaskRegistry {
                     result: without_evidence(TaskStatus::Running, None),
                 },
             );
+            drop_oldest(&mut entries);
             // Read under the lock that `close` sets it under, so a task is
             // either seen there or sees it here.
             if self.closed.load(Ordering::SeqCst) {
@@ -907,7 +932,13 @@ impl TaskRegistry {
             // turn.
             let model = model.unwrap_or_else(|| agent_id.clone());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut turns = Shared::new(&pager, &cancelled);
+                // Whoever polls the task sees how far it is.
+                let mut on_step = |step: &TaskStepRecord| {
+                    if let Some(entry) = lock_entries(&entries).get_mut(&worker_task_id) {
+                        entry.result.steps.push(step.clone());
+                    }
+                };
+                let mut turns = Shared::new(&pager, &cancelled, &mut on_step);
                 run_steps(&mut turns, &agent_id, &spec, &mut journal)
             }))
             .unwrap_or_else(|payload| {
@@ -943,6 +974,46 @@ impl TaskRegistry {
         });
 
         task_id
+    }
+
+    /// The tasks of `agent_id`, in the order they came in.
+    pub fn list(&self, agent_id: &str) -> Vec<TaskSummary> {
+        let entries = lock_entries(&self.entries);
+        let mut tasks: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.agent_id == agent_id)
+            .collect();
+        tasks.sort_by_key(|(_, entry)| entry.number);
+        tasks
+            .into_iter()
+            .map(|(task_id, entry)| TaskSummary {
+                task_id: task_id.clone(),
+                status: entry.result.status.clone(),
+                steps: entry.result.steps.len(),
+                summary: entry.result.summary.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether a task of `agent_id` is running or waits for its turn.
+    pub fn is_needed(&self, agent_id: &str) -> bool {
+        lock_entries(&self.entries)
+            .values()
+            .any(|entry| entry.agent_id == agent_id && entry.is_running())
+    }
+
+    /// Drops the result of a finished task.
+    pub fn forget(&self, agent_id: &str, task_id: &str) -> Forget {
+        let mut entries = lock_entries(&self.entries);
+        match entries.get(task_id) {
+            Some(entry) if entry.agent_id != agent_id => Forget::Unknown,
+            Some(entry) if entry.is_running() => Forget::Running,
+            Some(_) => {
+                entries.remove(task_id);
+                Forget::Gone
+            }
+            None => Forget::Unknown,
+        }
     }
 
     /// A snapshot of one task's current state, or `None` if `task_id` is
@@ -998,6 +1069,21 @@ impl TaskRegistry {
             std::thread::sleep(LOOK_AGAIN);
         }
         true
+    }
+}
+
+/// Drops the oldest finished tasks until no more than [`KEPT_RESULTS`] are
+/// left.
+fn drop_oldest(entries: &mut HashMap<String, Entry>) {
+    let mut finished: Vec<_> = entries
+        .iter()
+        .filter(|(_, entry)| !entry.is_running())
+        .map(|(task_id, entry)| (entry.number, task_id.clone()))
+        .collect();
+    finished.sort();
+    let too_many = finished.len().saturating_sub(KEPT_RESULTS);
+    for (_, task_id) in finished.drain(..too_many) {
+        entries.remove(&task_id);
     }
 }
 

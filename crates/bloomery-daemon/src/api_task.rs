@@ -1,8 +1,9 @@
 //! Route table for the task HTTP surface (Phase 2b/2c P3 Task 5):
-//! `POST /agents/{id}/task`, `GET /agents/{id}/task/{task_id}` and
+//! `POST` and `GET /agents/{id}/task`, `GET` and
+//! `DELETE /agents/{id}/task/{task_id}`, and
 //! `POST /agents/{id}/task/{task_id}/cancel`.
 //!
-//! Both routes are dark by default: [`create_task`] checks
+//! The surface is dark by default: [`create_task`] checks
 //! `Pager::tasks_enabled` before anything else in the request — before the
 //! body is even parsed — so an operator running with tasks off gets the
 //! same `501` no matter what the client sent. Everything downstream of that
@@ -28,7 +29,7 @@ use bloomery_substrate::Substrate;
 use crate::api_native::{bad_request, lock_pager, ApiResult};
 use crate::memory::MemoryContext;
 use crate::pager::Pager;
-use crate::task::registry::Cancel;
+use crate::task::registry::{Cancel, Forget};
 use crate::task::{TaskRegistry, TaskSpec};
 
 /// A task-creation request with no `max_steps` gets this many. Not sourced
@@ -82,7 +83,9 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("POST", ["agents", id, "task"]) => Some(create_task(pager, registry, memory, id, body)),
+        ("GET", ["agents", id, "task"]) => Some(list_tasks(registry, id)),
         ("GET", ["agents", id, "task", task_id]) => Some(get_task(registry, id, task_id)),
+        ("DELETE", ["agents", id, "task", task_id]) => Some(forget_task(registry, id, task_id)),
         ("POST", ["agents", id, "task", task_id, "cancel"]) => {
             Some(cancel_task(registry, id, task_id))
         }
@@ -265,6 +268,27 @@ fn get_task(registry: &TaskRegistry, agent_id: &str, task_id: &str) -> ApiResult
             })),
         ),
         None => (404, Some(json!({"error": "not_found"}))),
+    }
+}
+
+/// The agent may be gone: its tasks can still be asked about.
+fn list_tasks(registry: &TaskRegistry, agent_id: &str) -> ApiResult {
+    (200, Some(json!({"tasks": registry.list(agent_id)})))
+}
+
+/// `204` once the result is gone, and `409` for a task that is running.
+fn forget_task(registry: &TaskRegistry, agent_id: &str, task_id: &str) -> ApiResult {
+    match registry.forget(agent_id, task_id) {
+        Forget::Gone => (204, None),
+        Forget::Running => (
+            409,
+            Some(json!({
+                "error": "task_running",
+                "task_id": task_id,
+                "message": "the task is running; cancel it first",
+            })),
+        ),
+        Forget::Unknown => (404, Some(json!({"error": "not_found"}))),
     }
 }
 
