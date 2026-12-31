@@ -18,9 +18,9 @@
 
 //! The boundary between the bloomery kernel and inference.
 //!
-//! `Substrate` is the trait every inference backend implements (llama.cpp in
-//! Task 11, a scripted `FakeSubstrate` here for GPU-free testing everywhere
-//! else). `Reply` carries token counts as `Option<u32>` on purpose: a
+//! `Substrate` is the trait every inference backend implements: llama.cpp
+//! (the `llama` feature), native Basalt (the `basalt` feature), and a scripted
+//! `FakeSubstrate` for GPU-free testing everywhere else. `Reply` carries token counts as `Option<u32>` on purpose: a
 //! substrate that returns a reply without stats is an infrastructure
 //! failure, never a model failure (project law 4). The `contract` module
 //! turns that into a first-class, catchable error via `enforce_contract`.

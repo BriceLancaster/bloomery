@@ -189,7 +189,8 @@ pub fn g5_probe_aborted_reason(model: &str, reason: &str) -> String {
 ///
 /// The fixture set is parsed exactly once, before any model runs — same
 /// reasoning as [`run_boot_codec_probe`]'s own G4 parse. A still-placeholder
-/// set ([`V4_MIXED_PLACEHOLDER_SET_NAME`]) or an unparseable one is a
+/// set ([`V4_MIXED_PLACEHOLDER_SET_NAME`], [`V5_MIXED_PLACEHOLDER_SET_NAME`])
+/// or an unparseable one is a
 /// build-time/authoring concern, not a per-model measurement, so it is
 /// journaled once and every opted-in model is skipped entirely — never
 /// scored against fixtures that are not the real instrument.

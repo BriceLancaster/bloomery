@@ -137,9 +137,8 @@ impl AgentTable {
 
     /// Every currently-resident agent, in the shape the scheduler's
     /// residency planner (`bloomery_core::scheduler::plan_residency`)
-    /// consumes. Task 12 does not yet track in-flight requests, so `busy`
-    /// is always reported `false` here; a later task that adds request
-    /// tracking is responsible for threading a real value through.
+    /// consumes. `busy` is always `false`: the pager's lock is held for a
+    /// whole reply, so no agent is mid-reply while another is being placed.
     ///
     /// The planner's `kv_bytes` field is fed [`Agent::reserved_bytes`], not
     /// [`Agent::kv_bytes`]. The planner is untouched by that: its field means
@@ -531,7 +530,9 @@ impl ImageStore {
 /// Streams the entire file through sha256 in 1 MiB chunks (fixed reusable buffer,
 /// no whole-file allocation — models can be 8+ GB). This is a pinned precondition
 /// for restart-survivable images (spec 2a item 2): the digest must cover the
-/// entire model, not just a prefix. Boot-time cost is seconds per model.
+/// entire model, not just a prefix. That takes seconds per model, so a boot
+/// reads it from `model-digests.json` for a file that has not changed
+/// (`digests`).
 pub fn model_digest(gguf: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;

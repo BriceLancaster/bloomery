@@ -172,14 +172,6 @@ impl<S: Substrate> crate::pager::Pager<S> {
         self.engine_window = window;
     }
 
-    /// Sets `model`'s declared KV-per-token override in bytes (spec §10
-    /// addendum). A sibling setter to [`Pager::set_model_tuning`], same
-    /// arity reasoning as [`Pager::set_model_envelope`].
-    ///
-    /// `main.rs` is the only production caller, wiring
-    /// `ModelSpec::kv_per_token_bytes()` in alongside `set_model_tuning`.
-    /// `None` means no override — the GGUF-derived value, unchanged.
-    /// `UnknownModel` if `model` was never registered.
     /// Replaces the GGUF-formula KV charge and recurrent-state charge with
     /// numbers measured from Basalt `/v1/native/geometry`.
     ///
@@ -206,6 +198,14 @@ impl<S: Substrate> crate::pager::Pager<S> {
         Ok(())
     }
 
+    /// Sets `model`'s declared KV-per-token override in bytes (spec §10
+    /// addendum). A sibling setter to [`Pager::set_model_tuning`], same
+    /// arity reasoning as [`Pager::set_model_envelope`].
+    ///
+    /// `main.rs` is the only production caller, wiring
+    /// `ModelSpec::kv_per_token_bytes()` in alongside `set_model_tuning`.
+    /// `None` means no override — the GGUF-derived value, unchanged.
+    /// `UnknownModel` if `model` was never registered.
     pub fn set_kv_per_token_bytes(
         &mut self,
         model: &str,

@@ -40,7 +40,7 @@ struct Slots {
     note: Option<String>,
 }
 
-/// Run one exclusive Basalt -> ComfyUI -> Basalt handoff.
+/// Run one exclusive engine -> ComfyUI -> engine handoff.
 pub fn run_swap(
     host: &mut dyn Host,
     prompts: &[String],

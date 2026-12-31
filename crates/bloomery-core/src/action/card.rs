@@ -1,12 +1,11 @@
 //! The verb card (Task 5): the static human-readable verb reference shown to
 //! the model each turn. Pure: builds a `String`, no I/O, no substrate.
 //!
-//! P3's prompt renderer includes this verbatim ahead of every turn so the
+//! The task loop's prompt renderer includes this verbatim ahead of every turn so the
 //! model always sees the current verb grammar and the exactly-one-action
 //! rule. The `patch` verb's worked example follows whichever [`PatchCodec`]
-//! the caller passes — P1 always passes the model profile's configured
-//! codec; P4 is what actually *selects* that codec per model, this module
-//! just renders whichever one it's given.
+//! the caller passes. The daemon's codec gate selects that codec per model;
+//! this module just renders whichever one it's given.
 //!
 //! P4 Task 7 adds the read-only variant ([`verb_card_for`] with
 //! `mutating: false`): gate G4's structural demotion
@@ -35,8 +34,6 @@ const WHOLE_FILE_PATCH_EXAMPLE: &str = r#"<action verb="patch" path="src/lib.rs"
 fn greeting() -> &'static str { "hello" }
 </action>"#;
 
-/// The pinned gate-G4 read-only notice (Task 7 brief — exact bytes; this
-/// string is wire/prompt content the model reads verbatim).
 /// Which `done` card a rendered verb card carries (turn-6 spec §3.1/§3.2):
 /// `Summary` is the v1–v4 card, byte-identical to what those envelopes have
 /// always rendered (pinned by this module's tests and the prompt goldens);
@@ -81,6 +78,8 @@ const READ_FIND_SECTIONS: &str = r#"## read — read a file, optionally a line r
 <action verb="find" pattern="fn \w+" path="src">
 </action>"#;
 
+/// The pinned gate-G4 read-only notice (Task 7 brief — exact bytes; this
+/// string is prompt content the model reads verbatim).
 const READ_ONLY_NOTICE: &str =
     "patch and run are not available in this task (this model is read-only under gate G4)";
 
@@ -159,9 +158,9 @@ action block at all is NoAction.
     )
 }
 
-/// The always-mutating verb card — equivalent to `verb_card_for(c, true)`.
-/// Kept as a thin wrapper so P1/P3 call sites that never think about
-/// demotion are unaffected by Task 7.
+/// The always-mutating verb card with the v1–v4 `done` card — equivalent to
+/// `verb_card_for(c, true, DoneCard::Summary)`. Kept as a thin wrapper for
+/// callers that never think about demotion.
 pub fn verb_card(patch_codec: PatchCodec) -> String {
     verb_card_for(patch_codec, true, DoneCard::Summary)
 }

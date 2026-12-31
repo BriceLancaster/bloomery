@@ -4,6 +4,9 @@ use crate::slots::SavedSlot;
 use std::path::PathBuf;
 
 /// Machine operations the supervisor needs. Tests inject a fake.
+///
+/// "Basalt" in these names is the configured engine, whichever it is: the
+/// tool swapped only Basalt when they were given.
 pub trait Host {
     fn basalt_running(&mut self) -> Result<bool, SwapError>;
     fn stop_basalt(&mut self) -> Result<(), SwapError>;
@@ -18,7 +21,7 @@ pub trait Host {
     fn sleep_ms(&mut self, ms: u64);
     fn aborted(&self) -> bool;
 
-    /// True while Basalt still has an accepted chat or other client
+    /// True while the engine still has an accepted chat or other client
     /// connection. The default is idle so unit-test fakes stay simple.
     fn chats_in_flight(&mut self) -> bool {
         false
@@ -31,13 +34,13 @@ pub trait Host {
         Ok(DaemonRelease::Off)
     }
 
-    /// Record that this swap owes a Basalt restore if it dies. `started_comfy`
+    /// Record that this swap owes an engine restore if it dies. `started_comfy`
     /// is updated after ComfyUI is launched so a crash recovery can stop it.
     fn note_restore_needed(&mut self, _started_comfy: bool) -> Result<(), SwapError> {
         Ok(())
     }
 
-    /// Drop the restore obligation after Basalt is back, or when none was owed.
+    /// Drop the restore obligation after the engine is back, or when none was owed.
     fn clear_restore_needed(&mut self) -> Result<(), SwapError> {
         Ok(())
     }
