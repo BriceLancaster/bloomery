@@ -36,6 +36,7 @@ mod journal;
 mod measured;
 mod memory_loss;
 mod paging;
+mod persist;
 mod priority_hold;
 mod probing;
 mod release;
@@ -51,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bloomery_core::budget::{Budget, BudgetExhausted};
-use bloomery_core::geometry::{kv_bytes_per_token, usable_window, BoundBy, GeometryInput};
+use bloomery_core::geometry::{kv_bytes_per_token, usable_window, BoundBy, GeometryInput, Window};
 use bloomery_core::gguf::GgufMeta;
 use bloomery_core::journal::{Journal, PagerOpKind};
 use bloomery_core::profile::Profile;
@@ -305,6 +306,8 @@ pub struct Pager<S: Substrate> {
     priority_hold: Option<priority_hold::PriorityHold>,
     /// See [`Pager::set_kept_chats`].
     kept_chats: usize,
+    /// Where agents are kept over a restart; see [`Pager::keep_agents`].
+    agent_files: Option<persist::AgentFiles>,
     /// `agent id -> clock reading at the FIRST qualifying refusal it hit`
     /// (Task 4). Cleared on any successful placement and on
     /// [`Pager::remove_agent`], so a stale mark from an earlier stand-off
@@ -414,6 +417,7 @@ impl<S: Substrate> Pager<S> {
             engine_window: None,
             priority_hold: None,
             kept_chats: 0,
+            agent_files: None,
             waiting_since: HashMap::new(),
             anonymous_waits: HashMap::new(),
             status_board: std::sync::Arc::new(StatusBoard::default()),
@@ -783,7 +787,10 @@ impl<S: Substrate> Pager<S> {
         budget_tokens: u64,
         kv_cache: Option<KvCacheType>,
     ) -> Result<AgentInfo, PagerError> {
-        self.create_agent_beside(model, priority, window_cap, budget_tokens, kv_cache, 0)
+        let info =
+            self.create_agent_beside(model, priority, window_cap, budget_tokens, kv_cache, 0)?;
+        self.remember(&info.id);
+        Ok(info)
     }
 
     /// [`Pager::create_agent_with_kv`] with a window that also leaves
@@ -822,6 +829,63 @@ impl<S: Substrate> Pager<S> {
             }
             kv
         };
+        self.admit(model)?;
+        let window = self.window_now(model, kv, window_cap, other_weights_bytes)?;
+
+        let id = loop {
+            self.next_agent_seq += 1;
+            let id = format!("a{}{}", self.next_agent_seq, self.boot_tag);
+            // Without a boot tag, an earlier start's agent can have it.
+            if self.table.get(&id).is_none() {
+                break id;
+            }
+        };
+        let bound_by = bound_by_str(window.bound_by);
+        jrnl::agent_created(
+            &mut self.journal,
+            &id,
+            model,
+            priority,
+            window.tokens,
+            bound_by,
+            budget_tokens,
+        )?;
+        let info = AgentInfo {
+            id: id.clone(),
+            window_tokens: window.tokens,
+            bound_by: bound_by.to_string(),
+            kv_cache: kv.as_str(),
+        };
+        // The KV cache alone (`reserved_bytes` below is what residency plans against).
+        let kv_bytes = self.kv_reservation_bytes(model, kv, window.tokens);
+        self.table.insert(Agent {
+            id,
+            model: model.to_string(),
+            priority,
+            kv_bytes,
+            reserved_bytes: kv_bytes.saturating_add(self.ctx_extra_bytes(model, kv, window.tokens)),
+            kv_cache: kv,
+            window,
+            budget: Budget::new(budget_tokens),
+            state: AgentState::Fresh,
+            holds_memory: false,
+            memory_lost: false,
+            only_tokens: false,
+            chat: None,
+            kept_chat: false,
+            one_call: false,
+        });
+        Ok(info)
+    }
+
+    /// The window law for an agent on `model` with the card as it is now.
+    fn window_now(
+        &mut self,
+        model: &str,
+        kv: KvCacheType,
+        window_cap: Option<u32>,
+        other_weights_bytes: u64,
+    ) -> Result<Window, PagerError> {
         let (kv_per_token, model_ctx, weights_bytes, measured_ceiling) = {
             let entry = self
                 .models
@@ -841,7 +905,6 @@ impl<S: Substrate> Pager<S> {
                     .and_then(|p| p.measured_ceiling()),
             )
         };
-        self.admit(model)?;
         let free_vram_bytes = self.probe_free_vram()?;
         // An engine started with a smaller context than the model's refuses
         // to create a larger one.
@@ -877,44 +940,7 @@ impl<S: Substrate> Pager<S> {
         if window.bound_by == BoundBy::TrainingCtx && training_ctx < model_ctx {
             window.bound_by = BoundBy::EngineWindow;
         }
-
-        self.next_agent_seq += 1;
-        let id = format!("a{}{}", self.next_agent_seq, self.boot_tag);
-        let bound_by = bound_by_str(window.bound_by);
-        jrnl::agent_created(
-            &mut self.journal,
-            &id,
-            model,
-            priority,
-            window.tokens,
-            bound_by,
-            budget_tokens,
-        )?;
-        let info = AgentInfo {
-            id: id.clone(),
-            window_tokens: window.tokens,
-            bound_by: bound_by.to_string(),
-            kv_cache: kv.as_str(),
-        };
-        // The KV cache alone (`reserved_bytes` below is what residency plans against).
-        let kv_bytes = self.kv_reservation_bytes(model, kv, window.tokens);
-        self.table.insert(Agent {
-            id,
-            model: model.to_string(),
-            priority,
-            kv_bytes,
-            reserved_bytes: kv_bytes.saturating_add(self.ctx_extra_bytes(model, kv, window.tokens)),
-            kv_cache: kv,
-            window,
-            budget: Budget::new(budget_tokens),
-            state: AgentState::Fresh,
-            holds_memory: false,
-            memory_lost: false,
-            only_tokens: false,
-            chat: None,
-            kept_chat: false,
-        });
-        Ok(info)
+        Ok(window)
     }
 
     /// Law 5's gate: no model gets work without a measured capability
@@ -1227,6 +1253,7 @@ impl<S: Substrate> Pager<S> {
         // clock (never `Instant::now()` ad hoc) so the eviction decision
         // built from it stays deterministic under a fake clock.
         self.last_use.insert(id.to_string(), (self.clock)());
+        self.remember(id);
         Ok(verified)
     }
 
@@ -1340,7 +1367,9 @@ impl<S: Substrate> Pager<S> {
             return self.remove_agent(id, "a finished chat is not saved");
         }
         self.save_image(id, PagerOpKind::SuspendSave, true)?;
-        self.destroy_context(id)
+        self.destroy_context(id)?;
+        self.remember(id);
+        Ok(())
     }
 
     /// Makes `id` resident without inferring.
@@ -1465,6 +1494,7 @@ impl<S: Substrate> Pager<S> {
         self.destroy_context(id)?;
         self.images.drop_image(id);
         self.table.remove(id);
+        self.forget(id);
         // Task 4: a removed agent can never be "waiting" or have a
         // "last use" again — an id is never reused (monotonic
         // `next_agent_seq`), so leaving either mark behind would just be a

@@ -55,6 +55,24 @@ pub(crate) fn agent_created(
     )
 }
 
+pub(crate) fn agent_restored(
+    j: &mut Journal,
+    id: &str,
+    model: &str,
+    window_tokens: u32,
+    from: &str,
+) -> Result<(), PagerError> {
+    append(
+        j,
+        &Event::AgentRestored {
+            id: id.to_string(),
+            model: model.to_string(),
+            window_tokens,
+            from: from.to_string(),
+        },
+    )
+}
+
 pub(crate) fn scheduler_decision(
     j: &mut Journal,
     id: &str,

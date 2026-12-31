@@ -76,11 +76,14 @@ pub struct Agent {
     /// while nothing else needs the room (`pager::reuse`). Nobody else may
     /// use it.
     pub kept_chat: bool,
+    /// Made for one `/v1` request, so it does not outlive the daemon
+    /// (`pager::persist`).
+    pub one_call: bool,
 }
 
 /// Where in an agent's tokens a chat begins, and with which message: how a
 /// request that sends the whole chat again is told from one that adds to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatSpot {
     pub from: usize,
     pub first_role: String,
@@ -228,8 +231,6 @@ impl Image {
 struct TokenLog {
     digest: String,
     tokens: Vec<i32>,
-    /// Where the log was written when its image spilled, if it was.
-    path: Option<PathBuf>,
 }
 
 /// RAM tier + NVMe spill tier for agent KV images.
@@ -266,16 +267,21 @@ pub enum ImageFetch {
 }
 
 impl ImageStore {
-    /// Opens (creating if necessary) `spill_dir` as the NVMe tier, and
-    /// clears what an earlier daemon left there: agents end with their
-    /// daemon, so nothing can ask for those files again.
+    /// [`ImageStore::open`] for a daemon whose agents end with it: what an
+    /// earlier one left is cleared, because nothing can ask for it again.
     pub fn new(spill_dir: &Path) -> std::io::Result<ImageStore> {
+        let store = Self::open(spill_dir)?;
+        store.sweep_unowned();
+        Ok(store)
+    }
+
+    /// Opens (creating if necessary) `spill_dir` as the NVMe tier. The files
+    /// an earlier daemon left stay until [`ImageStore::sweep_unowned`], so
+    /// that [`ImageStore::adopt`] can take those of agents that are back.
+    pub fn open(spill_dir: &Path) -> std::io::Result<ImageStore> {
         std::fs::create_dir_all(spill_dir)?;
         let lock = std::fs::File::open(spill_dir)?;
         let lock = lock.try_lock().is_ok().then_some(lock);
-        if lock.is_some() {
-            sweep(spill_dir);
-        }
         Ok(ImageStore {
             ram: HashMap::new(),
             ram_limit: u64::MAX,
@@ -285,6 +291,53 @@ impl ImageStore {
             spill_dir: spill_dir.to_path_buf(),
             _lock: lock,
         })
+    }
+
+    /// Whether no other daemon had `spill_dir` open first.
+    pub fn is_ours(&self) -> bool {
+        self._lock.is_some()
+    }
+
+    /// Takes `id`'s image from an earlier daemon back in, if its file is
+    /// there with the length it was saved with.
+    pub fn adopt(&mut self, id: &str, digest: &str, len: u64) -> bool {
+        let path = self.spill_dir.join(format!("{id}.{digest}.kvimg"));
+        let is_whole = std::fs::metadata(&path).is_ok_and(|on_disk| on_disk.len() == len);
+        if is_whole {
+            self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
+        }
+        is_whole
+    }
+
+    /// Best-effort removes the images on disk that belong to no agent here,
+    /// and nothing else. Another daemon's stay.
+    pub fn sweep_unowned(&self) {
+        if !self.is_ours() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.spill_dir) else {
+            return;
+        };
+        let owned = |path: &Path| self.spilled.values().any(|e| e.file.path == path);
+        for path in entries.flatten().map(|entry| entry.path()) {
+            // `toklog` is what older daemons wrote beside an image.
+            let ours = path
+                .extension()
+                .is_some_and(|ext| ext == "kvimg" || ext == "toklog");
+            if ours && !owned(&path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// The length of `id`'s image on disk, if it has one there.
+    pub fn len_on_disk(&self, id: &str) -> Option<u64> {
+        self.spilled.get(id).map(|e| e.file.len)
+    }
+
+    /// The agents whose image is in RAM.
+    pub fn in_ram(&self) -> Vec<String> {
+        self.ram.keys().cloned().collect()
     }
 
     /// Bounds the RAM tier. The store does not move images by itself, since
@@ -319,18 +372,13 @@ impl ImageStore {
     /// reported. `None` must clear: a log left over from an earlier save
     /// would describe a different conversation than the newest image.
     pub fn put_tokens(&mut self, id: &str, digest: &str, tokens: Option<Vec<i32>>) {
-        if let Some(old) = self.token_logs.remove(id) {
-            if let Some(path) = old.path {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        self.token_logs.remove(id);
         if let Some(tokens) = tokens {
             self.token_logs.insert(
                 id.to_string(),
                 TokenLog {
                     digest: digest.to_string(),
                     tokens,
-                    path: None,
                 },
             );
         }
@@ -340,24 +388,12 @@ impl ImageStore {
     /// under another digest is dropped, like a stale image.
     pub fn take_tokens(&mut self, id: &str, expect_digest: &str) -> Option<Vec<i32>> {
         let log = self.token_logs.remove(id)?;
-        if let Some(path) = log.path {
-            let _ = std::fs::remove_file(path);
-        }
         (log.digest == expect_digest).then_some(log.tokens)
     }
 
-    /// Writes `id`'s token log beside its spilled image, as
-    /// `{id}.{digest}.toklog` (little-endian `i32`s). Best effort: the log
-    /// stays in RAM either way, so a failed write loses nothing this boot.
-    fn spill_tokens(&mut self, id: &str) {
-        let Some(log) = self.token_logs.get_mut(id) else {
-            return;
-        };
-        let path = self.spill_dir.join(format!("{id}.{}.toklog", log.digest));
-        let bytes: Vec<u8> = log.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        if std::fs::write(&path, bytes).is_ok() {
-            log.path = Some(path);
-        }
+    /// `id`'s token log, which stays where it is.
+    pub fn tokens(&self, id: &str) -> Option<&[i32]> {
+        self.token_logs.get(id).map(|log| log.tokens.as_slice())
     }
 
     /// Stores (or overwrites) `id`'s image in the RAM tier.
@@ -398,7 +434,6 @@ impl ImageStore {
         let path = self.spill_dir.join(format!("{id}.{digest}.kvimg"));
         self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
         self.put_tokens(id, digest, tokens);
-        self.spill_tokens(id);
     }
 
     /// Puts an image that [`ImageStore::take`] gave out back into its tier.
@@ -438,7 +473,6 @@ impl ImageStore {
         let len = entry.bytes.len() as u64;
 
         self.put_back(id, &entry.digest, Image::Nvme(ImageFile { path, len }));
-        self.spill_tokens(id);
         Ok(len)
     }
 
@@ -489,21 +523,6 @@ impl ImageStore {
         }
 
         ImageFetch::Missing
-    }
-}
-
-/// Best-effort removes the images and token logs in `dir`, and nothing else.
-fn sweep(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path
-            .extension()
-            .is_some_and(|ext| ext == "kvimg" || ext == "toklog")
-        {
-            let _ = std::fs::remove_file(path);
-        }
     }
 }
 

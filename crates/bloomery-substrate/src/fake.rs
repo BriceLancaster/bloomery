@@ -84,6 +84,8 @@ pub struct FakeSubstrate {
     fail_next_save: Option<String>,
     /// See [`Self::fail_next_prefill`].
     fail_next_prefill: Option<String>,
+    /// See [`Self::set_image_format`].
+    image_format: String,
     /// See [`Self::save_images_to_files`].
     image_files: bool,
     /// See [`Self::run_weights_elsewhere`].
@@ -127,6 +129,7 @@ impl FakeSubstrate {
             fail_next_load: None,
             fail_next_save: None,
             fail_next_prefill: None,
+            image_format: "fake".to_string(),
             image_files: false,
             weights_elsewhere: false,
             contexts_fail: None,
@@ -170,6 +173,11 @@ impl FakeSubstrate {
     /// Makes the next `prefill_tokens` fail with `SubstrateError::State(msg)`.
     pub fn fail_next_prefill(&mut self, msg: &str) {
         self.fail_next_prefill = Some(msg.to_string());
+    }
+
+    /// What [`Substrate::image_format`] answers.
+    pub fn set_image_format(&mut self, format: &str) {
+        self.image_format = format.to_string();
     }
 
     /// Makes this fake write its images to files itself, the way Basalt does.
@@ -578,6 +586,10 @@ impl Substrate for FakeSubstrate {
             .map_err(|e| SubstrateError::State(format!("invalid state bytes: {e}")))?;
         self.history.insert(c, restored);
         Ok(())
+    }
+
+    fn image_format(&self) -> String {
+        self.image_format.clone()
     }
 
     fn context_device_bytes(&self, c: CtxHandle) -> Option<u64> {

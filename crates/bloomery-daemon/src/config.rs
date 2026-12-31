@@ -539,6 +539,12 @@ fn default_kept_chats() -> usize {
     4
 }
 
+/// Long enough for a project put aside, short enough that forgotten agents
+/// do not fill the disk with their images.
+fn default_agent_keep_days() -> u64 {
+    30
+}
+
 fn default_priority() -> u8 {
     100
 }
@@ -707,6 +713,10 @@ pub struct Config {
     /// for their next turn, while nothing else needs the room. 0 for none.
     #[serde(default = "default_kept_chats")]
     pub kept_chats: usize,
+    /// How long an agent that nobody uses is kept over restarts, in days. 0
+    /// ends every agent with the daemon, and writes none of them down.
+    #[serde(default = "default_agent_keep_days")]
+    pub agent_keep_days: u64,
     #[serde(default = "default_priority")]
     pub default_priority: u8,
     #[serde(default = "default_budget_tokens")]

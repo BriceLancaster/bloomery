@@ -64,19 +64,6 @@ fn degraded_mentions(jpath: &std::path::Path, needle: &str) -> bool {
         .any(|e| matches!(e, Event::Degraded { reason } if reason.contains(needle)))
 }
 
-#[test]
-fn the_token_log_is_spilled_beside_the_image() {
-    let (_p, _, imgdir, id) = setup("bloomery-toklog-spilled", true);
-    let log = spilled(&imgdir, "toklog");
-    assert!(log
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .starts_with(&format!("{id}.")));
-    let bytes = std::fs::read(&log).unwrap();
-    assert_eq!(bytes.len(), "remember the number 42".len() * 4);
-}
-
 /// A good image restores as before, with no re-prefill.
 #[test]
 fn a_good_image_restores_without_a_re_prefill() {
@@ -134,11 +121,6 @@ fn an_invalidated_image_is_rebuilt_from_the_token_log() {
 #[test]
 fn without_a_token_log_a_corrupt_image_is_still_a_cold_start() {
     let (mut p, jpath, imgdir, id) = setup("bloomery-toklog-off", false);
-    assert!(std::fs::read_dir(&imgdir).unwrap().all(|e| e
-        .unwrap()
-        .path()
-        .extension()
-        .is_none_or(|x| x != "toklog")));
     std::fs::write(spilled(&imgdir, "kvimg"), b"short").unwrap();
     p.resume(&id).unwrap();
     assert_eq!(resident_history(&p), "");

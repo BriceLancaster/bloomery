@@ -405,6 +405,10 @@ There the agent's next request answers `410 agent_memory_lost` once, and the
 one after it starts empty. Suspended agents load back from their saved image,
 and chats without an agent header are not affected.
 
+Agents outlive the daemon as well, whether it, Basalt or both were stopped or
+killed, and in any order. Stop the daemon before Basalt where you can choose:
+it then saves every agent, and they load back instead of being read again.
+
 Restart the daemon whenever you change the Basalt version. Basalt refuses an
 image that a version with another image format saved. An agent whose image is
 refused reads its tokens again too, or starts empty without them. Both are

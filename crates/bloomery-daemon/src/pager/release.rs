@@ -123,9 +123,11 @@ impl<S: Substrate> Pager<S> {
         Ok(done)
     }
 
-    /// Gives back what would outlive this process: Basalt's session slots.
-    /// For a daemon about to exit; every agent on this pager is gone after.
+    /// Saves the agents that outlive this daemon (`pager::persist`), and
+    /// gives back what would outlive it by mistake: Basalt's session slots.
+    /// For a daemon about to exit; nothing on this pager works after.
     pub fn close(&mut self) {
+        self.save_for_next_start();
         self.substrate.close();
     }
 }
