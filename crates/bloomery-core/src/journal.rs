@@ -502,6 +502,8 @@ pub enum PagerOpKind {
     SuspendSave,
     ResumeLoad,
     EvictSave,
+    /// An image that was in RAM went to disk, to keep the RAM limit.
+    Spill,
 }
 
 pub struct Journal {

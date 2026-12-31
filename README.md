@@ -355,14 +355,23 @@ Limits after Phase 2a, all known and none hidden:
   `tasks_enabled` off, or `assay.enabled` off, to skip it. Either one
   leaves every model's mutating verbs (`patch`/`run`) refused (see
   [Codec gate](#codec-gate-phase-2b2c-p4) below).
-* **KV images are boot-scoped.** The image store's index lives in memory, so
-  spilled images from a previous boot are unreachable litter. A restart is a
-  cold start for every agent. Within a boot, each image now has a token log
-  beside it (the tokens its cache holds, spilled as `{id}.{digest}.toklog`):
-  on the llama backend an image that is missing, corrupt or rejected as no
-  longer fitting is rebuilt by re-prefilling those tokens instead of starting
-  the agent cold, journaled as a `Degraded` that says so. Across a restart the
-  log does not help yet, because agents themselves do not survive one.
+* **KV images are boot-scoped.** The image store's index lives in memory, so a
+  start deletes the images an earlier one left. A restart is a cold start for
+  every agent. Agent ids are never used twice: they end with the start they
+  belong to (`a1-myai21s0`), so an id kept over a restart is an
+  `unknown_agent`, not somebody else's agent. Within a boot, each image now
+  has a token log beside it (the tokens its cache holds, spilled as
+  `{id}.{digest}.toklog`): on the llama backend an image that is missing,
+  corrupt or rejected as no longer fitting is rebuilt by re-prefilling those
+  tokens instead of starting the agent cold, journaled as a `Degraded` that
+  says so. Across a restart the log does not help yet, because agents
+  themselves do not survive one.
+* **A model file is read whole once, not at every start.** Its digest says
+  which model an image belongs to, and is kept in
+  `data_dir/model-digests.json` beside the file's size, inode and times. The
+  file is read again when any of those changed. A disk that returns wrong
+  bytes for an unchanged file is not noticed; delete `model-digests.json` to
+  have every model read at the next start.
 * **A client that leaves ends its work.** When the connection of a chat or an
   `infer` closes, the reply stops within a moment, its turn is undone and no
   budget is charged. One that was still waiting never starts. Every other
@@ -557,6 +566,10 @@ time_share_quantum_secs = 30       # how long an equal-priority refusal waits
 ctx_overhead_mib = 384             # VRAM each resident context reserves beyond
                                    # its KV cache (llama.cpp compute buffers),
                                    # until a context of that model is measured
+image_ram_mib = 2048               # RAM for the KV images of evicted llama.cpp
+                                   # agents; past it the oldest go to images/ on
+                                   # disk, and 0 keeps none in RAM. Basalt agents
+                                   # are always saved to disk.
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns

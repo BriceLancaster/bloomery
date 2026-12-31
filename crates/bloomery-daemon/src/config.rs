@@ -528,6 +528,12 @@ fn default_overhead_mib() -> u64 {
     1024
 }
 
+/// Room for a couple of agents with full 16k windows, which switch faster
+/// from RAM, without the images of every paged-out agent piling up there.
+fn default_image_ram_mib() -> u64 {
+    2048
+}
+
 fn default_priority() -> u8 {
     100
 }
@@ -687,6 +693,11 @@ pub struct Config {
     pub overhead_mib: u64,
     #[serde(default = "default_ctx_overhead_mib")]
     pub ctx_overhead_mib: u64,
+    /// RAM the images of evicted llama.cpp agents may take, in MiB. Past it
+    /// the oldest go to `images/` on disk; 0 keeps none in RAM. Basalt
+    /// agents are always saved to disk.
+    #[serde(default = "default_image_ram_mib")]
+    pub image_ram_mib: u64,
     #[serde(default = "default_priority")]
     pub default_priority: u8,
     #[serde(default = "default_budget_tokens")]

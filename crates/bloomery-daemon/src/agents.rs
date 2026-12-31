@@ -145,6 +145,8 @@ impl AgentTable {
 struct RamEntry {
     digest: String,
     bytes: Vec<u8>,
+    /// Counts up with every image stored, so the lowest is the oldest.
+    age: u64,
 }
 
 /// An image in the NVMe tier, and the byte length it was written with — the
@@ -214,6 +216,9 @@ struct TokenLog {
 /// RAM tier + NVMe spill tier for agent KV images.
 pub struct ImageStore {
     ram: HashMap<String, RamEntry>,
+    /// Bytes the RAM tier may hold; see [`ImageStore::set_ram_limit`].
+    ram_limit: u64,
+    next_age: u64,
     spilled: HashMap<String, SpillEntry>,
     /// One token log per image, under the same digest rule: a log saved
     /// under another model's weights is a different tokenizer's tokens.
@@ -254,11 +259,37 @@ impl ImageStore {
         }
         Ok(ImageStore {
             ram: HashMap::new(),
+            ram_limit: u64::MAX,
+            next_age: 0,
             spilled: HashMap::new(),
             token_logs: HashMap::new(),
             spill_dir: spill_dir.to_path_buf(),
             _lock: lock,
         })
+    }
+
+    /// Bounds the RAM tier. The store does not move images by itself, since
+    /// every move is journaled: whoever adds one asks
+    /// [`ImageStore::fits_ram`] first and [`ImageStore::oldest_over_limit`]
+    /// after. A new store has no limit.
+    pub fn set_ram_limit(&mut self, bytes: u64) {
+        self.ram_limit = bytes;
+    }
+
+    /// Whether an image of `len` bytes may stay in RAM, once the older ones
+    /// have made room for it.
+    pub fn fits_ram(&self, len: u64) -> bool {
+        len <= self.ram_limit
+    }
+
+    /// The agent whose image has been in RAM the longest, while the RAM tier
+    /// holds more than its limit.
+    pub fn oldest_over_limit(&self) -> Option<String> {
+        let held = self.ram.values().map(|e| e.bytes.len() as u64).sum::<u64>();
+        let oldest = self.ram.iter().min_by_key(|(_, e)| e.age);
+        oldest
+            .filter(|_| held > self.ram_limit)
+            .map(|(id, _)| id.clone())
     }
 
     /// Stores (or, with `None`, clears) `id`'s token log: the tokens its
@@ -323,11 +354,13 @@ impl ImageStore {
     /// gone.
     pub fn put_ram(&mut self, id: &str, digest: &str, bytes: Vec<u8>) {
         self.spilled.remove(id);
+        self.next_age += 1;
         self.ram.insert(
             id.to_string(),
             RamEntry {
                 digest: digest.to_string(),
                 bytes,
+                age: self.next_age,
             },
         );
     }
@@ -365,11 +398,11 @@ impl ImageStore {
     /// `{id}.{digest}.kvimg` under the spill dir. An older spilled file for
     /// `id` cannot exist here: [`ImageStore::put_ram`] removed it.
     ///
-    /// The RAM entry is only removed once the disk write has actually
-    /// succeeded: if the write fails (out of space, I/O error, permission
+    /// Returns the image's length. The RAM entry is only removed once the
+    /// disk write has actually succeeded: if the write fails (out of space, I/O error, permission
     /// denied, ...) the only copy of the image must survive intact in RAM
     /// rather than being silently dropped along with the failed write.
-    pub fn spill(&mut self, id: &str) -> std::io::Result<()> {
+    pub fn spill(&mut self, id: &str) -> std::io::Result<u64> {
         let entry = self.ram.get(id).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -387,7 +420,7 @@ impl ImageStore {
 
         self.put_back(id, &entry.digest, Image::Nvme(ImageFile { path, len }));
         self.spill_tokens(id);
-        Ok(())
+        Ok(len)
     }
 
     /// Best-effort removes any RAM or NVMe image parked for `id`, deleting
