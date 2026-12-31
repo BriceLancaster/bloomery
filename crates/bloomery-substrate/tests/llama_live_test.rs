@@ -25,7 +25,8 @@ fn live_infer_reports_stats_and_state_round_trips() {
         return;
     }
     use bloomery_substrate::{
-        llama::LlamaSubstrate, ChatTurn, InferOptions, StopFlag, Substrate, SubstrateError,
+        llama::LlamaSubstrate, ChatTurn, InferOptions, Sampling, StopFlag, Substrate,
+        SubstrateError,
     };
     let gguf = std::env::var("BLOOMERY_TEST_GGUF").expect("set BLOOMERY_TEST_GGUF");
     let mut s = LlamaSubstrate::new().unwrap();
@@ -70,6 +71,24 @@ fn live_infer_reports_stats_and_state_round_trips() {
     let r3 = s.infer_with(c3, " Again: OK", opts).unwrap();
     assert_eq!(r3.text, r2.text);
     assert_eq!(heard, r3.text);
+
+    // The same seed draws the same reply, and another one another.
+    let mut sampled = |seed| {
+        let c = s.create_context(m, 2048).unwrap();
+        let sampling = Sampling {
+            temperature: 1.5,
+            seed: Some(seed),
+            ..Sampling::default()
+        };
+        let mut opts = InferOptions::new(32);
+        opts.sampling = Some(&sampling);
+        let reply = s.infer_with(c, "Write a short poem:", opts).unwrap();
+        s.destroy_context(c).unwrap();
+        reply.text
+    };
+    let first = sampled(7);
+    assert_eq!(first, sampled(7));
+    assert_ne!(first, sampled(8));
 
     // A chat in the model's own format. It ends the reply before it, and
     // only where there is one.

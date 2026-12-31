@@ -195,9 +195,9 @@ const OPERATOR_DELETE_REASON: &str = "operator requested removal via DELETE /age
 /// leaves state identical, which is all DELETE's idempotence requires; it
 /// just does not claim to have removed something twice.
 ///
-/// **No caller-supplied reason.** [`crate::http`]'s request parser drops the
-/// query string before dispatch ever sees it, so a `?reason=` would need a
-/// parser change to reach here — deliberately out of scope for this route.
+/// **No caller-supplied reason.** [`crate::http`] hands dispatch the path
+/// alone, so a `?reason=` never reaches here — deliberately out of scope for
+/// this route.
 /// [`OPERATOR_DELETE_REASON`] is what the journal records.
 ///
 /// Like every other route on this surface, this one takes the pager lock, so

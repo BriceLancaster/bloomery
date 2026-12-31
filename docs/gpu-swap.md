@@ -1,14 +1,15 @@
 # GPU swap and inference passthrough
 
 `bloomery-swap` hands the GPU from the local inference engine to ComfyUI,
-generates one or more images, then restores that engine. The default engine
+generates images or a video, then restores that engine. The default engine
 is Basalt. The same tool can target llama.cpp or Ollama. The supervisor is a
 separate process, so it keeps running after Basalt or llama.cpp stops, and
 after Ollama unloads its model.
 
 Bloomery's daemon can sit in front of the chosen engine. Hermes then talks to
 `http://127.0.0.1:8181/v1`. Chat requests for the configured model are
-forwarded to that engine unchanged. If a swap holds the GPU lock, those
+forwarded to that engine unchanged (with `chats_only`, a chat without tools
+also gets thinking turned off). If a swap holds the GPU lock, those
 requests wait until the engine is back.
 
 Agents that need to pick up this tool can follow the
@@ -31,6 +32,11 @@ Stdout is one JSON object:
 ```json
 {"images":["/home/brice/AI/ComfyUI/output/qwen21/qwen_00001_.png"],"restored_basalt":true}
 ```
+
+`restored_basalt` means the configured engine, whichever it is. The object also
+holds `restored_slots` and `slot_note`
+([llama.cpp](#select-llamacpp-or-ollama)), and `saved_agents` and `agent_note`
+([agents](#keep-agents-across-a-swap)). The examples here leave them out.
 
 The same swap is available as a stdio MCP server:
 
@@ -602,7 +608,7 @@ restore journal.
 
 ## Live result on the RTX 5080 (Dec 23, 2026)
 
-These results are recorded in
+This is the setup of that day: pictures only, and no agents to save. These results are recorded in
 [the evidence note](superpowers/evidence/2026-12-23-gpu-swap-live.md).
 
 `bloomery-swap` with default settings stopped Basalt, generated an image

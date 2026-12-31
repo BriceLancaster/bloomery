@@ -1,8 +1,8 @@
 //! The envelope scanner: finds the single `<action ...>...</action>` block
 //! in a model turn and lifts it into an unvalidated [`RawAction`]. Verb
 //! validation and attribute-specific parsing (ranges, regexes, argv, patch
-//! bodies) are later P1 tasks' job — this module only implements the
-//! envelope grammar itself.
+//! bodies) are [`super::verbs`]' and [`super::patch`]'s job — this module
+//! only implements the envelope grammar itself.
 //!
 //! The turn is untrusted model output, so the scanner is written to be
 //! robust against grammar-legal content that a naive substring scan would
@@ -71,9 +71,8 @@ struct BlockSpan {
 /// surface as [`ActionError::NoAction`] even though a well-formed block was
 /// present earlier in the turn. Turns and bodies that don't contain a stray
 /// `<action` literal are unaffected. This is an accepted gap in today's
-/// scanner, not a claim that stray literals are handled; hardening the scan
-/// to recover from them is tracked as a P3-era follow-up ("envelope
-/// stray-literal hardening").
+/// scanner, not a claim that stray literals are handled: the scan was never
+/// hardened to recover from them.
 pub fn scan_envelope(turn: &str) -> Result<RawAction, ActionError> {
     let blocks = scan_top_level_blocks(turn);
 

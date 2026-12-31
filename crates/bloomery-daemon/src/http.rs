@@ -379,7 +379,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
                             && text != last_error
                         {
                             eprintln!(
-                                "bloomery-daemon: Basalt restore after swap crash failed: {text}"
+                                "bloomery-daemon: engine restore after swap crash failed: {text}"
                             );
                             last_error = text;
                         }
@@ -688,7 +688,7 @@ fn empty(status: u16) -> Response {
 }
 
 /// A `/v1` answer, with any headers the route asked for
-/// (`X-Bloomery-Template`).
+/// (`X-Bloomery-Template`, `Retry-After`).
 fn v1(result: V1Result) -> Response {
     let body = serde_json::to_string(&result.body).unwrap_or_else(|_| "{}".to_string());
     let mut response = with_body(result.status, "application/json", body);

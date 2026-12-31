@@ -99,7 +99,7 @@ fn cited_file_matches(cf: &CitedFile, grant: &Grant) -> bool {
             };
             // Size gate before the read: every stored fingerprint was
             // minted from a file `exec_patch` had already read under its
-            // own `PATCH_READ_CAP_BYTES` cap (`task/exec.rs:231`), so no
+            // own `PATCH_READ_CAP_BYTES` cap (`task/exec.rs`), so no
             // mintable fingerprint can ever describe a file bigger than
             // that. A *current* workspace file at this cited path can be
             // arbitrarily large by repeat time (log, build artifact,
@@ -129,7 +129,7 @@ fn cited_file_matches(cf: &CitedFile, grant: &Grant) -> bool {
             // against must be canonicalized here too, to match
             // `check_read`'s own containment semantics: `check_read`
             // canonicalizes every root before comparing
-            // (`crates/bloomery-core/src/grant/path.rs:76-79`), so a
+            // (`bloomery_core::grant`'s `resolve_within`), so a
             // declared root that is itself non-canonical (e.g. a symlinked
             // directory) is still honored by `check_read` and must be
             // honored here too — otherwise a symlinked grant root would

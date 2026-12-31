@@ -42,7 +42,9 @@ pub struct StatusReport {
     /// What each resident context reserves beyond its KV cache
     /// (`config.ctx_overhead_mib`) — llama.cpp's per-context compute and
     /// host buffers, which the 2026-08-14 natural-pressure run measured at
-    /// 304 MiB + 30 MiB against an 896 MiB KV cache.
+    /// 304 MiB + 30 MiB against an 896 MiB KV cache. The configured value;
+    /// a context whose real size was measured reserves that instead
+    /// (`pager::measured`).
     pub ctx_overhead_bytes: u64,
     /// Sum of the effective (declared-clamped) weights charge over every model
     /// whose weights are currently loaded into the substrate — the weights term
@@ -115,6 +117,9 @@ pub struct ModelStatus {
     pub digest: String,
     /// Whether the substrate currently holds weights for this model.
     pub loaded: bool,
+    /// Whether it stays loaded whoever needs the room
+    /// ([`crate::pager::Pager::set_model_pinned`]).
+    pub pinned: bool,
     /// Whether a measured capability profile is attached. `false` means
     /// every request for it is refused unless the daemon is still `posting`
     /// or the operator set `allow_unprofiled` — so this is the field that
@@ -275,6 +280,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
                 name: name.clone(),
                 digest: m.digest.clone(),
                 loaded: m.handle.is_some(),
+                pinned: m.pinned,
                 profiled: m.profile.is_some(),
                 kv_per_token: m.effective_kv_per_token(),
                 kv_per_token_declared: m.kv_per_token_bytes.is_some(),

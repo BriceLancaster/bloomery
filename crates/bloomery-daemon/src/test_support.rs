@@ -1,7 +1,7 @@
 //! Test-only wiring: a ready-to-serve `Pager<FakeSubstrate>` behind
-//! `serve(..., 0)`, for the daemon's own integration tests (and later,
-//! `bloomery-bench`, which enables the `test-support` feature as a
-//! dev-dependency rather than linking test code into a release binary).
+//! `serve(..., 0)`, for the daemon's own integration tests, which turn the
+//! `test-support` feature on through the self dev-dependency in `Cargo.toml`
+//! rather than linking test code into a release binary.
 //!
 //! Gated at the `mod` declaration in `lib.rs`
 //! (`#[cfg(any(test, feature = "test-support"))]`), so none of this compiles
@@ -145,14 +145,6 @@ pub fn serve_fake_with_tier(name: &str, emulated: bool) -> (u16, ServerHandle) {
     serve_with_cleanup(dir, pager)
 }
 
-/// [`serve_fake`] served through [`serve_shared_with_memory`] instead of
-/// plain [`serve`] — same fixture pager, but with a real memory organ
-/// context wired in, for `/status`'s `memory` object and the task surface's
-/// retrieve/mint pipeline. The caller builds `memory` itself (typically via
-/// `memory::build_memory`) rather than this helper building one from a
-/// config the caller has no way to hand in here — the tests that need this
-/// (forcing a load failure via a directory at the store path, e.g.) need
-/// control of `memory`'s own construction anyway.
 /// [`serve_fake`] with Basalt passthrough enabled, for proxy tests.
 pub fn serve_fake_with_passthrough(passthrough: PassthroughConfig) -> (u16, ServerHandle) {
     let (dir, pager) = build_fake_pager();
@@ -174,6 +166,14 @@ pub fn serve_fake_with_http(http: HttpConfig) -> (u16, ServerHandle) {
     (port, handle)
 }
 
+/// [`serve_fake`] served through [`serve_shared_with_memory`] instead of
+/// plain [`serve`] — same fixture pager, but with a real memory organ
+/// context wired in, for `/status`'s `memory` object and the task surface's
+/// retrieve/mint pipeline. The caller builds `memory` itself (typically via
+/// `memory::build_memory`) rather than this helper building one from a
+/// config the caller has no way to hand in here — the tests that need this
+/// (forcing a load failure via a directory at the store path, e.g.) need
+/// control of `memory`'s own construction anyway.
 pub fn serve_fake_with_memory(memory: std::sync::Arc<MemoryContext>) -> (u16, ServerHandle) {
     let (dir, pager) = build_fake_pager();
     let (port, mut handle) =

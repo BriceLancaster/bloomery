@@ -55,8 +55,7 @@ use crate::swap_gate::{self, LockFault};
 pub(crate) type ApiResult = (u16, Option<Value>);
 /// Routes one HTTP request. `segments` is the `/`-split, non-empty path
 /// (e.g. `/agents/a1/infer` -> `["agents", "a1", "infer"]`). Matching on
-/// `&str` slices (rather than `String`) is what keeps this readable as a
-/// later task adds more arms alongside these.
+/// `&str` slices (rather than `String`) is what keeps the arms readable.
 ///
 /// `pager` arrives as the `&Arc<Mutex<_>>` the server already holds (rather
 /// than the bare `&Mutex<_>` every other handler still takes, by deref
@@ -259,7 +258,8 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
     (200, Some(v))
 }
 
-/// The Task 14 brief's error-code mapping table, the single place it lives:
+/// The error-code mapping table (Task 14's brief, grown since), the single
+/// place it lives:
 ///
 /// | variant | status | body |
 /// |---|---|---|
@@ -272,6 +272,9 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | `KvCacheUnavailable` | 422 | `{error, model, kv_cache, reason}` |
 /// | `PromptTooLarge` | 413 | `{error, needed_tokens, window_tokens}` |
 /// | `Budget` | 402 | `{error, remaining, requested}` |
+/// | `Stopped` | 499 | `{error}` |
+/// | `NoReply` | 422 | `{error}` |
+/// | `ChatTemplate` | 400 | `{error, message}` |
 /// | `Contract` | 502 | `{error, kind, detail}` |
 /// | `Substrate` | 500 | `{error, message}` |
 fn map_error(e: &PagerError) -> ApiResult {

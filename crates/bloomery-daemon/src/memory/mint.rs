@@ -134,8 +134,8 @@ pub struct MintInputs<'a> {
 ///   [`StoredPatch`]: `PatchBody::WholeFile` stores `contents` verbatim
 ///   under `codec: "whole_file"`; `PatchBody::SearchReplace` renders under
 ///   `codec: "search_replace"` into the exact conflict-marker wire form
-///   `bloomery_core::action::patch` parses (`patch.rs:17` and that module's
-///   own doc comment) — `PatchBody` derives `Serialize` but not
+///   `bloomery_core::action::patch` parses (see that module's own doc
+///   comment) — `PatchBody` derives `Serialize` but not
 ///   `Deserialize` (`bloomery-core/src/action/mod.rs`), which is exactly
 ///   why this renders into `StoredPatch`'s own string fields rather than
 ///   storing the codec type itself.

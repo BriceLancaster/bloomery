@@ -23,14 +23,15 @@ local model served by the **bloomery** daemon.
 
 ## What it deliberately does not do
 
-- **Buffered streaming only.** `stream: true` is honoured in the shape
-  bloomery's own `/v1` ships: the whole completion is generated first, then
-  rendered as SSE chunks (`stream_options.include_usage` respected). A
+- **Buffered streaming only.** `stream: true` is honoured, but the whole
+  completion is generated first, then rendered as SSE chunks (`stream_options.include_usage` respected). A
   refusal before the first chunk still returns a real HTTP status, never a
-  streamed 200. There is no token-by-token streaming.
+  streamed 200. There is no token-by-token streaming here, though bloomery's
+  own `/v1` has it.
 - **No multi-model routing, no load balancing, no auth.** One adapter
   process talks to one bloomery daemon serving one resident model. Put a
-  reverse proxy in front of it if you need TLS, auth, or fan-out.
+  reverse proxy in front of it if you need TLS, auth, or fan-out. It also sends
+  the daemon no token, so it cannot reach one whose config sets `[http] token`.
 - **No persistence.** Session state (which bloomery agent belongs to which
   conversation) lives in this process's memory only. Restarting the
   adapter drops every session; clients get a fresh agent and a full
@@ -46,8 +47,11 @@ local model served by the **bloomery** daemon.
 ```bash
 cp adapters/openai-tools/config.example.json adapters/openai-tools/config.json
 # edit config.json: base_url, model, max_tokens, ...
-python3 -m openai_tools.server adapters/openai-tools/config.json
+PYTHONPATH=adapters/openai-tools python3 -m openai_tools.server adapters/openai-tools/config.json
 ```
+
+Run it from the repository root, because the template path in the example is
+relative to it. It needs the Python package `jinja2`.
 
 This starts a `ThreadingHTTPServer` exposing:
 
@@ -65,7 +69,7 @@ bookkeeping, tool-call parsing, error mapping) be exercised in
 
 | Key | Required | Meaning |
 |---|---|---|
-| `base_url` | yes (for `main()`) | The bloomery daemon's native API base URL, e.g. `http://127.0.0.1:8080`. Only read when running as `__main__`; `build_server` itself never touches it, since the client is injected. |
+| `base_url` | yes (for `main()`) | The bloomery daemon's native API base URL, e.g. `http://127.0.0.1:8181`. Only read when running as `__main__`; `build_server` itself never touches it, since the client is injected. |
 | `model` | yes | The model name passed to bloomery's `create_agent` and reported by `GET /v1/models`. |
 | `template` | yes | Path to the committed `.jinja` chat template (see below). |
 | `max_tokens` | no (default `512`) | Default generation cap when a request omits both `max_tokens` and `max_completion_tokens`. |

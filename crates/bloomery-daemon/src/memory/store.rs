@@ -9,8 +9,7 @@
 //! itself the source of truth. This is the journal idiom
 //! (`bloomery_core::journal`) applied one layer up: same append-only JSONL,
 //! same `OpenOptions::new().create(true).append(true)` + one line + flush
-//! discipline as `Journal::append` (`journal.rs:409`), no new dependency
-//! (no SQLite).
+//! discipline as `Journal::append`, no new dependency (no SQLite).
 //!
 //! **Where this deliberately diverges from `journal::replay`:** a corrupt
 //! journal line is a hard error (project law 7) because the journal is
@@ -45,7 +44,7 @@ pub struct MemoryStore {
 
 /// The `/status` shape for the memory organ (spec §6): `enabled` is the
 /// caller's concern (config, not store state) so it lives beside this in
-/// `api_native.rs`, not on this struct.
+/// `api_native/mod.rs`, not on this struct.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct MemoryCounts {
     pub episodes: u64,
@@ -107,7 +106,7 @@ impl MemoryStore {
     }
 
     /// Appends one JSON line and flushes — the `Journal::append` idiom
-    /// (`journal.rs:409`) applied to this store's file, so a crash loses at
+    /// applied to this store's file, so a crash loses at
     /// most the in-flight append.
     fn append_row(&self, row: &StoredRow) -> io::Result<()> {
         let mut file = OpenOptions::new()

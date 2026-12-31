@@ -46,10 +46,11 @@
 //!   `bloomery-task-envelope-v2` — every rendered fixture prompt ends with
 //!   the literal pre-seed `TaskSpec::envelope`-driven `THINK_PRESEED` in
 //!   `run_task`; `envelope = "v3"` probes under `bloomery-task-envelope-v3`,
-//!   `V2` plus the `</action>` stop sequence — and the verdict's `detail`
-//!   names whichever lens actually produced it (`EnvelopeLens::lens_name`).
-//!   v1, v2, and v3 verdicts for the same model are never comparable or
-//!   averaged; each is its own rung.
+//!   `V2` plus the `</action>` stop sequence; `"v4"` and `"v5"` build on
+//!   that ([`EnvelopeLens`]) — and the verdict's `detail` names whichever
+//!   lens actually produced it (`EnvelopeLens::lens_name`). Verdicts for the
+//!   same model under different envelopes are never comparable or averaged;
+//!   each is its own rung.
 //! - **`CodecFixture` rows are a rate ONLY under a matching `CodecVerdict`.**
 //!   Each row is journaled as its fixture finishes, so an abort partway
 //!   through a set leaves the rows for the fixtures that already ran —
