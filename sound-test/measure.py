@@ -8,7 +8,10 @@ def run(*a): return subprocess.run(a, capture_output=True, check=True).stdout
 def frames(p): return int(run("ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", p).decode().strip().strip(","))
 def lengths(p): return [float(s["duration"]) for s in sorted(json.loads(run("ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", p))["streams"], key=lambda s: s["codec_type"])]
 def md5(p, n): return run("ffmpeg", "-v", "error", "-i", p, "-map", "0:v", "-frames:v", str(n), "-f", "md5", "-").decode().strip()
-def sound(p): return np.frombuffer(run("ffmpeg", "-v", "error", "-i", p, "-vn", "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"), np.float32)
+def sound(p):
+    """One row a sample, one column a channel. ffmpeg's own mix to mono reads up to 1.41 times too high."""
+    n = int(run("ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "csv=p=0", p).decode().strip().strip(","))
+    return np.frombuffer(run("ffmpeg", "-v", "error", "-i", p, "-vn", "-ar", str(SR), "-f", "f32le", "-"), np.float32).reshape(-1, n)
 def db(x): return round(float(20 * np.log10(np.sqrt(np.mean(np.square(x, dtype=np.float64))) + 1e-9)), 1)
 
 old, new = sys.argv[1:3]
@@ -16,7 +19,7 @@ n, m = frames(old), frames(new)
 snd, pic = lengths(new)
 joint = run("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0", new).decode().replace(",", "").split()
 t = float(sorted(joint, key=float)[n])
-a = sound(new); j = int(t * SR); after = a[j:]
+every = sound(new); j = int(t * SR); a = every.mean(axis=1); after = a[j:]  # the joint is looked at in mono
 ms = SR // 1000
 env = np.array([np.sqrt(np.mean(after[i:i + 10 * ms] ** 2)) for i in range(0, len(after) - 10 * ms, 10 * ms)]) + 1e-9
 floor = np.median(env)
@@ -35,11 +38,11 @@ for k, low in enumerate(fives(j - 60 * ms, j + 60 * ms) < limit):
 most = most + 4 if most else 0  # each window is 5 ms long
 print(json.dumps({
     "frames": [n, m], "old_frames_identical": md5(old, n) == md5(new, n), "sound_minus_picture_s": round(snd - pic, 3),
-    "db_old_whole": db(a[:j]), "db_last_2s_before": db(a[max(0, j - 2 * SR):j]), "db_last_half_s_before": db(a[j - SR // 2:j]),
-    "db_first_half_s_after": db(a[j:j + SR // 2]), "db_new_whole": db(after), "db_new_loudest_50ms": max(db(after[i:i + 50 * ms]) for i in range(0, len(after) - 50 * ms, 25 * ms)),
-    "db_new_each_second": [db(after[i:i + SR]) for i in range(0, len(after) - SR // 2, SR)], "separate_hits_in_new": hits,
+    "db_old_whole": db(every[:j]), "db_last_2s_before": db(every[max(0, j - 2 * SR):j]), "db_last_half_s_before": db(every[j - SR // 2:j]),
+    "db_first_half_s_after": db(every[j:j + SR // 2]), "db_new_whole": db(every[j:]), "db_new_loudest_50ms": max(db(every[j:][i:i + 50 * ms]) for i in range(0, len(after) - 50 * ms, 25 * ms)),
+    "db_new_each_second": [db(every[j:][i:i + SR]) for i in range(0, len(after) - SR // 2, SR)], "separate_hits_in_new": hits,
     "click_at_joint": bool(near > 2 * around and near > 0.002), "sharpest_step_at_joint": round(float(near), 5), "usual_sharpest": round(float(around), 5),
     "gap_at_joint": most >= 8, "gap_ms": most, "gap_starts_ms": at,
-    "db_last_4s_before": db(a[max(0, j - 4 * SR):j]), "db_change_wanted": round(db(a[max(0, j - 4 * SR):j]) - db(after), 1),
-    "peak_new": round(float(np.abs(after).max()), 3), "percent_over_full_scale": round(100 * float(np.mean(np.abs(after) > 1)), 2),
+    "db_last_4s_before": db(every[max(0, j - 4 * SR):j]), "db_change_wanted": round(db(every[max(0, j - 4 * SR):j]) - db(every[j:]), 1),
+    "peak_new": round(float(np.abs(every[j:]).max()), 3), "percent_over_full_scale": round(100 * float(np.mean(np.abs(every[j:]) > 1)), 2),
     "db_hiss_before_and_after": [round(float(quiet(fives(j - SR, j - 60 * ms))), 1), round(float(quiet(fives(j + 60 * ms, j + SR))), 1)]}))
