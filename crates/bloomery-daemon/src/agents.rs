@@ -70,6 +70,21 @@ pub struct Agent {
     /// because its context vanished or could not be saved. Should the log fail
     /// it too, that is a loss, not the cold start of a bad image.
     pub only_tokens: bool,
+    /// The `/v1` chat at the end of its conversation (`pager::reuse`).
+    pub chat: Option<ChatSpot>,
+    /// Made for a `/v1` chat that is over, and kept for the next turn of it
+    /// while nothing else needs the room (`pager::reuse`). Nobody else may
+    /// use it.
+    pub kept_chat: bool,
+}
+
+/// Where in an agent's tokens a chat begins, and with which message: how a
+/// request that sends the whole chat again is told from one that adds to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSpot {
+    pub from: usize,
+    pub first_role: String,
+    pub first_content: String,
 }
 
 /// Where an agent's context currently lives.

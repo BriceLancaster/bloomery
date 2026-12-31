@@ -39,6 +39,7 @@ mod paging;
 mod priority_hold;
 mod probing;
 mod release;
+mod reuse;
 mod status;
 mod status_board;
 mod task_config;
@@ -57,7 +58,7 @@ use bloomery_core::profile::Profile;
 use bloomery_substrate::contract::{enforce_contract, ContractViolation, VerifiedReply};
 use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, KvCacheType, ModelHandle, Substrate};
 
-use crate::agents::{model_digest, Agent, AgentState, AgentTable, ImageStore};
+use crate::agents::{model_digest, Agent, AgentState, AgentTable, ChatSpot, ImageStore};
 use crate::digests::DigestCache;
 use crate::{config::EnvelopeLens, task::ExecBounds};
 use error::{sub, substrate_msg};
@@ -302,6 +303,8 @@ pub struct Pager<S: Substrate> {
     /// Timed priority (`pager::priority_hold`): `None` unless the operator
     /// configured `priority_hold_secs`, in which case priorities never lapse.
     priority_hold: Option<priority_hold::PriorityHold>,
+    /// See [`Pager::set_kept_chats`].
+    kept_chats: usize,
     /// `agent id -> clock reading at the FIRST qualifying refusal it hit`
     /// (Task 4). Cleared on any successful placement and on
     /// [`Pager::remove_agent`], so a stale mark from an earlier stand-off
@@ -410,6 +413,7 @@ impl<S: Substrate> Pager<S> {
             engine_slots: None,
             engine_window: None,
             priority_hold: None,
+            kept_chats: 0,
             waiting_since: HashMap::new(),
             anonymous_waits: HashMap::new(),
             status_board: std::sync::Arc::new(StatusBoard::default()),
@@ -907,6 +911,8 @@ impl<S: Substrate> Pager<S> {
             holds_memory: false,
             memory_lost: false,
             only_tokens: false,
+            chat: None,
+            kept_chat: false,
         });
         Ok(info)
     }
@@ -1038,12 +1044,28 @@ impl<S: Substrate> Pager<S> {
         prompt: &str,
         opts: InferOptions<'_>,
     ) -> Result<VerifiedReply, PagerError> {
+        self.infer_from(id, prompt, opts, None)
+    }
+
+    /// [`Self::infer_with`], where `chat` is the chat that `prompt` belongs
+    /// to ([`reuse`]). `None` is a prompt that belongs to none.
+    fn infer_from(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        opts: InferOptions<'_>,
+        chat: Option<ChatSpot>,
+    ) -> Result<VerifiedReply, PagerError> {
         // Before anything is paged in or out for a reply nobody waits for,
         // and before a refusal that is given only once.
         if opts.is_stopped() {
             return Err(PagerError::Stopped);
         }
+        if self.table.get(id).is_some_and(|a| a.kept_chat) {
+            return Err(PagerError::UnknownAgent(id.to_string()));
+        }
         self.refuse_lost_memory(id)?;
+        let not_said = std::cell::Cell::new(None);
         let InferOptions {
             max_tokens,
             stop,
@@ -1052,7 +1074,10 @@ impl<S: Substrate> Pager<S> {
             stop_flag,
             after_reply,
             plain_chat,
+            replaces_from,
+            reused,
         } = opts;
+        let reused = reused.unwrap_or(&not_said);
         let requested = u64::from(max_tokens);
         let (window_tokens, budget_check, model) = {
             let a = self
@@ -1106,6 +1131,13 @@ impl<S: Substrate> Pager<S> {
                 return Err(e);
             }
         };
+        // A chat that adds to what is there begins where that ends.
+        let chat = chat.map(|spot| ChatSpot {
+            from: replaces_from
+                .or_else(|| self.substrate.context_tokens(ctx).map(|held| held.len()))
+                .unwrap_or(0),
+            ..spot
+        });
         jrnl::infer_started(&mut self.journal, id, prompt)?;
         self.republish_status(Some(format!("infer {id}")));
         let heard = std::cell::Cell::new(false);
@@ -1126,6 +1158,8 @@ impl<S: Substrate> Pager<S> {
                 stop_flag,
                 after_reply,
                 plain_chat,
+                replaces_from,
+                reused: Some(reused),
             },
         );
         self.republish_status(None);
@@ -1149,6 +1183,8 @@ impl<S: Substrate> Pager<S> {
                         stop_flag,
                         after_reply,
                         plain_chat,
+                        replaces_from,
+                        reused: Some(reused),
                     },
                 );
                 self.republish_status(None);
@@ -1172,15 +1208,17 @@ impl<S: Substrate> Pager<S> {
                 return Err(PagerError::Contract("MissingStats".to_string()));
             }
         };
-        let charged =
-            u64::from(verified.prompt_tokens).saturating_add(u64::from(verified.completion_tokens));
+        // What the context held already cost nothing this time.
+        let read = (verified.prompt_tokens).saturating_sub(reused.get().unwrap_or(0));
+        let charged = u64::from(read).saturating_add(u64::from(verified.completion_tokens));
         let agent = self
             .table
             .get_mut(id)
             .expect("agent existence checked at entry");
         agent.budget.charge(charged);
         agent.holds_memory = true;
-        jrnl::infer_completed(&mut self.journal, id, &verified)?;
+        agent.chat = chat;
+        jrnl::infer_completed(&mut self.journal, id, &verified, reused.get())?;
         // The second of `last_use`'s two write points (see the field doc):
         // a completed inference. `ensure_resident` (in `paging`) already
         // recorded the first write when this agent was placed, moments ago
@@ -1297,6 +1335,9 @@ impl<S: Substrate> Pager<S> {
     fn page_out(&mut self, id: &str) -> Result<(), PagerError> {
         if self.table.get(id).is_none() {
             return Err(PagerError::UnknownAgent(id.to_string()));
+        }
+        if self.table.get(id).is_some_and(|a| a.kept_chat) {
+            return self.remove_agent(id, "a finished chat is not saved");
         }
         self.save_image(id, PagerOpKind::SuspendSave, true)?;
         self.destroy_context(id)

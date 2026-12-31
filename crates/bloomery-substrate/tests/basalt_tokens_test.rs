@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use bloomery_substrate::basalt::{BasaltConfig, BasaltSubstrate};
-use bloomery_substrate::{CtxHandle, Substrate, SubstrateError, SESSION_GONE};
+use bloomery_substrate::{CtxHandle, InferOptions, Substrate, SubstrateError, SESSION_GONE};
 use serde_json::{json, Value};
 
 /// What a reply that breaks off left in the session.
@@ -235,4 +235,32 @@ fn a_basalt_that_does_not_tell_tokens_is_not_asked() {
         .iter()
         .filter(|(p, _)| p == "GET /v1/native/sessions");
     assert_eq!(lists.count(), 1);
+}
+
+/// A chat that repeats what the session holds takes its place, and what stood
+/// before it stays.
+#[test]
+fn a_prompt_can_replace_the_end_of_a_session() {
+    let (mut s, engine) = basalt(TELLS);
+    let c = open(&mut s);
+    assert!(s.can_replace());
+    s.infer(c, "ab", 4, None).unwrap();
+    let kept = s.context_tokens(c).unwrap();
+    let say = |s: &mut BasaltSubstrate, prompt: &str| {
+        let mut opts = InferOptions::new(4);
+        opts.replaces_from = Some(kept.len());
+        s.infer_with(c, prompt, opts).unwrap();
+        let held = s.context_tokens(c).unwrap();
+        let sessions = &engine.lock().unwrap().sessions;
+        assert_eq!(sessions.values().next().unwrap(), &held, "both agree");
+        assert_eq!(held[..kept.len()], kept[..]);
+        held.len() - kept.len()
+    };
+    // Each reply adds two tokens to its prompt.
+    assert_eq!(say(&mut s, "cd"), 4);
+    assert_eq!(say(&mut s, "cdef"), 6);
+    // Only the second had something to take back.
+    let asked = &engine.lock().unwrap().asked;
+    let given = asked.iter().filter(|(path, _)| path.ends_with("/tokens"));
+    assert_eq!(given.count(), 1);
 }

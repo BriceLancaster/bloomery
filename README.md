@@ -336,11 +336,24 @@ Limits after Phase 2a, all known and none hidden:
   published (before paging an agent in, before and after each generation),
   marked `"stale": true` with `snapshot_age_ms` and `busy_with`. A fresh
   answer says `"stale": false`.
-* **`/v1` recomputes the conversation.** A `/v1` request carries the whole
-  conversation and, without an `X-Bloomery-Agent` header, gets a fresh agent,
-  so every turn re-reads all of it: kvpress measured one session growing to
-  8k tokens at 130 s on `/v1` against 33 s on the native API, where an agent
-  keeps its KV and each infer adds only the new turn.
+* **A `/v1` chat reads only what is new, where its last turn is still held.**
+  A `/v1` request carries the whole conversation. On llama.cpp the context of
+  a finished chat is kept, and the next request that begins the same way goes
+  on in it: `usage.prompt_tokens_details.cached_tokens` says how much was not
+  read again. A hybrid model cannot go back to any point, so its running
+  state is set aside near the end of each prompt, in RAM. `kept_chats` (4)
+  says how many chats are kept at most, 0 for none. They show in `/status`
+  with `"kept_chat": true` and are nobody's agent: one that anything else
+  needs the room of is dropped at once, without being saved, and its next turn
+  reads the whole conversation as before. On one card that is often every
+  other chat, because a chat's window is as large as fits. Native Basalt
+  keeps no chat here. One that is forwarded to it reuses Basalt's own cache.
+* **An agent's chat can be sent whole or a message at a time.** With an
+  `X-Bloomery-Agent` header, a request of several messages that starts with
+  the message its chat began with takes the place of that chat, so nothing is
+  remembered twice. A single message is a new turn, and so is a conversation
+  that starts differently, for example after a changed system message. On
+  native Basalt the whole chat is then read again each time.
 * **POST costs ~110 s per model per boot**, sequentially, and the daemon
   provisionally admits unprofiled models for that whole window (journaled).
   Set `assay.enabled = false` to skip it, and `allow_unprofiled = true` if you
@@ -575,6 +588,9 @@ image_ram_mib = 2048               # RAM for the KV images of evicted llama.cpp
                                    # agents; past it the oldest go to images/ on
                                    # disk, and 0 keeps none in RAM. Basalt agents
                                    # are always saved to disk.
+kept_chats = 4                     # finished /v1 chats that llama.cpp keeps in
+                                   # VRAM for their next turn, while nothing
+                                   # else needs the room; 0 keeps none
 tasks_enabled = false              # true = expose POST/GET /agents/{id}/task
 read_cap_bytes = 262144            # task loop: max bytes a single `read` returns
 find_result_cap = 100              # task loop: max matches a single `find` returns
