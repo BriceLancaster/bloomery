@@ -460,7 +460,8 @@ assay = { enabled = false, python = "python3" }
 }
 
 /// `envelope`/`think_preseed` conflict combos are named config errors, never
-/// a silent pick — the three disagreeing pairs protocol §11 names verbatim.
+/// a silent pick — the three disagreeing pairs protocol §11 names verbatim,
+/// and the later lenses that carry the pre-seed too.
 #[test]
 fn conflicting_envelope_and_think_preseed_combos_are_named_errors() {
     let cases = [
@@ -468,6 +469,7 @@ fn conflicting_envelope_and_think_preseed_combos_are_named_errors() {
         ("v2", false), // think_preseed=false with envelope="v2"
         ("v3", false), // think_preseed=false with envelope="v3"
         ("v4", false), // think_preseed=false with envelope="v4" (turn 4 §2)
+        ("v5", false), // think_preseed=false with envelope="v5" (turn 6 §3.1)
     ];
     for (envelope, think_preseed) in cases {
         let toml = format!(
@@ -744,6 +746,27 @@ refalsify = false
 // ---------------------------------------------------------------------------
 // envelope-v5 (turn-6 spec §3.1)
 // ---------------------------------------------------------------------------
+
+/// `envelope = "v5"` with `think_preseed = true` is consistent (v5 implies
+/// the pre-seed), never a conflict error.
+#[test]
+fn envelope_v5_with_think_preseed_true_parses() {
+    let toml = r#"
+port = 9000
+data_dir = "/tmp/bloomery-daemon-test-data"
+tier = { name = "enthusiast-16gb", emulated = false }
+assay = { enabled = false, python = "python3" }
+
+[models.m]
+path = "/models/m.gguf"
+envelope = "v5"
+think_preseed = true
+"#;
+    let path = write_temp_toml("envelope-v5-preseed-true.toml", toml);
+    let config = load_config(&path).unwrap();
+    let lens = config.models.get("m").unwrap().envelope_lens().unwrap();
+    assert_eq!(lens, EnvelopeLens::V5);
+}
 
 /// `"v5"` parses; `done_declares()` is true for V5 ONLY; the three carried
 /// predicates hold (v5 = v4 + the declared done); the lens name is pinned.

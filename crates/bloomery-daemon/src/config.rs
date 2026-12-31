@@ -167,7 +167,7 @@ pub enum ModelSpec {
         /// `Option<bool>`, not `bool`: the conflict check needs to tell
         /// "the operator never mentioned this key" (`None`, agrees with
         /// anything) from "the operator wrote `think_preseed = false`"
-        /// (`Some(false)`, which DOES conflict with `envelope = "v2"` to `"v4"`)
+        /// (`Some(false)`, which DOES conflict with `envelope = "v2"` to `"v5"`)
         /// — a plain `bool` with a serde default can't distinguish those two
         /// cases, since both parse to the same `false`.
         #[serde(default)]
@@ -346,7 +346,7 @@ impl ModelSpec {
     ///   the pre-seed `v2` already requires), and `envelope = "v1"` with
     ///   `think_preseed` absent/`false` is fine too.
     /// - `envelope = "v1"` with `think_preseed = true`, or `envelope =
-    ///   "v2"`/`"v3"`/`"v4"` with `think_preseed = false` -> a named config error:
+    ///   "v2"` to `"v5"` with `think_preseed = false` -> a named config error:
     ///   the two keys disagree, and this is never resolved by silently
     ///   picking one.
     /// - An unrecognized `envelope` string -> a named config error listing
@@ -385,6 +385,9 @@ impl ModelSpec {
             }
             (Some(EnvelopeLens::V4), Some(false)) => {
                 Err("envelope = \"v4\" conflicts with think_preseed = false".to_string())
+            }
+            (Some(EnvelopeLens::V5), Some(false)) => {
+                Err("envelope = \"v5\" conflicts with think_preseed = false".to_string())
             }
             (Some(lens), _) => Ok(lens),
             (None, Some(true)) => Ok(EnvelopeLens::V2),
