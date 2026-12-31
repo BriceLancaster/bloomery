@@ -622,3 +622,34 @@ fn the_extend_workflow_makes_the_new_part_at_the_exact_frame_rate() {
         ["21 frame_rate", "24 values.a", "54 fps", "8 frame_rate"]
     );
 }
+
+/// The old sound is pinned only right before the joint, and the first pass, which
+/// follows the prompt's sound more closely, has the last word on it.
+#[test]
+fn the_extend_workflow_pins_the_end_of_the_old_sound() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/ltx-2.5-extend.json");
+    let api: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let input = |node: &str, name: &str| api[node]["inputs"][name].clone();
+    let link = |node: &str, output: u64| serde_json::json!([node, output]);
+    // The mask is as long as the old sound: 1 (new) first, 0 (keep) up to its end.
+    assert_eq!(input("33", "samples"), link("31", 0));
+    assert_eq!(input("33", "mask"), link("61", 0));
+    assert_eq!(input("31", "amount"), input("60", "height"));
+    assert_eq!(
+        (input("60", "value"), input("32", "value")),
+        (1.into(), 0.into())
+    );
+    assert_eq!(input("32", "height"), link("58", 1));
+    assert_eq!(input("61", "y"), link("59", 1));
+    assert_eq!(input("59", "expression"), "a - b");
+    assert_eq!(input("59", "values.b"), link("58", 1));
+    // Guided in the first pass, kept in the second.
+    assert_eq!(input("39", "guider"), link("62", 0));
+    assert_eq!(input("47", "guider"), link("35", 0));
+    assert_eq!(
+        (input("62", "video_cfg"), input("35", "audio_cfg")),
+        (1.into(), 1.into())
+    );
+    assert_eq!(input("44", "audio_latent"), link("63", 0));
+    assert_eq!(input("63", "latent"), link("40", 1));
+}

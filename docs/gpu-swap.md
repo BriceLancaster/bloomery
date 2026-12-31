@@ -126,11 +126,16 @@ one before, because the model gets only the end of the video.
 
 In the prompt, say what happens and what is heard next, not what is already there.
 
-The model gets the last 49 frames (2 s) and their sound, and both are held fixed while
-it makes what follows. So motion, voices and background sound go on, where the last
-frame alone would lose them. Lightricks' own pipeline makes long videos the same way,
-with 25 frames. What left the picture more than 2 s ago is forgotten, and may look
-different when it comes back.
+The model gets the last 49 frames (2 s) and the last half second of sound, and both are
+held fixed while it makes what follows. So motion, voices and background sound go on,
+where the last frame alone would lose them. Lightricks' own pipeline makes long videos
+the same way, with 25 frames and their sound. What left the picture more than 2 s ago is
+forgotten, and may look different when it comes back.
+
+The sound follows the prompt rather than the old loudness: holding the full 2 s kept a
+quiet ending quiet, whatever the prompt asked for. Node 58 holds the seconds of sound (a
+longer hold keeps a voice more alike), and node 62 how closely the new sound follows the
+prompt (`audio_cfg`; 1 turns that off).
 
 ComfyUI joins the two parts. The pictures of a video from these workflows are copied,
 not encoded again. For that the new part needs exactly the old frame rate, and a joined

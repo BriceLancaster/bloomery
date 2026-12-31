@@ -167,7 +167,7 @@ Videos need `[video.text]` (from a prompt), `[video.picture]` (from a prompt and
 
 The MCP tool is `generate_video`: `prompt` (string) and optionally `image` (the full path of a PNG, JPEG or WebP) or `extend` (the full path of an MP4), not both. It is listed only when `swap.toml` sets up a video workflow. It makes one video per call and answers with `videos`. A call takes minutes, so the client's tool limit has to allow it: `timeout: 900` under the server in Hermes, whose default is 300 s.
 
-Describe the whole scene in the prompt: the action, the camera, and the sound. For a picture or a video to extend, describe what happens next and not what is already there.
+Describe the whole scene in the prompt: the action, the camera, and the sound, with how loud it is. For a picture or a video to extend, describe what happens next and not what is already there.
 
 To make a video longer, pass its path as `extend`. The answer is a new file with the whole old video and about 5 more seconds; the old file stays. To go on again, pass that new file. The MP4 needs sound and at least 49 frames.
 

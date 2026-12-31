@@ -66,11 +66,11 @@
         "2",
         0
       ],
-      "text": "pc game, console game, video game, cartoon, childish, ugly"
+      "text": "silent or muted audio, distorted voice, robotic voice, echo, off-sync audio"
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "Negative prompt"
+      "title": "Negative prompt: only for the sound, in the first pass"
     }
   },
   "8": {
@@ -459,8 +459,11 @@
   "32": {
     "inputs": {
       "value": 0,
-      "width": 64,
-      "height": 64
+      "width": 1,
+      "height": [
+        "58",
+        1
+      ]
     },
     "class_type": "SolidMask",
     "_meta": {
@@ -474,13 +477,13 @@
         0
       ],
       "mask": [
-        "32",
+        "61",
         0
       ]
     },
     "class_type": "SetLatentNoiseMask",
     "_meta": {
-      "title": "Pin the old sound"
+      "title": "Pin the end of the old sound"
     }
   },
   "34": {
@@ -518,7 +521,7 @@
     },
     "class_type": "LTXVDualCFGGuider",
     "_meta": {
-      "title": "Guider"
+      "title": "Guider, second pass"
     }
   },
   "36": {
@@ -555,7 +558,7 @@
         0
       ],
       "guider": [
-        "35",
+        "62",
         0
       ],
       "sampler": [
@@ -646,13 +649,13 @@
         0
       ],
       "audio_latent": [
-        "40",
-        1
+        "63",
+        0
       ]
     },
     "class_type": "LTXVConcatAVLatent",
     "_meta": {
-      "title": "Video and audio, its old part still pinned"
+      "title": "Video and audio"
     }
   },
   "45": {
@@ -862,6 +865,110 @@
     "class_type": "ComfyMathExpression",
     "_meta": {
       "title": "Frames a second, exact: a joined video reads as 24.0008, and its old part would be encoded again"
+    }
+  },
+  "58": {
+    "inputs": {
+      "expression": "min(a, max(1, round(a * 0.5 / b)))",
+      "values.a": [
+        "30",
+        1
+      ],
+      "values.b": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Pin 0.5 seconds of the old sound: with more, its loudness goes on and the prompt is ignored"
+    }
+  },
+  "59": {
+    "inputs": {
+      "expression": "a - b",
+      "values.a": [
+        "30",
+        1
+      ],
+      "values.b": [
+        "58",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "The sound before that is made anew and cut off"
+    }
+  },
+  "60": {
+    "inputs": {
+      "value": 1,
+      "width": 1,
+      "height": [
+        "30",
+        1
+      ]
+    },
+    "class_type": "SolidMask",
+    "_meta": {
+      "title": "1: make anew"
+    }
+  },
+  "61": {
+    "inputs": {
+      "destination": [
+        "60",
+        0
+      ],
+      "source": [
+        "32",
+        0
+      ],
+      "x": 0,
+      "y": [
+        "59",
+        1
+      ],
+      "operation": "multiply"
+    },
+    "class_type": "MaskComposite",
+    "_meta": {
+      "title": "Anew, then keep up to the joint"
+    }
+  },
+  "62": {
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "8",
+        0
+      ],
+      "negative": [
+        "8",
+        1
+      ],
+      "video_cfg": 1,
+      "audio_cfg": 3
+    },
+    "class_type": "LTXVDualCFGGuider",
+    "_meta": {
+      "title": "Guider, first pass: the sound follows the prompt more closely"
+    }
+  },
+  "63": {
+    "inputs": {
+      "latent": [
+        "40",
+        1
+      ]
+    },
+    "class_type": "LTXVFreezeLatent",
+    "_meta": {
+      "title": "Keep the first pass' sound"
     }
   }
 }
