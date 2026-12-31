@@ -37,6 +37,7 @@
 //! `Vec<u8>`-shaped trait boundary.
 
 mod reuse;
+mod sampling;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -49,7 +50,6 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::token_type::LlamaTokenAttr;
 use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDeviceType, LlamaStateSeqFlags};
@@ -415,7 +415,7 @@ impl Substrate for LlamaSubstrate {
         Ok(())
     }
 
-    /// Tokenize, decode, sample greedily, and report what we counted.
+    /// Tokenize, decode, sample, and report what we counted.
     ///
     /// Continuation is automatic: the prompt gets a BOS only when the KV
     /// cache for this context is empty, so a context resumed from a saved
@@ -488,6 +488,10 @@ impl Substrate for LlamaSubstrate {
             completion_tokens: Some(generated.completion_tokens),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    fn samples(&self) -> bool {
+        true
     }
 
     fn can_replace(&self) -> bool {
@@ -838,7 +842,7 @@ fn generate_from(
     }
 
     let mut fed: Vec<LlamaToken> = tokens;
-    let mut sampler = LlamaSampler::greedy();
+    let mut sampler = sampling::sampler(opts.sampling, model.vocab().n_tokens(), max_tokens);
     let mut bytes: Vec<u8> = Vec::new();
     let mut pieces = TextPieces::default();
     let mut completion_tokens: u32 = 0;

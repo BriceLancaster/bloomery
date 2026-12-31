@@ -159,18 +159,21 @@ p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
   `POST /gpu/release`, `GET /memory`, `DELETE /memory/{id}`, `/health`,
   `/status`) and an OpenAI-compatible shim
   (`GET /v1/models`, `POST /v1/chat/completions`). `/v1/chat/completions`
-  passes sampling options on to native Basalt, and takes one `stop` string.
-  An option that would not be applied is a `400` that names it. The one
-  exception is a `temperature` on llama.cpp, which decodes greedily: it is
-  accepted, since clients send one by habit. A `seed` fixes the draws and
-  not the engine's arithmetic: with experts in RAM, Basalt moves them to the
-  card as it works, and a reply with the same seed (or with no sampling at
-  all) can differ until that has settled. To compare replies, start Basalt
-  with `--reproducible --adapt-swaps 0`, for that comparison only: it runs
-  slower, and the boot check can report the difference as drift. The boot
-  probe is always answered greedily. Chats go out in the model's own format,
-  with thinking off, and the response says `X-Bloomery-Template: model`;
-  control tokens written inside a message are passed on as plain text.
+  applies sampling options on native Basalt and on llama.cpp, and takes one
+  `stop` string. Without a `temperature` a reply is always made of the
+  likeliest tokens. On llama.cpp the penalties count the tokens of the reply
+  and not those of the prompt. An option that would not be applied is a `400`
+  that names it. The one exception is a `temperature` on a Basalt too old to
+  sample: it is accepted, since clients send one by habit. A `seed` fixes the
+  draws and not the engine's arithmetic: with experts in RAM, Basalt moves
+  them to the card as it works, and a reply with the same seed (or with no
+  sampling at all) can differ until that has settled. To compare replies,
+  start Basalt with `--reproducible --adapt-swaps 0`, for that comparison
+  only: it runs slower, and the boot check can report the difference as
+  drift. The boot probe is always answered greedily. Chats go out in the
+  model's own format, with thinking off, and the response says
+  `X-Bloomery-Template: model`; control tokens written inside a message are
+  passed on as plain text.
   Native Basalt renders its template. For llama.cpp the format is the
   template in the GGUF, as far as llama.cpp's own engine knows it, or ChatML
   when the file has no template but has ChatML's tokens. A chat there first
