@@ -151,7 +151,13 @@ semantic store, appliance boot) is not built. See
   likeliest tokens. On llama.cpp the penalties count the tokens of the reply
   and not those of the prompt. An option that would not be applied is a `400`
   that names it. The one exception is a `temperature` on a Basalt too old to
-  sample: it is accepted, since clients send one by habit. A `seed` fixes the
+  sample: it is accepted, since clients send one by habit. On llama.cpp
+  `response_format` takes `json_object` and `json_schema`: a grammar holds the
+  reply to them, the one exception to never forcing one, and only for a
+  client that asks. A schema with a keyword the grammar cannot express, such
+  as `minimum` on a number, is a `400` that names it. The model is not shown
+  the schema, so say in a message what you want, and a reply that reaches
+  `max_tokens` ends in the middle of its JSON. A `seed` fixes the
   draws and not the engine's arithmetic: with experts in RAM, Basalt moves
   them to the card as it works, and a reply with the same seed (or with no
   sampling at all) can differ until that has settled. To compare replies,

@@ -52,6 +52,9 @@ pub struct FakeSubstrate {
     infer_stops: Vec<Option<String>>,
     infer_sampling: Vec<Option<Sampling>>,
     samples: bool,
+    infer_grammars: Vec<Option<String>>,
+    /// See [`FakeSubstrate::set_json_grammar`].
+    json_grammar: Option<Result<String, String>>,
     /// See [`FakeSubstrate::set_replaces`].
     replaces: bool,
     rewinds: bool,
@@ -115,6 +118,8 @@ impl FakeSubstrate {
             infer_stops: Vec::new(),
             infer_sampling: Vec::new(),
             samples: false,
+            infer_grammars: Vec::new(),
+            json_grammar: None,
             replaces: false,
             rewinds: false,
             word_takes: Duration::ZERO,
@@ -308,6 +313,17 @@ impl FakeSubstrate {
         self.samples = samples;
     }
 
+    /// The grammar each infer was given, in order.
+    pub fn infer_grammars(&self) -> &[Option<String>] {
+        &self.infer_grammars
+    }
+
+    /// What [`Substrate::json_grammar`] answers, with the schema put in the
+    /// place of `{}`.
+    pub fn set_json_grammar(&mut self, answer: Option<Result<String, String>>) {
+        self.json_grammar = answer;
+    }
+
     /// Whether this fake takes prompts that replace what a context holds
     /// ([`InferOptions::replaces_from`]), counting a byte as a token, and
     /// whether it `rewinds`: reads only what differs, the way llama.cpp does,
@@ -437,6 +453,11 @@ impl Substrate for FakeSubstrate {
         self.samples
     }
 
+    fn json_grammar(&self, schema: &str) -> Option<Result<String, String>> {
+        let answer = self.json_grammar.clone()?;
+        Some(answer.map(|grammar| grammar.replace("{}", schema)))
+    }
+
     /// The reply is said a word at a time, and the stop flag is looked at
     /// before each, the way a real engine does with tokens.
     fn infer_with(
@@ -448,6 +469,7 @@ impl Substrate for FakeSubstrate {
         self.log(format!("infer:c{c}"));
         self.infer_stops.push(opts.stop.map(str::to_string));
         self.infer_sampling.push(opts.sampling.cloned());
+        self.infer_grammars.push(opts.grammar.map(str::to_string));
         self.check_gone(c).map_err(SubstrateError::Infer)?;
         if !self.contexts.contains_key(&c) {
             return Err(SubstrateError::Context(format!(

@@ -362,6 +362,8 @@ fn map_error(e: &PagerError) -> ApiResult {
             400,
             json!({"error": "chat_template_rejected", "message": reason}),
         ),
+        // Only `/v1` asks for a grammar.
+        PagerError::Grammar(reason) => (400, json!({"error": "grammar", "message": reason})),
         PagerError::Contract(kind) => (
             502,
             json!({

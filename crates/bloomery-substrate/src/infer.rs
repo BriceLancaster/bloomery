@@ -50,6 +50,12 @@ pub struct InferOptions<'a> {
     /// `None` is [`Sampling::default`]. Only a backend whose
     /// [`crate::Substrate::samples`] says so applies any other.
     pub sampling: Option<&'a Sampling>,
+    /// Holds the reply to a grammar from [`crate::Substrate::json_grammar`],
+    /// the one exception to design law 3: only for a `/v1` client that asked
+    /// for JSON, never for a task, a gate or a probe. A grammar the engine
+    /// cannot use is a [`crate::SubstrateError::Grammar`], and the context is
+    /// as it was.
+    pub grammar: Option<&'a str>,
     /// Hears each piece of the reply as it is made. The pieces of a finished
     /// generation, joined, are exactly [`crate::Reply::text`]. A backend that
     /// gets its reply whole gives it in one piece.
@@ -85,6 +91,7 @@ impl<'a> InferOptions<'a> {
             max_tokens,
             stop: None,
             sampling: None,
+            grammar: None,
             on_text: None,
             stop_flag: None,
             after_reply: None,

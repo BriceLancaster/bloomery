@@ -46,7 +46,8 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: a JSON schema goes on in the order its properties came in.
+serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true }
 sha2 = { workspace = true }
 # Recompiled by the task executors (bloomery_core::action validates a

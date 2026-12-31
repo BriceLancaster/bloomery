@@ -92,6 +92,57 @@ fn sampling_reaches_an_engine_that_samples_and_is_refused_by_one_that_does_not()
     daemon.handle.shutdown();
 }
 
+/// Design law 3's one exception: only for a client that asks, and only on an
+/// engine that can.
+#[test]
+fn json_is_held_to_a_grammar_only_where_a_client_asks() {
+    let schema = json!({"type": "json_schema", "json_schema": {"name": "n",
+        "schema": {"type": "object", "properties": {"a": {"type": "null"}}}}});
+    let object = json!({"type": "json_object"});
+    let grammars = |daemon: &Daemon| {
+        let p = daemon.pager.lock().unwrap();
+        p.substrate().infer_grammars().to_vec()
+    };
+    let daemon = serve(true, true, "{}");
+    let can = |answer| {
+        let mut p = daemon.pager.lock().unwrap();
+        p.substrate_mut().set_json_grammar(answer);
+    };
+    let refused = |options: &Value| {
+        let (st, body) = daemon.chat(CHAT, json!({"response_format": options}));
+        assert_eq!(st, 400, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["param"], "response_format");
+        assert!(daemon.pager.lock().unwrap().status().agents.is_empty());
+        body["error"]["message"].as_str().unwrap().to_string()
+    };
+    // Basalt, for one.
+    assert!(refused(&schema).contains("this engine"));
+    assert!(refused(&object).contains("this engine"));
+    can(Some(Err("`minimum` at #".to_string())));
+    assert_eq!(refused(&schema), "`minimum` at #");
+    assert!(grammars(&daemon).is_empty());
+
+    can(Some(Ok("grammar for {}".to_string())));
+    let probe = "/v1/probe/chat/completions";
+    for (path, options) in [
+        (CHAT, json!({"response_format": schema})),
+        (CHAT, json!({"response_format": object, "stream": true})),
+        (probe, json!({"response_format": object})),
+    ] {
+        let (st, body) = daemon.chat(path, options);
+        assert_eq!(st, 200, "{body}");
+    }
+    let schema = schema["json_schema"]["schema"].to_string();
+    let expected = [
+        Some(format!("grammar for {schema}")),
+        Some(r#"grammar for {"type":"object"}"#.to_string()),
+        None,
+    ];
+    assert_eq!(grammars(&daemon), expected);
+    daemon.handle.shutdown();
+}
+
 /// The profile of a model is measured without chance, on every engine.
 #[test]
 fn the_boot_probe_is_answered_greedily_whatever_it_sends() {

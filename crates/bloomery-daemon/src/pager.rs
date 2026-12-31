@@ -638,6 +638,12 @@ impl<S: Substrate> Pager<S> {
         self.substrate.samples()
     }
 
+    /// The grammar that holds a reply to a JSON schema; see
+    /// [`bloomery_substrate::Substrate::json_grammar`].
+    pub fn json_grammar(&self, schema: &str) -> Option<Result<String, String>> {
+        self.substrate.json_grammar(schema)
+    }
+
     /// Read-only view of the substrate, for inspection and tests.
     pub fn substrate(&self) -> &S {
         &self.substrate
@@ -1096,6 +1102,7 @@ impl<S: Substrate> Pager<S> {
             max_tokens,
             stop,
             sampling,
+            grammar,
             mut on_text,
             stop_flag,
             after_reply,
@@ -1180,6 +1187,7 @@ impl<S: Substrate> Pager<S> {
                 max_tokens,
                 stop,
                 sampling,
+                grammar,
                 on_text: Some(&mut say),
                 stop_flag,
                 after_reply,
@@ -1205,6 +1213,7 @@ impl<S: Substrate> Pager<S> {
                         max_tokens,
                         stop,
                         sampling,
+                        grammar,
                         on_text: Some(&mut say),
                         stop_flag,
                         after_reply,
