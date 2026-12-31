@@ -41,6 +41,8 @@ llama = "/models/llama.gguf"
     assert_eq!(config.image_ram_mib, 2048);
     assert_eq!(config.kept_chats, 4);
     assert_eq!(config.agent_keep_days, 30);
+    assert!(config.unload_idle_models);
+    assert!(!config.models["llama"].pinned());
     assert_eq!(config.default_priority, 100);
     assert_eq!(config.default_budget_tokens, 200_000);
     assert!(!config.allow_unprofiled);
