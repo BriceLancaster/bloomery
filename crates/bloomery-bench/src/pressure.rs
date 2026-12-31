@@ -42,7 +42,7 @@
 //! every worker below them must be restored as its turn comes round:
 //!
 //! ```text
-//! restores_per_lap = agents + 1 − capacity        (warm, floored at 0)
+//! restores_per_lap = agents + 1 − capacity        (warm and disk, floored at 0)
 //! restores_per_lap = agents                       (cold: every infer is
 //!                                                  preceded by an unload,
 //!                                                  which suspends every
@@ -50,7 +50,7 @@
 //! ```
 //!
 //! With `capacity = 1` — the unmeasured-probe regime Phase 1's gate ran in —
-//! that is `agents` restores per lap, which is exactly the sample count the
+//! or an engine with one slot — that is `agents` restores per lap, which is exactly the sample count the
 //! G2 run expected. The formula generalises the old expectation rather than
 //! replacing it.
 //!
@@ -81,6 +81,44 @@ pub enum Budget {
 /// prediction has to know what regime it is predicting for.
 pub const UNMEASURED_CAPACITY: u64 = 1;
 
+/// What a run is built to sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// The image is in RAM and the weights are resident.
+    Warm,
+    /// The image is on the disk and the weights are resident.
+    Disk,
+    /// The weights have to come back too.
+    Cold,
+}
+
+impl Class {
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Warm => "warm",
+            Class::Disk => "disk",
+            Class::Cold => "cold",
+        }
+    }
+}
+
+/// What the daemon says there is to place contexts in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub budget: Budget,
+    /// The most contexts the engine holds at once; `None` sets no limit.
+    pub engine_slots: Option<u64>,
+}
+
+impl From<Budget> for Room {
+    fn from(budget: Budget) -> Room {
+        Room {
+            budget,
+            engine_slots: None,
+        }
+    }
+}
+
 /// The pressure arithmetic for one run, and the sample counts it licenses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pressure {
@@ -93,7 +131,7 @@ pub struct Pressure {
     pub reserved_bytes_per_agent: u64,
     pub agents: usize,
     pub rounds: usize,
-    pub cold: bool,
+    pub class: Class,
     /// Contexts that fit alongside the weights.
     pub capacity_contexts: u64,
     /// Restores one lap should need.
@@ -108,13 +146,13 @@ impl Pressure {
     /// an agent it just created means the numbers this check rests on are not
     /// the numbers it thinks they are.
     pub fn compute(
-        budget: Budget,
+        room: Room,
         overhead_bytes: u64,
         weights_bytes: u64,
         reserved_bytes_per_agent: u64,
         agents: usize,
         rounds: usize,
-        cold: bool,
+        class: Class,
     ) -> Result<Pressure, String> {
         if reserved_bytes_per_agent == 0 {
             return Err(
@@ -123,6 +161,7 @@ impl Pressure {
                     .to_string(),
             );
         }
+        let budget = room.budget;
         let capacity_contexts = match budget {
             Budget::Unmeasured => UNMEASURED_CAPACITY,
             Budget::Measured(bytes) => {
@@ -132,12 +171,14 @@ impl Pressure {
                     / reserved_bytes_per_agent
             }
         };
-        let predicted_per_lap = if cold {
+        // An engine with fewer slots than the card has room for is the cap.
+        let capacity_contexts = capacity_contexts.min(room.engine_slots.unwrap_or(u64::MAX));
+        let predicted_per_lap = if class == Class::Cold {
             agents as u64
         } else {
             (agents as u64 + 1).saturating_sub(capacity_contexts)
         };
-        let floor_per_lap = if cold {
+        let floor_per_lap = if class == Class::Cold {
             agents as u64
         } else {
             predicted_per_lap.saturating_sub(1).max(1)
@@ -149,7 +190,7 @@ impl Pressure {
             reserved_bytes_per_agent,
             agents,
             rounds,
-            cold,
+            class,
             capacity_contexts,
             predicted_per_lap,
             floor_per_lap,
@@ -202,7 +243,7 @@ impl Pressure {
             self.reserved_bytes_per_agent,
             mib(self.reserved_bytes_per_agent),
             self.capacity_contexts,
-            if self.cold { "cold" } else { "warm" },
+            self.class.name(),
             self.agents,
             self.rounds,
             self.predicted_per_lap,
@@ -220,6 +261,8 @@ impl Pressure {
 pub struct Observed {
     pub warm: usize,
     pub cold: usize,
+    /// How many of `cold` had their weights resident.
+    pub disk: usize,
 }
 
 impl Observed {
@@ -228,11 +271,11 @@ impl Observed {
     }
 
     /// The count for the class this run asked for.
-    pub fn requested(&self, cold: bool) -> usize {
-        if cold {
-            self.cold
-        } else {
-            self.warm
+    pub fn requested(&self, class: Class) -> usize {
+        match class {
+            Class::Warm => self.warm,
+            Class::Cold => self.cold,
+            Class::Disk => self.disk,
         }
     }
 }
@@ -254,9 +297,9 @@ impl Observed {
 /// into the failure so the operator sees the budget and
 /// `loaded_weights_bytes` next to the count they explain.
 pub fn check(p: &Pressure, observed: &Observed, status: &str) -> Result<(), String> {
-    let class = if p.cold { "cold" } else { "warm" };
+    let class = p.class.name();
     let shortfall = observed.total() < p.floor();
-    let wrong_class = observed.requested(p.cold) == 0;
+    let wrong_class = observed.requested(p.class) == 0;
     if !shortfall && !wrong_class {
         return Ok(());
     }
@@ -304,44 +347,60 @@ mod tests {
     /// default: what one of those agents actually costs residency.
     const RESERVED: u64 = KV + 384 * MIB;
 
-    fn measured(agents: usize, rounds: usize, cold: bool) -> Pressure {
+    fn observed(warm: usize, cold: usize) -> Observed {
+        Observed {
+            warm,
+            cold,
+            disk: cold,
+        }
+    }
+
+    fn measured(agents: usize, rounds: usize, class: Class) -> Pressure {
         Pressure::compute(
-            Budget::Measured(14 * GIB),
+            Budget::Measured(14 * GIB).into(),
             1024 * MIB,
             8 * GIB + GIB / 10,
             RESERVED,
             agents,
             rounds,
-            cold,
+            class,
         )
         .expect("nonzero reservation")
     }
 
     #[test]
     fn measured_budget_capacity_is_budget_minus_weights_over_kv() {
-        let p = measured(8, 8, false);
+        let p = measured(8, 8, Class::Warm);
         // (14 − 1 − 8.1) GiB = 4.9 GiB over a 1.25 GiB reservation -> 3.
         assert_eq!(p.capacity_contexts, 3);
     }
 
     #[test]
     fn warm_lap_restores_every_worker_the_capacity_cannot_hold() {
-        let p = measured(8, 8, false);
+        let p = measured(8, 8, Class::Warm);
         assert_eq!(p.predicted_per_lap, 6);
         assert_eq!(p.predicted(), 48);
     }
 
     #[test]
     fn warm_floor_sits_one_restore_per_lap_below_the_prediction() {
-        let p = measured(8, 8, false);
+        let p = measured(8, 8, Class::Warm);
         assert_eq!(p.floor_per_lap, 5);
         assert_eq!(p.floor(), 40);
     }
 
     #[test]
     fn unmeasured_budget_predicts_the_phase_one_expectation() {
-        let p = Pressure::compute(Budget::Unmeasured, 0, 8 * GIB, RESERVED, 8, 7, false)
-            .expect("nonzero reservation");
+        let p = Pressure::compute(
+            Budget::Unmeasured.into(),
+            0,
+            8 * GIB,
+            RESERVED,
+            8,
+            7,
+            Class::Warm,
+        )
+        .expect("nonzero reservation");
         assert_eq!(p.capacity_contexts, UNMEASURED_CAPACITY);
         assert_eq!(p.predicted(), 56, "one restore per worker per lap");
         assert_eq!(p.floor(), 49);
@@ -349,7 +408,7 @@ mod tests {
 
     #[test]
     fn cold_class_restores_every_worker_every_lap_whatever_fits() {
-        let p = measured(8, 8, true);
+        let p = measured(8, 8, Class::Cold);
         assert_eq!(p.predicted_per_lap, 8);
         assert_eq!(p.floor_per_lap, 8, "the unload makes this exact, not slack");
     }
@@ -357,8 +416,16 @@ mod tests {
     #[test]
     fn a_budget_that_holds_every_context_has_no_pressure() {
         // 9 contexts fit and only 8 agents plus the reset agent exist.
-        let p = Pressure::compute(Budget::Measured(9 * RESERVED), 0, 0, RESERVED, 8, 8, false)
-            .expect("nonzero reservation");
+        let p = Pressure::compute(
+            Budget::Measured(9 * RESERVED).into(),
+            0,
+            0,
+            RESERVED,
+            8,
+            8,
+            Class::Warm,
+        )
+        .expect("nonzero reservation");
         assert_eq!(p.capacity_contexts, 9);
         assert_eq!(p.predicted_per_lap, 0);
         assert!(!p.has_pressure());
@@ -366,30 +433,46 @@ mod tests {
 
     #[test]
     fn a_budget_one_context_short_still_has_pressure() {
-        let p = Pressure::compute(Budget::Measured(8 * RESERVED), 0, 0, RESERVED, 8, 8, false)
-            .expect("nonzero reservation");
+        let p = Pressure::compute(
+            Budget::Measured(8 * RESERVED).into(),
+            0,
+            0,
+            RESERVED,
+            8,
+            8,
+            Class::Warm,
+        )
+        .expect("nonzero reservation");
         assert_eq!(p.predicted_per_lap, 1);
         assert!(p.has_pressure());
     }
 
     #[test]
     fn zero_kv_is_an_instrument_failure_not_a_division() {
-        let err = Pressure::compute(Budget::Measured(14 * GIB), 0, 0, 0, 8, 8, false)
-            .expect_err("kv_bytes = 0 must be refused");
+        let err = Pressure::compute(
+            Budget::Measured(14 * GIB).into(),
+            0,
+            0,
+            0,
+            8,
+            8,
+            Class::Warm,
+        )
+        .expect_err("kv_bytes = 0 must be refused");
         assert!(err.contains("kv_bytes = 0"), "{err}");
     }
 
     #[test]
     fn a_run_that_meets_its_floor_passes() {
-        let p = measured(8, 8, false);
-        let observed = Observed { warm: 40, cold: 0 };
+        let p = measured(8, 8, Class::Warm);
+        let observed = observed(40, 0);
         assert_eq!(check(&p, &observed, "{}"), Ok(()));
     }
 
     #[test]
     fn a_run_below_its_floor_fails_with_the_whole_arithmetic() {
-        let p = measured(8, 8, false);
-        let observed = Observed { warm: 39, cold: 0 };
+        let p = measured(8, 8, Class::Warm);
+        let observed = observed(39, 0);
         let err = check(&p, &observed, "{\"loaded_weights_bytes\":8697308774}")
             .expect_err("39 samples is below the floor of 40");
         assert!(err.contains("below the floor of 40"), "{err}");
@@ -400,16 +483,16 @@ mod tests {
 
     #[test]
     fn a_silent_zero_sample_run_fails() {
-        let p = measured(8, 8, false);
+        let p = measured(8, 8, Class::Warm);
         let err = check(&p, &Observed::default(), "{}").expect_err("n = 0 must never pass");
         assert!(err.contains("below the floor"), "{err}");
     }
 
     #[test]
     fn a_warm_run_that_produced_only_cold_samples_fails() {
-        let p = measured(8, 8, false);
+        let p = measured(8, 8, Class::Warm);
         // Above the floor in total, but nothing in the class it ran for.
-        let observed = Observed { warm: 0, cold: 48 };
+        let observed = observed(0, 48);
         let err = check(&p, &observed, "{}").expect_err("wrong class must not pass");
         assert!(
             err.contains("none of them landed in the warm class"),
@@ -421,8 +504,35 @@ mod tests {
     fn cold_samples_count_toward_a_warm_run_s_floor() {
         // A warm run whose images spilled to NVMe still switched; the floor is
         // about pressure, and the class check below is what catches the mix.
-        let p = measured(8, 8, false);
-        let observed = Observed { warm: 1, cold: 39 };
+        let p = measured(8, 8, Class::Warm);
+        let observed = observed(1, 39);
         assert_eq!(check(&p, &observed, "{}"), Ok(()));
+    }
+
+    #[test]
+    fn a_disk_run_wants_switches_with_the_weights_resident() {
+        let p = measured(8, 8, Class::Disk);
+        assert_eq!(check(&p, &observed(0, 40), "{}"), Ok(()));
+        let loaded = Observed {
+            warm: 0,
+            cold: 40,
+            disk: 0,
+        };
+        let err = check(&p, &loaded, "{}").expect_err("every one of them loaded the weights");
+        assert!(err.contains("in the disk class"), "{err}");
+    }
+
+    #[test]
+    fn an_engine_with_one_slot_is_under_pressure_on_any_card() {
+        let one = |slots| {
+            let room = Room {
+                budget: Budget::Measured(99 * RESERVED),
+                engine_slots: slots,
+            };
+            Pressure::compute(room, 0, 0, RESERVED, 8, 8, Class::Disk).expect("nonzero reservation")
+        };
+        assert!(!one(None).has_pressure());
+        assert_eq!(one(Some(1)).capacity_contexts, 1);
+        assert_eq!(one(Some(1)).predicted(), 64);
     }
 }

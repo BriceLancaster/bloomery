@@ -53,6 +53,9 @@ pub struct StatusReport {
     /// `unload_model` crediting weights back is just this sum recomputing; `0`
     /// when nothing is loaded.
     pub loaded_weights_bytes: u64,
+    /// How many contexts the engine holds at once, whatever the card has room
+    /// for. `null` when the engine sets no such limit.
+    pub engine_slots: Option<usize>,
     /// The operator-declared hardware tier every profile here is marked
     /// with. `None` = the daemon was never told one, never a guessed name.
     pub tier: Option<TierStatus>,
@@ -313,6 +316,7 @@ impl<S: bloomery_substrate::Substrate> crate::pager::Pager<S> {
             ctx_overhead_bytes: self.ctx_overhead_bytes,
             resident_kv_bytes: self.resident_reserved_bytes(),
             loaded_weights_bytes: self.loaded_weights_bytes(),
+            engine_slots: self.engine_slots,
             tier: self.tier.clone(),
             posting: self.posting,
             agents,

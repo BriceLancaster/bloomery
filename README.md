@@ -720,6 +720,13 @@ target/release/bloomery-bench switch --cold --journal "$J" \
 target/release/bloomery-bench report --journal "$J"
 ```
 
+On Basalt, run the same laps with `--disk`. Basalt keeps its images on the disk,
+so a switch between agents is neither class above; `docs/gates.md` says what is
+read instead. The bench deletes the agents it made when it ends.
+Measured on 2026-12-31: p95 63 ms for short agents and 1849 ms at 43,985
+tokens, just under the 2000 ms limit
+([evidence](docs/superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md)).
+
 `--journal` is not optional. The driver reads that file before and after its
 laps, predicts from the daemon's own `/status` numbers how many restores the
 workload must force, and fails the run if it did not deliver them, a bench
@@ -758,6 +765,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 * [Design spec](docs/superpowers/specs/2026-08-14-bloomery-design.md), mission, laws, architecture, phases
 * [Kill gates G1–G4](docs/gates.md), pre-registered, frozen before any instrument existed
 * [G4 codec-landing protocol](docs/superpowers/evidence/2026-08-15-g4-protocol.md), pre-registered before the codec-gate instrument existed
+* [G2 on Basalt](docs/superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md): the switch latency with images on the disk
 * [G2 evidence](docs/superpowers/evidence/2026-08-14-g2-agent-switch.md): the switch-latency run, its lens, and its caveats
 * [2a natural-pressure evidence](docs/superpowers/evidence/2026-08-14-2a-natural-pressure.md), eviction under a measured budget with the weights charged; an acceptance run, not a gate re-read
 * [Carried debt](docs/CARRIED-DEBT.md), what each slice settled, what it deferred, and what has since been delivered

@@ -30,6 +30,45 @@ Adopted from the spec's provisional values; Task 1's prior-art pass found no fea
 
 **Kill consequence:** the process model is redesigned before anything is built on it.
 
+**Amendment (2026-12-31, recorded before any G2 measurement on Basalt):** a
+second reading of G2, for the native Basalt backend. The commitment, protocol
+and reading above stay as they are, for llama.cpp.
+
+- **Why another class.** Basalt writes a session's image to the disk itself
+  and has no RAM tier, so *warm* cannot occur. In this setup its weights belong to
+  a server that bloomery did not start, and an unload in bloomery leaves them
+  on the card, so *cold* would time nothing. No warm or cold number is read on
+  Basalt.
+- **The class.** A **disk** switch has resident weights and an image on NVMe:
+  a sequence of the sample definition whose `ResumeLoad` read `nvme` and which
+  holds no `ModelLoaded`. The instrument keeps counting it in *cold* as well.
+- **Commitment.** p95 disk switch ≤ 2000 ms, the ceiling of the warm class, at
+  each of two lengths: a 2,048-token window filled as in the first G2 run, and
+  agents of about 44,000 tokens.
+- **Protocol.** `bloomery-bench switch --disk`, 8 agents and 7 rounds, so 56
+  switches at each length, on the enthusiast-16GB tier with the model that the
+  Basalt server serves. One daemon boot and one journal for each length. Both
+  the model's pack id and Basalt's commit go into the evidence, and so does
+  whether the image came from the page cache: Basalt drops an image's pages
+  once it has written or read them.
+- **What was known when this was written.** On the same card, without
+  checksums in the image, single saves and loads took 0.53 s and 0.17 s at
+  44,032 tokens, and 1.29 s and 0.33 s at 130,382. With checksums, the middle
+  times at 44,039 tokens were 0.40 s and 0.12 s in five runs, and 1.37 s and
+  0.12 s in twelve with the disk flushed before each. One save at 126,529
+  tokens took 12 s, for a reason not found. The ceiling was not chosen from
+  these. The short length is expected to pass; the long one may fail when the
+  disk is slow.
+- **Kill consequence.** Unchanged for the process model, which the first
+  reading settled. A fail here means that agents on Basalt are not switched in
+  the middle of an interactive turn until saves are faster.
+
+**Reading (2026-12-31, Basalt):** PASS at both lengths, 56 disk switches each.
+p95 63 ms at 1,132 tokens in a 2,048-token window, and p95 1849 ms at 43,985
+tokens, where two switches took over 2000 ms. A first long run reached only
+32,093 tokens (p95 868 ms) and is not a reading. All runs are in
+[the evidence](superpowers/evidence/2026-12-31-g2-basalt-disk-switch.md).
+
 **Clarification (2026-08-14, recorded at the final review, before any re-run):** G2's protocol line says 'computed ... from PagerOp journal events only'; the pre-registered sample definition (plan Task 17) and the shipped `bloomery-bench report` also consume `ModelLoaded` events for cold-class attribution. Both texts predate the instrument and the measurement; this note reconciles the wording: the sample definition governs. No number was affected.
 
 ---
