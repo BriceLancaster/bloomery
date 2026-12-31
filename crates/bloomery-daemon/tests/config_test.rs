@@ -377,7 +377,7 @@ fn envelope_parses_for_every_value() {
         ("v5", EnvelopeLens::V5),
         ("v6", EnvelopeLens::V6),
     ] {
-        let path = write_temp_toml(&format!("envelope-{raw}.toml"), &envelope_toml(raw));
+        let path = write_temp_toml(&format!("envelope-parses-{raw}.toml"), &envelope_toml(raw));
         let config = load_config(&path).unwrap_or_else(|e| panic!("envelope {raw:?}: {e}"));
         let model = config.models.get("qwen3.8:27b").unwrap();
         assert_eq!(
