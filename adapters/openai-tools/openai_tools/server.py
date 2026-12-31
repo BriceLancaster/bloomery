@@ -81,12 +81,12 @@ from .session import Session, UnrenderableMessage
 from .template import ChatTemplate
 from .toolcall import parse_tool_calls, split_reasoning
 
-# Fix wave, Important 4: minimal structured diagnostics to stderr. Task 6's
-# live acceptance run (real daemon, no test harness) has never been
-# attempted, and before this the only failure signal was a bare 500 with no
-# server-side trace of what happened. One handler, attached once, dependency
-# -free (stdlib `logging`); `log_message` below stays quiet -- this is a
-# purpose-built request log, not the raw HTTP access log.
+# Fix wave, Important 4: minimal structured diagnostics to stderr. Before
+# this, and so before the first live acceptance run (2026-08-31), the only
+# failure signal was a bare 500 with no server-side trace of what happened.
+# One handler, attached once, dependency-free (stdlib `logging`);
+# `log_message` below stays quiet -- this is a purpose-built request log,
+# not the raw HTTP access log.
 # The diagnostics stream's name is FIXED, not derived from `__name__`: under
 # `python -m openai_tools.server` `__name__` is `__main__`, and a module-
 # derived name would leave `reap.py`'s events (logged to this name, as the
@@ -251,11 +251,10 @@ class _Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _render_sse(envelope: dict, include_usage: bool) -> str:
         """Buffered SSE, exactly the shape spec §8's amendment calls for
-        (matching bloomery's own `/v1` `render_sse` in shape and in being
-        buffered rather than token-incremental -- see `api_v1.rs`,
-        "Streaming (D3)"): one `chat.completion.chunk` carrying the whole
-        reply in `delta`, a final chunk carrying `finish_reason` with an
-        empty `delta`, an optional usage-only chunk with empty `choices`,
+        (bloomery's own `/v1` was buffered too when this was written; it
+        now streams as it generates): one `chat.completion.chunk`
+        carrying the whole reply in `delta`, a final chunk carrying
+        `finish_reason` with an empty `delta`, an optional usage-only chunk with empty `choices`,
         then the terminal `data: [DONE]`.
 
         Built from `envelope` -- the exact same dict `_send_json` would

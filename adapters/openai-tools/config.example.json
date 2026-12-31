@@ -1,5 +1,5 @@
 {
-  "base_url": "http://127.0.0.1:8080",
+  "base_url": "http://127.0.0.1:8181",
   "model": "qwen36-reap48-ours",
   "template": "adapters/openai-tools/templates/qwen36-reap48-ours.jinja",
   "max_tokens": 1024,
