@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 /// One test, because the backend starts once in a process.
 #[test]
 fn a_reply_is_held_to_the_schema() {
-    let path = tiny_model::tiny_model("json");
+    let path = tiny_model::tiny_model("json", tiny_model::Kind::Hybrid, 1);
     let mut s = LlamaSubstrate::new().unwrap();
     let m = s.load_model(&path, 0).unwrap();
     std::fs::remove_file(&path).unwrap();
