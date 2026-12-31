@@ -1,57 +1,29 @@
 //! The task registry (Phase 2b/2c P3 Task 5): turns a request to run a task
 //! into a background `std::thread` and a pollable id.
 //!
-//! **Concurrency, stated once, precisely — the binding decision for this
-//! module.** `run_task` (Task 4) takes `&mut Pager<S>` for its whole call:
-//! there is no way to lock the pager only for its per-step `infer` calls
-//! without either rewriting `run_task`'s signature (out of Task 5's scope)
-//! or wrapping every pager access behind a second, redundant lock. So
-//! [`TaskRegistry::spawn_task`]'s worker thread takes the `Arc<Mutex<Pager<S>>>`
-//! lock **once, for the task's entire duration** — including the time
-//! `exec_run` spends blocked on its subprocess and the time every executor
-//! spends on file I/O — rather than per `infer` call.
+//! **One task at a time, and the pager for one turn at a time.** A task takes
+//! the pager's lock for each model turn and lets go of it while it reads
+//! files and runs commands ([`super::turns`]), so chats, other agents and a
+//! GPU swap get in between its steps. Tasks themselves still run one after
+//! another, in the order they came: two that edited the same files at once
+//! would spoil each other's work, and one GPU makes them no faster. It is
+//! also what lets each task open its **own** `Journal` handle onto the *same*
+//! `tasks.jsonl` (`Pager::task_journal_path`): there is never a second writer.
 //!
-//! This is a deliberate v1 compromise, not an oversight: one GPU already
-//! serializes every `infer` call daemon-wide (see the README's "One coarse
-//! lock" honest limit, which Task 5 extends), so a task that is itself
-//! serialized behind that same lock adds no *new* serialization the daemon
-//! didn't already have. The cost this does add: a long-running `run` step
-//! (bounded by `ExecBounds::run_timeout_secs`, default 120s) now blocks
-//! every *other* agent's inference for up to that long, not just the task's
-//! own. That risk is real and is named here, in the README, and in the
-//! Task 5 report rather than discovered later — revisiting it means
-//! threading a lock-per-`infer` shape through `run_task` itself, deferred
-//! past P3.
+//! **Cancelling.** Each task has a [`StopFlag`]. It ends a running reply,
+//! whose turn is then undone, kills a running command, and otherwise ends the
+//! task before its next step. What the task has already written stays.
 //!
-//! A useful side effect of holding the lock for the whole task: at most one
-//! task's `run_task` call is ever in flight at a time, which is also what
-//! makes it safe for every task to open its **own** `Journal` handle onto
-//! the *same* `tasks.jsonl` file (`Pager::task_journal_path`) rather than
-//! sharing one writer — there is never a second concurrent writer to race
-//! against, unlike `Pager::journal_post`'s boot-time concern (see that
-//! method's doc comment) where POST really does run concurrently with
-//! request-serving threads.
-//!
-//! **Panic containment (review fix).** `run_task` is unwrap-free in
-//! production, but a worker thread holds the pager's `MutexGuard` for the
-//! whole call above, so a panic anywhere under it would do two bad things
-//! at once if left uncaught: the closure unwinds straight past the entry's
-//! terminal write, so the registry entry is stuck `Running` forever (a
-//! poller has no way to observe the failure); and the unwind carries past
-//! the live `MutexGuard`, which poisons the shared `Mutex<Pager<S>>` —
-//! `api_native::lock_pager`'s sticky-poison handling then degrades *every*
-//! other request on the daemon to a `500`, so one task's panic takes down
-//! everything, not just its own poll. [`TaskRegistry::spawn_task`] wraps
-//! the `run_task` call itself in `std::panic::catch_unwind`, **inside** the
-//! locked scope: the panic is caught before it ever reaches the guard's
-//! `Drop`, so the guard is dropped the ordinary way (not via unwind) and
-//! the mutex is never poisoned. A caught panic still ends the task —
-//! `TaskStatus::Error`, with a message extracted from the payload where
-//! possible — so a poller sees a terminal state either way. This closes
-//! the availability gap; it does **not** prove the pager's own in-memory
-//! state (`table`, `models`) is still fully consistent after a panic
-//! mid-mutation — only that the *lock* itself survives clean, which is
-//! what stops the failure from cascading to every other request.
+//! **Panic containment.** `run_steps` is unwrap-free in production, but a
+//! panic under it must neither leave the entry `Running` for ever nor poison
+//! the shared `Mutex<Pager<S>>`, which would turn every other request into a
+//! `500`. A panic under a model turn is caught while that turn's guard is
+//! alive (`turns::Shared`), and one anywhere else in the loop here, where no
+//! guard is held. Either ends the task as `TaskStatus::Error`, with the
+//! panic's own words where it had any. This does **not** prove the pager's
+//! in-memory state consistent after a panic mid-mutation, only that the lock
+//! survives it. [`Finish`] covers whatever is left: a worker that dies any
+//! other way still writes a terminal entry.
 //!
 //! **The memory organ's pipeline lives here** (memory-organ design
 //! `docs/superpowers/specs/2026-08-26-memory-organ-design.md` §4/§5), inside
@@ -102,26 +74,76 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bloomery_core::journal::{Event, Journal};
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{StopFlag, Substrate};
 
 use crate::memory::mint::{build_episode, verifying_run, MintInputs};
 use crate::memory::render::render_memory_block;
 use crate::memory::store::MemoryStore;
 use crate::memory::{MemoryContext, MEMORY_BLOCK_MAX_BYTES};
 use crate::pager::Pager;
-use crate::swap_gate::lock_when_clear;
-use crate::task::{exec_run, run_task, Observation, TaskResult, TaskSpec, TaskStatus};
+use crate::task::exec_run::exec_run_until;
+use crate::task::task_loop::{run_steps, CANCELLED};
+use crate::task::turns::Shared;
+use crate::task::{Observation, TaskResult, TaskSpec, TaskStatus};
 
-/// `Arc<Mutex<HashMap<task id, TaskResult>>>` per the Task 5 brief.
-/// `TaskResult` already carries `status`, so a `Running` entry is simply one
-/// whose `status` hasn't reached a terminal variant yet, `steps` is still
-/// empty, and `summary` is still `None` — no separate "in-flight" type is
-/// needed alongside it.
-type Entries = Arc<Mutex<HashMap<String, TaskResult>>>;
+type Entries = Arc<Mutex<HashMap<String, Entry>>>;
+
+/// One task. It is running for as long as `result.status` says so.
+struct Entry {
+    /// Its place in the order tasks came in.
+    number: u64,
+    agent_id: String,
+    cancelled: StopFlag,
+    result: TaskResult,
+}
+
+impl Entry {
+    fn is_running(&self) -> bool {
+        self.result.status == TaskStatus::Running
+    }
+}
+
+/// How often a task looks whether the one before it is done, and a stopping
+/// daemon whether the last one is.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+
+/// Writes the terminal entry when dropped, so that a worker cannot end
+/// without one: the tasks behind it wait for this one to be over.
+struct Finish {
+    entries: Entries,
+    task_id: String,
+    result: Option<TaskResult>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            without_evidence(
+                TaskStatus::Error,
+                Some("the task's worker ended without a result".to_string()),
+            )
+        });
+        if let Some(entry) = lock_entries(&self.entries).get_mut(&self.task_id) {
+            entry.result = result;
+        }
+    }
+}
+
+/// What came of [`TaskRegistry::cancel`].
+#[derive(Debug, PartialEq)]
+pub enum Cancel {
+    /// The task ends as soon as it notices.
+    Asked,
+    /// It was over already.
+    Over(TaskStatus),
+    /// That agent has no such task.
+    Unknown,
+}
 
 /// Extracts a human-readable message from a caught panic's payload.
 /// `panic!("...")`, `.expect("...")`, and `.unwrap()` all carry either
@@ -165,9 +187,7 @@ pub(crate) fn panic_payload_message(payload: &(dyn Any + Send + 'static)) -> Opt
 /// `into_inner` loses at most the one write that was racing the panic, not
 /// an unverifiable pager mutation, so it is not worth wedging every future
 /// task lookup over.
-fn lock_entries(
-    entries: &Mutex<HashMap<String, TaskResult>>,
-) -> MutexGuard<'_, HashMap<String, TaskResult>> {
+fn lock_entries(entries: &Mutex<HashMap<String, Entry>>) -> MutexGuard<'_, HashMap<String, Entry>> {
     entries
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -411,6 +431,7 @@ fn organ_before_run(
     organ: Option<(&Mutex<MemoryStore>, usize, bool)>,
     spec: &TaskSpec,
     task_id: &str,
+    cancelled: &StopFlag,
     journal: &mut Journal,
 ) -> OrganDecision {
     // Step 1: retrieve, holding the store lock only for the read itself —
@@ -502,11 +523,12 @@ fn organ_before_run(
             // and timeout this task's own `run` verb would get. A probe
             // never journals a `TaskStep` and never renders into a prompt:
             // it is not a model action.
-            let obs = exec_run(
+            let obs = exec_run_until(
                 &spec.grant,
                 &spec.cwd,
                 &episode.run_evidence.argv,
                 &spec.bounds,
+                cancelled,
             );
             Some(classify_probe(&obs))
         }
@@ -688,7 +710,7 @@ fn is_scored_outcome(status: &TaskStatus) -> bool {
         | TaskStatus::StepsExhausted
         | TaskStatus::BudgetExhausted
         | TaskStatus::WindowExhausted => true,
-        TaskStatus::Error | TaskStatus::Running => false,
+        TaskStatus::Error | TaskStatus::Cancelled | TaskStatus::Running => false,
     }
 }
 
@@ -715,6 +737,9 @@ pub struct TaskRegistry {
     /// unique-per-process id (`task-1`, `task-2`, ...) with no clock and no
     /// RNG dependency.
     next_id: AtomicU64,
+    /// The daemon is stopping: a task that still comes in is cancelled at
+    /// once.
+    closed: AtomicBool,
 }
 
 impl Default for TaskRegistry {
@@ -728,6 +753,7 @@ impl TaskRegistry {
         TaskRegistry {
             entries: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -759,16 +785,42 @@ impl TaskRegistry {
     ) -> String {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("task-{n}");
+        let cancelled = StopFlag::new();
 
         {
             let mut entries = lock_entries(&self.entries);
-            entries.insert(task_id.clone(), without_evidence(TaskStatus::Running, None));
+            entries.insert(
+                task_id.clone(),
+                Entry {
+                    number: n,
+                    agent_id: agent_id.clone(),
+                    cancelled: cancelled.clone(),
+                    result: without_evidence(TaskStatus::Running, None),
+                },
+            );
+            // Read under the lock that `close` sets it under, so a task is
+            // either seen there or sees it here.
+            if self.closed.load(Ordering::SeqCst) {
+                cancelled.stop();
+            }
         }
 
         let entries = Arc::clone(&self.entries);
         let worker_task_id = task_id.clone();
         std::thread::spawn(move || {
+            let mut finish = Finish {
+                entries: Arc::clone(&entries),
+                task_id: worker_task_id.clone(),
+                result: None,
+            };
             let mut spec = spec;
+            if !wait_for_turn(&entries, n, &cancelled) {
+                finish.result = Some(without_evidence(
+                    TaskStatus::Cancelled,
+                    Some(CANCELLED.to_string()),
+                ));
+                return;
+            }
             let mut journal = match Journal::open(&journal_path) {
                 Ok(j) => j,
                 Err(e) => {
@@ -777,17 +829,13 @@ impl TaskRegistry {
                     // one never reaches step 1. Inventing a stamp elsewhere
                     // would put a row about this task in a file this task
                     // could not open.
-                    let mut entries = lock_entries(&entries);
-                    entries.insert(
-                        worker_task_id,
-                        without_evidence(
-                            TaskStatus::Error,
-                            Some(format!(
-                                "failed to open task journal {}: {e}",
-                                journal_path.display()
-                            )),
-                        ),
-                    );
+                    finish.result = Some(without_evidence(
+                        TaskStatus::Error,
+                        Some(format!(
+                            "failed to open task journal {}: {e}",
+                            journal_path.display()
+                        )),
+                    ));
                     return;
                 }
             };
@@ -820,7 +868,7 @@ impl TaskRegistry {
             let decision = contained(
                 &mut journal,
                 &format!("retrieval for task {worker_task_id}"),
-                |journal| organ_before_run(organ, &spec, &worker_task_id, journal),
+                |journal| organ_before_run(organ, &spec, &worker_task_id, &cancelled, journal),
             )
             .unwrap_or_else(OrganDecision::off);
             // Step 3: injection is the caller's write, from a decision that
@@ -844,55 +892,28 @@ impl TaskRegistry {
             // ran under, read from the spec and so needing no pager guard.
             let envelope = format!("{:?}", spec.envelope);
 
-            // Step 5. The v1 locking decision, exactly: one lock, held for
-            // the whole task — see this module's docs.
-            //
-            // A swap that is under way is waited out first, however long the
-            // task queued. One that starts while the task runs is not: the
-            // task keeps the lock between its steps.
-            let (result, model) = match lock_when_clear(&pager) {
-                Ok(mut guard) => {
-                    // Step 4: the other half of the provenance pair, which
-                    // *does* need the guard (it is an agent-table lookup).
-                    // An agent that vanished mid-flight falls back to its
-                    // own id rather than an empty string — a name that is
-                    // visibly not a model beats a blank that reads as one.
-                    let model = guard
-                        .agent_model(&agent_id)
-                        .unwrap_or_else(|| agent_id.clone());
-                    // Catch a panic from `run_task` HERE, inside the locked
-                    // scope, so it is caught before it would ever reach
-                    // `guard`'s `Drop` — see this module's "Panic
-                    // containment" doc section for the full reasoning. A
-                    // caught panic lets `guard` drop the ordinary way
-                    // (never via unwind), so the mutex is never poisoned.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_task(&mut guard, &agent_id, &spec, &mut journal)
-                    }));
-                    let result = match outcome {
-                        Ok(result) => result,
-                        Err(payload) => without_evidence(
-                            TaskStatus::Error,
-                            Some(panic_message(payload.as_ref())),
-                        ),
-                    };
-                    (result, model)
-                }
-                Err(fault) => {
-                    // Deliberately NOT `.into_inner()` here: this is the
-                    // pager's own mutex, not the registry's bookkeeping
-                    // one, and `api_native::lock_pager`'s sticky-poison
-                    // reasoning applies in full — a poisoned pager's state
-                    // is not vouched for, so this task did not run. There is
-                    // no agent table to read a model out of either, so the
-                    // same fallback the `Ok` arm uses stands in; nothing
-                    // reads it, because an `Error` result can never mint.
-                    (
-                        without_evidence(TaskStatus::Error, Some(fault.reason())),
-                        agent_id.clone(),
-                    )
-                }
-            };
+            // Step 5. From here the agent is this task's until `kept_for`
+            // goes, which is before the result can be read below: whoever
+            // sees the task over can talk to the agent.
+            let kept_for = Arc::new(worker_task_id.clone());
+            let model = pager.lock().ok().and_then(|mut pager| {
+                pager.put_on_task(&agent_id, &kept_for);
+                // Step 4: the other half of the provenance pair.
+                pager.agent_model(&agent_id)
+            });
+            // An agent that vanished falls back to its own id rather than an
+            // empty string — a name that is visibly not a model beats a blank
+            // that reads as one. A poisoned pager is reported by the first
+            // turn.
+            let model = model.unwrap_or_else(|| agent_id.clone());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut turns = Shared::new(&pager, &cancelled);
+                run_steps(&mut turns, &agent_id, &spec, &mut journal)
+            }))
+            .unwrap_or_else(|payload| {
+                without_evidence(TaskStatus::Error, Some(panic_message(payload.as_ref())))
+            });
+            drop(kept_for);
 
             // Step 6 (design §5, then §2), under the same containment as the
             // pre-run region — and here the stakes are higher: an unwind
@@ -918,8 +939,7 @@ impl TaskRegistry {
             // Step 7: the registry entry, unchanged — the organ has not
             // touched `result` on any path above, and cannot skip this write
             // on any path either.
-            let mut entries = lock_entries(&entries);
-            entries.insert(worker_task_id, result);
+            finish.result = Some(result);
         });
 
         task_id
@@ -930,8 +950,61 @@ impl TaskRegistry {
     /// with no push/streaming path.
     pub fn get(&self, task_id: &str) -> Option<TaskResult> {
         let entries = lock_entries(&self.entries);
-        entries.get(task_id).cloned()
+        entries.get(task_id).map(|entry| entry.result.clone())
     }
+
+    /// Asks a running task of `agent_id` to end. It becomes
+    /// [`TaskStatus::Cancelled`] once it has noticed, which takes a moment
+    /// unless another request holds the pager's lock that it is waiting for:
+    /// then it does nothing, and ends when it gets the lock.
+    pub fn cancel(&self, agent_id: &str, task_id: &str) -> Cancel {
+        match lock_entries(&self.entries).get(task_id) {
+            Some(entry) if entry.agent_id != agent_id => Cancel::Unknown,
+            Some(entry) if entry.is_running() => {
+                entry.cancelled.stop();
+                Cancel::Asked
+            }
+            Some(entry) => Cancel::Over(entry.result.status.clone()),
+            None => Cancel::Unknown,
+        }
+    }
+
+    /// Cancels every task, and each that still comes in. For a daemon that is
+    /// about to stop and takes the results with it.
+    pub fn close(&self) {
+        let entries = lock_entries(&self.entries);
+        self.closed.store(true, Ordering::SeqCst);
+        for entry in entries.values() {
+            entry.cancelled.stop();
+        }
+    }
+
+    /// Waits until no task is running, but not past `deadline`. Says whether
+    /// that is so.
+    pub fn wait_until_over(&self, deadline: Instant) -> bool {
+        while lock_entries(&self.entries).values().any(Entry::is_running) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        }
+        true
+    }
+}
+
+/// Waits until every task that came before task `number` is over. `false` if
+/// this one was cancelled first.
+fn wait_for_turn(entries: &Entries, number: u64, cancelled: &StopFlag) -> bool {
+    while !cancelled.is_stopped() {
+        let is_next = !lock_entries(entries)
+            .values()
+            .any(|entry| entry.number < number && entry.is_running());
+        if is_next {
+            return true;
+        }
+        std::thread::sleep(LOOK_AGAIN);
+    }
+    false
 }
 
 #[cfg(test)]

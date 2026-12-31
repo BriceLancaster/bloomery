@@ -14,6 +14,12 @@ use bloomery_substrate::SubstrateError;
 pub enum PagerError {
     UnknownModel(String),
     UnknownAgent(String),
+    /// A task is using the agent, and what is said to it now would land in
+    /// the middle of that task's conversation.
+    AgentBusy {
+        agent: String,
+        task_id: String,
+    },
     /// The agent's context vanished with its engine, and this is the one
     /// request that is told so. The next one starts empty
     /// (`pager::memory_loss`).
@@ -98,6 +104,10 @@ impl std::fmt::Display for PagerError {
         match self {
             PagerError::UnknownModel(m) => write!(f, "unknown model: {m}"),
             PagerError::UnknownAgent(a) => write!(f, "unknown agent: {a}"),
+            PagerError::AgentBusy { agent, task_id } => write!(
+                f,
+                "agent {agent} is working on {task_id}; wait until that task ends or cancel it"
+            ),
             PagerError::AgentMemoryLost(a) => write!(
                 f,
                 "agent {a}'s memory was lost when its engine stopped; its next request starts empty"

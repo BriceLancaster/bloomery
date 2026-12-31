@@ -336,11 +336,9 @@ The limits known today, none hidden:
   resident agent, journaled as a degradation.
 * **One coarse lock.** Every request shares one `Mutex<Pager>`, so
   inference is serialized daemon-wide. That is deliberate for one GPU and will
-  not survive two. Phase 2b/2c P3's task loop makes this coarser still: a
-  running task holds that same lock for its *whole* duration (see "Task loop"
-  above), so a long `run` step can block every other agent's inference for up
-  to `run_timeout_secs`, not just its own task's. `GET /status` does not wait
-  on it: while the lock is held it answers from the last snapshot the pager
+  not survive two. A running task takes the lock for one turn at a time (see
+  "Task loop" below). `GET /status` does not wait on it: while the lock is held
+  it answers from the last snapshot the pager
   published (before paging an agent in, before and after each generation),
   marked `"stale": true` with `snapshot_age_ms` and `busy_with`. A fresh
   answer says `"stale": false`.
@@ -373,10 +371,9 @@ The limits known today, none hidden:
   steps (`FIXTURE_MAX_STEPS`) = **up to 120 steps (≤3 inference calls each,
   a strict ceiling of ~360 calls, bounded in practice by the 30k
   per-fixture budget) per model** before that model's boot probe completes,
-  each fixture holding the same coarse whole-task pager lock the task loop
-  already does (see "One lock, held for a whole task" above), so this is
-  minutes of GPU-busy, daemon-wide-blocking time per model, not seconds,
-  and, like POST, this is a **per-boot** measurement only: there is no
+  each fixture holding the pager lock from its first step to its last, so
+  this is minutes of GPU-busy, daemon-wide-blocking time per model, not
+  seconds, and, like POST, this is a **per-boot** measurement only: there is no
   continuous re-probing (same honest limit as the POST line above). Turn
   `tasks_enabled` off, or `assay.enabled` off, to skip it. Either one
   leaves every model's mutating verbs (`patch`/`run`) refused (see
@@ -496,17 +493,20 @@ The limits known today, none hidden:
   TOCTOU race against a *mid-path* directory (swapped for a symlink between
   the grant's canonicalization and the open) is not closed by this call,
   that needs Linux's `openat2(2)` with `RESOLVE_NO_SYMLINKS`, not yet wired.
-* **One lock, held for a whole task.** `run_task` takes `&mut Pager` for its
-  entire call, so `TaskRegistry::spawn_task`'s background worker locks the
-  shared `Arc<Mutex<Pager>>` once and holds it for the task's full duration,
-  including the time an `exec_run` subprocess spends running and every
-  executor's file I/O, rather than only across each step's `infer` call.
-  Defensible for v1 because one GPU already serializes every `infer` daemon-
-  wide (see "One coarse lock" above); the cost it adds is that a long `run`
-  step (bounded by `run_timeout_secs`, default 120s) now blocks every *other*
-  agent's inference for up to that long too, not just its own task. Revisiting
-  this means threading a lock-per-`infer` shape through `run_task` itself,
-  deferred past P3.
+* **The pager is held for a turn, not for a task.** A task takes the lock for
+  each model turn and lets go of it while it reads files and runs commands, so
+  chats, other agents and a GPU swap get in between its steps. Before each turn
+  it looks at the swap lock again and waits a swap out. When its place on the
+  card was taken meanwhile, it waits for that too, for 15 minutes at most. Its
+  own agent takes no other prompt until the task ends: `409 agent_busy`, with
+  the task's id. Tasks run one after another, in the order they came. The codec
+  gate's own runs still hold the lock throughout, so nothing disturbs what they
+  measure.
+* **A task can be cancelled.** `POST /agents/{id}/task/{task_id}/cancel` answers
+  `202`, and the task becomes `Cancelled`: a running reply is stopped and its
+  turn undone, and a running command is killed with everything it started. What
+  the task has already written stays. A task that is over answers `409
+  task_over`. Stopping the daemon cancels its tasks.
 * **`tasks_enabled` (default `false`) gates the whole surface.** With it
   unset, `POST /agents/{id}/task` answers `501 {"error":"tasks_disabled"}`
   regardless of the request body. Enabled, `POST /agents/{id}/task

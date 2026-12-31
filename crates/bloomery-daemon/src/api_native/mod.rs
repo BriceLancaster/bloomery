@@ -264,6 +264,7 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | variant | status | body |
 /// |---|---|---|
 /// | `UnknownModel` / `UnknownAgent` | 404 | `{error, model\|agent}` |
+/// | `AgentBusy` | 409 | `{error, agent, task_id, message}` |
 /// | `AgentMemoryLost` | 410 | `{error, agent, message}` |
 /// | `Unprofiled` | 422 | `{error, model}` |
 /// | `DriftBlocked` | 422 | `{error, model, reference}` |
@@ -280,6 +281,15 @@ fn map_error(e: &PagerError) -> ApiResult {
     let (status, body) = match e {
         PagerError::UnknownModel(model) => (404, json!({"error": "unknown_model", "model": model})),
         PagerError::UnknownAgent(agent) => (404, json!({"error": "unknown_agent", "agent": agent})),
+        PagerError::AgentBusy { agent, task_id } => (
+            409,
+            json!({
+                "error": "agent_busy",
+                "agent": agent,
+                "task_id": task_id,
+                "message": e.to_string(),
+            }),
+        ),
         PagerError::AgentMemoryLost(agent) => (
             410,
             json!({

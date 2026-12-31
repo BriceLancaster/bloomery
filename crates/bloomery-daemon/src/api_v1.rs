@@ -911,6 +911,10 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 None,
             ),
         ),
+        PagerError::AgentBusy { .. } => (
+            409,
+            error_envelope("invalid_request_error", "agent_busy", e.to_string(), None),
+        ),
         // Not retried by OpenAI clients, on purpose: a silent retry would
         // succeed on an agent that has forgotten the conversation.
         PagerError::AgentMemoryLost(_) => (

@@ -11,8 +11,12 @@
 
 use std::path::{Path, PathBuf};
 
-use bloomery_substrate::Substrate;
+use std::sync::Arc;
 
+use bloomery_substrate::contract::VerifiedReply;
+use bloomery_substrate::{InferOptions, Substrate};
+
+use super::PagerError;
 use crate::task::ExecBounds;
 
 impl<S: Substrate> crate::pager::Pager<S> {
@@ -57,5 +61,36 @@ impl<S: Substrate> crate::pager::Pager<S> {
     /// `Budget`.
     pub fn agent_budget_granted(&self, id: &str) -> Option<u64> {
         self.table.get(id).map(|a| a.budget.granted())
+    }
+    /// Keeps `id` for a task: until `task_id` is dropped everywhere, only
+    /// [`Self::infer_on_task`] may talk to it. A dropped id frees the agent
+    /// without the pager's lock, which a long reply may hold.
+    ///
+    /// Anything else may still be done to the agent. Paged out, it comes back
+    /// for the next step; deleted, it ends the task.
+    pub(crate) fn put_on_task(&mut self, id: &str, task_id: &Arc<String>) {
+        if let Some(agent) = self.table.get_mut(id) {
+            agent.on_task = Arc::downgrade(task_id);
+        }
+    }
+
+    pub(super) fn refuse_on_task(&self, id: &str) -> Result<(), PagerError> {
+        match self.table.get(id).and_then(|a| a.on_task.upgrade()) {
+            Some(task_id) => Err(PagerError::AgentBusy {
+                agent: id.to_string(),
+                task_id: task_id.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::infer_with`] for the task that `id` is kept for.
+    pub(crate) fn infer_on_task(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        opts: InferOptions<'_>,
+    ) -> Result<VerifiedReply, PagerError> {
+        self.infer_from(id, prompt, opts, None)
     }
 }

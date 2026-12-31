@@ -1,0 +1,197 @@
+//! How a running task gets the pager for its model turns.
+//!
+//! The codec probe measures a model with the pager in hand from the first
+//! step to the last ([`Held`]), so that nothing can come between. A task
+//! that a client asked for must not keep every chat and every GPU swap
+//! waiting while it reads files and runs commands, so it takes the pager for
+//! one turn at a time ([`Shared`]).
+//!
+//! Letting go has a price: when the next turn comes, a swap may have the
+//! card, or another agent the room. Both are waited out, because the task
+//! did nothing wrong and its work so far is worth keeping.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use bloomery_substrate::contract::VerifiedReply;
+use bloomery_substrate::{InferOptions, StopFlag, Substrate};
+
+use crate::pager::{Pager, PagerError};
+use crate::swap_gate::{lock_when_clear_or, LockFault};
+use crate::task::registry::panic_message;
+
+/// How long a task stays away from the lock before its next turn. A `Mutex`
+/// goes to whoever asks first: a thread that asked again 20 µs after letting
+/// go got it before one that had been waiting in 194 of 200 tries, and
+/// between two re-asks a task has little more to do than that.
+const LET_OTHERS_IN: Duration = Duration::from_millis(5);
+
+/// How long one turn waits for room on the card, as long as a request waits
+/// for a GPU swap by default.
+const ROOM_WAIT: Duration = Duration::from_secs(900);
+
+/// How often a task looks again when the pager cannot say when there will be
+/// room.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How soon a pause notices that the task was cancelled.
+const NOTICE: Duration = Duration::from_millis(50);
+
+/// Why there was no reply.
+#[derive(Debug)]
+pub(crate) enum TurnError {
+    Pager(PagerError),
+    /// The pager could not be had, or it panicked under this turn.
+    Broken(String),
+}
+
+impl std::fmt::Display for TurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TurnError::Pager(e) => e.fmt(f),
+            TurnError::Broken(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Where a task's model turns come from.
+pub(crate) trait Turns {
+    fn infer(
+        &mut self,
+        agent_id: &str,
+        prompt: &str,
+        max_tokens: u32,
+        stop: Option<&str>,
+    ) -> Result<VerifiedReply, TurnError>;
+
+    /// Set once the task was cancelled.
+    fn cancelled(&self) -> &StopFlag;
+}
+
+/// A pager that its caller holds for the whole task.
+pub(crate) struct Held<'a, S: Substrate> {
+    pager: &'a mut Pager<S>,
+    never: StopFlag,
+}
+
+impl<'a, S: Substrate> Held<'a, S> {
+    pub(crate) fn new(pager: &'a mut Pager<S>) -> Self {
+        Held {
+            pager,
+            never: StopFlag::new(),
+        }
+    }
+}
+
+impl<S: Substrate> Turns for Held<'_, S> {
+    fn infer(
+        &mut self,
+        agent_id: &str,
+        prompt: &str,
+        max_tokens: u32,
+        stop: Option<&str>,
+    ) -> Result<VerifiedReply, TurnError> {
+        self.pager
+            .infer(agent_id, prompt, max_tokens, stop)
+            .map_err(TurnError::Pager)
+    }
+
+    fn cancelled(&self) -> &StopFlag {
+        &self.never
+    }
+}
+
+/// The daemon's pager, locked for one turn at a time. The agent has to be
+/// kept for the task (`Pager::put_on_task`).
+pub(crate) struct Shared<'a, S: Substrate> {
+    pager: &'a Mutex<Pager<S>>,
+    cancelled: &'a StopFlag,
+    /// Whether the agent has been on the card for this task. From then on,
+    /// room that is gone was taken from it, and is waited for.
+    was_placed: bool,
+}
+
+impl<'a, S: Substrate> Shared<'a, S> {
+    pub(crate) fn new(pager: &'a Mutex<Pager<S>>, cancelled: &'a StopFlag) -> Self {
+        Shared {
+            pager,
+            cancelled,
+            was_placed: false,
+        }
+    }
+
+    /// One turn under the lock. A panic is caught while the guard is still
+    /// alive, so that the guard is dropped in the ordinary way: an unwind
+    /// through it would poison the pager for every request to come.
+    fn once(&self, agent_id: &str, prompt: &str, opts: InferOptions<'_>) -> TurnResult {
+        let mut pager =
+            lock_when_clear_or(self.pager, self.cancelled).map_err(|fault| match fault {
+                LockFault::Unavailable { .. } if self.cancelled.is_stopped() => {
+                    TurnError::Pager(PagerError::Stopped)
+                }
+                fault => TurnError::Broken(fault.reason()),
+            })?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pager.infer_on_task(agent_id, prompt, opts)
+        }))
+        .map_err(|payload| TurnError::Broken(panic_message(payload.as_ref())))?
+        .map_err(TurnError::Pager)
+    }
+
+    fn pause(&self, how_long: Duration) {
+        let until = Instant::now() + how_long;
+        while !self.cancelled.is_stopped() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(NOTICE));
+        }
+    }
+}
+
+type TurnResult = Result<VerifiedReply, TurnError>;
+
+impl<S: Substrate> Turns for Shared<'_, S> {
+    fn infer(
+        &mut self,
+        agent_id: &str,
+        prompt: &str,
+        max_tokens: u32,
+        stop: Option<&str>,
+    ) -> TurnResult {
+        self.pause(LET_OTHERS_IN);
+        let started = Instant::now();
+        loop {
+            if self.cancelled.is_stopped() {
+                return Err(TurnError::Pager(PagerError::Stopped));
+            }
+            let opts = InferOptions::new(max_tokens)
+                .with_stop(stop)
+                .with_stop_flag(self.cancelled);
+            let result = self.once(agent_id, prompt, opts);
+            let wait = match &result {
+                Ok(_) => {
+                    self.was_placed = true;
+                    return result;
+                }
+                Err(TurnError::Pager(PagerError::Refused { retry_after_ms, .. })) => {
+                    match retry_after_ms {
+                        Some(ms) => Duration::from_millis(*ms),
+                        None if self.was_placed => LOOK_AGAIN,
+                        None => return result,
+                    }
+                }
+                Err(_) => return result,
+            };
+            if started.elapsed() + wait > ROOM_WAIT {
+                return result;
+            }
+            self.pause(wait);
+        }
+    }
+
+    fn cancelled(&self) -> &StopFlag {
+        self.cancelled
+    }
+}

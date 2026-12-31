@@ -207,6 +207,7 @@ fn agent_table_insert_get_remove_and_residents() {
         only_tokens: false,
         chat: None,
         kept_chat: false,
+        on_task: std::sync::Weak::new(),
         one_call: false,
     };
     table.insert(agent);

@@ -1,5 +1,6 @@
 //! Route table for the task HTTP surface (Phase 2b/2c P3 Task 5):
-//! `POST /agents/{id}/task` and `GET /agents/{id}/task/{task_id}`.
+//! `POST /agents/{id}/task`, `GET /agents/{id}/task/{task_id}` and
+//! `POST /agents/{id}/task/{task_id}/cancel`.
 //!
 //! Both routes are dark by default: [`create_task`] checks
 //! `Pager::tasks_enabled` before anything else in the request — before the
@@ -12,7 +13,7 @@
 //! addition past the original brief), `404` for an agent id nobody created,
 //! `202` with the new task's id on success.
 //!
-//! [`dispatch`] returns `None` for any path that isn't one of the two task
+//! [`dispatch`] returns `None` for any path that isn't one of the task
 //! routes, so `http.rs`'s worker loop falls through to `api_native::dispatch`
 //! for everything else (including that surface's own `404 not_found` for a
 //! malformed task-shaped path, e.g. a missing `task_id`).
@@ -27,6 +28,7 @@ use bloomery_substrate::Substrate;
 use crate::api_native::{bad_request, lock_pager, ApiResult};
 use crate::memory::MemoryContext;
 use crate::pager::Pager;
+use crate::task::registry::Cancel;
 use crate::task::{TaskRegistry, TaskSpec};
 
 /// A task-creation request with no `max_steps` gets this many. Not sourced
@@ -81,6 +83,9 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     match (method, parts.as_slice()) {
         ("POST", ["agents", id, "task"]) => Some(create_task(pager, registry, memory, id, body)),
         ("GET", ["agents", _id, "task", task_id]) => Some(get_task(registry, task_id)),
+        ("POST", ["agents", id, "task", task_id, "cancel"]) => {
+            Some(cancel_task(registry, id, task_id))
+        }
         _ => None,
     }
 }
@@ -260,5 +265,18 @@ fn get_task(registry: &Arc<TaskRegistry>, task_id: &str) -> ApiResult {
             })),
         ),
         None => (404, Some(json!({"error": "not_found"}))),
+    }
+}
+
+/// `202` for a running task, which reads `Cancelled` once it has ended;
+/// asking twice does no harm. `409` for one that is over.
+fn cancel_task(registry: &TaskRegistry, agent_id: &str, task_id: &str) -> ApiResult {
+    match registry.cancel(agent_id, task_id) {
+        Cancel::Asked => (202, Some(json!({"task_id": task_id}))),
+        Cancel::Over(status) => (
+            409,
+            Some(json!({"error": "task_over", "task_id": task_id, "status": status})),
+        ),
+        Cancel::Unknown => (404, Some(json!({"error": "not_found"}))),
     }
 }

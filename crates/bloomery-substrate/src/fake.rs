@@ -6,6 +6,7 @@
 //! and [`FakeSubstrate::ctx_history`] (per-context conversation state).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 use crate::{
@@ -57,6 +58,8 @@ pub struct FakeSubstrate {
     rewinds: bool,
     /// See [`FakeSubstrate::set_word_takes`].
     word_takes: Duration,
+    /// See [`FakeSubstrate::hold_words`].
+    word_go: Option<Receiver<()>>,
     /// What [`Substrate::render_chat`] returns: `Ok(None)` (no template)
     /// unless a test scripts otherwise.
     chat_template: Result<Option<String>, String>,
@@ -118,6 +121,7 @@ impl FakeSubstrate {
             replaces: false,
             rewinds: false,
             word_takes: Duration::ZERO,
+            word_go: None,
             chat_template: Ok(None),
             chat_format: false,
             next_ctx_device_bytes: None,
@@ -272,6 +276,15 @@ impl FakeSubstrate {
     /// Makes a reply take `takes` for each of its words.
     pub fn set_word_takes(&mut self, takes: Duration) {
         self.word_takes = takes;
+    }
+
+    /// Makes a reply wait after each of its words until the sender says to go
+    /// on, or is dropped. A test that must see a word before the next one is
+    /// made then needs no clock.
+    pub fn hold_words(&mut self) -> Sender<()> {
+        let (go, word_go) = channel();
+        self.word_go = Some(word_go);
+        go
     }
 
     /// Drops every reply still scripted, so a test can replace a fixture's
@@ -477,6 +490,9 @@ impl Substrate for FakeSubstrate {
             }
             opts.say(word);
             std::thread::sleep(self.word_takes);
+            if let Some(go) = &self.word_go {
+                let _ = go.recv();
+            }
         }
         if opts.is_stopped() {
             return Err(SubstrateError::Stopped);

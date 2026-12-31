@@ -273,7 +273,7 @@ fn run_one_fixture_mixed<S: Substrate + Send + 'static>(
         | TaskStatus::StepsExhausted
         | TaskStatus::BudgetExhausted
         | TaskStatus::WindowExhausted => {}
-        TaskStatus::Error | TaskStatus::Running => {
+        TaskStatus::Error | TaskStatus::Cancelled | TaskStatus::Running => {
             return Err(abort(format!(
                 "fixture {}: task ended {:?}: {}",
                 fixture.name,

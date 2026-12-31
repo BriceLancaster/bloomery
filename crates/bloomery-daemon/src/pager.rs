@@ -883,6 +883,7 @@ impl<S: Substrate> Pager<S> {
             only_tokens: false,
             chat: None,
             kept_chat: false,
+            on_task: std::sync::Weak::new(),
             one_call: false,
         });
         Ok(info)
@@ -1080,6 +1081,7 @@ impl<S: Substrate> Pager<S> {
         prompt: &str,
         opts: InferOptions<'_>,
     ) -> Result<VerifiedReply, PagerError> {
+        self.refuse_on_task(id)?;
         self.infer_from(id, prompt, opts, None)
     }
 

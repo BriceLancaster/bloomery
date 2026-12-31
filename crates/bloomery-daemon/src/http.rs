@@ -88,6 +88,7 @@ pub struct ServerHandle {
     /// All of them are free once every connection has ended and every job
     /// its requests started is done.
     places: Arc<Semaphore>,
+    tasks: Arc<TaskRegistry>,
     server: JoinHandle<()>,
     /// A scratch directory this handle's caller created (journal, image
     /// store, fixture `.gguf`) and wants removed on shutdown. `None` for
@@ -102,20 +103,22 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
-    /// Takes no more requests and waits until every one already taken is
-    /// answered, but not past `deadline`. Says whether all were.
+    /// Takes no more requests, cancels the tasks, and waits until every
+    /// request already taken is answered and every task has ended, but not
+    /// past `deadline`. Says whether all were.
     pub fn drain(&self, deadline: Instant) -> bool {
         if let Some(stop) = &self.restore_stop {
             stop.store(true, Ordering::SeqCst);
         }
         self.stop.send_replace(true);
+        self.tasks.close();
         while self.places.available_permits() < LIMITS.connections {
             if Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        true
+        self.tasks.wait_until_over(deadline)
     }
 
     /// Registers `dir` to be best-effort removed (`remove_dir_all`, errors
@@ -399,10 +402,11 @@ fn serve_inner<S: Substrate + Send + 'static>(
         p.publish_status(None);
         p.status_board()
     });
+    let tasks = Arc::new(TaskRegistry::new());
     let app = Arc::new(App {
         pager,
         board,
-        registry: Arc::new(TaskRegistry::new()),
+        registry: Arc::clone(&tasks),
         swap,
         memory,
         passthrough,
@@ -421,6 +425,7 @@ fn serve_inner<S: Substrate + Send + 'static>(
         ServerHandle {
             stop,
             places,
+            tasks,
             server,
             scratch_dir: None,
             restore_stop,

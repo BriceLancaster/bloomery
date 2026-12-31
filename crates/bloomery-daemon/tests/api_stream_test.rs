@@ -4,7 +4,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc::Sender, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bloomery_daemon::http::ServerHandle;
@@ -54,6 +54,11 @@ fn serve(word: Duration, replies: &[&str]) -> Daemon {
 }
 
 impl Daemon {
+    /// Each reply waits after each of its words until it is told to go on.
+    fn hold_words(&self) -> Sender<()> {
+        self.pager.lock().unwrap().substrate_mut().hold_words()
+    }
+
     fn chat(&self) -> Stream {
         let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":true}"#;
         self.ask("/v1/chat/completions", body)
@@ -65,7 +70,6 @@ impl Daemon {
     }
 
     fn ask(&self, path: &str, body: &str) -> Stream {
-        let started = Instant::now();
         let mut client = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -83,7 +87,6 @@ impl Daemon {
             reader.read_line(&mut head).unwrap();
         }
         Stream {
-            started,
             head: head.to_ascii_lowercase(),
             reader,
         }
@@ -96,14 +99,14 @@ impl Daemon {
 }
 
 struct Stream {
-    started: Instant,
     head: String,
     reader: BufReader<TcpStream>,
 }
 
 impl Stream {
-    /// The data of the next event and when it came, or `None` at the end.
-    fn next(&mut self) -> Option<(String, Duration)> {
+    /// The data of the next event, or `None` at the end and after five
+    /// seconds without one.
+    fn next(&mut self) -> Option<String> {
         loop {
             let mut line = String::new();
             // A broken connection ends it like a finished one, for a reader.
@@ -111,14 +114,14 @@ impl Stream {
                 return None;
             }
             if let Some(data) = line.trim_end().strip_prefix("data: ") {
-                return Some((data.to_string(), self.started.elapsed()));
+                return Some(data.to_string());
             }
         }
     }
 
     fn rest(mut self) -> Vec<Value> {
         let mut events = Vec::new();
-        while let Some((data, _)) = self.next() {
+        while let Some(data) = self.next() {
             events.push(serde_json::from_str(&data).unwrap_or(Value::String(data)));
         }
         events
@@ -127,26 +130,31 @@ impl Stream {
 
 #[test]
 fn a_chat_is_sent_word_by_word_and_ends_as_openai_ends_it() {
-    let daemon = serve(Duration::from_millis(200), &["Paris is big. <|im_end|>"]);
+    let daemon = serve(Duration::ZERO, &["Paris is big. <|im_end|>"]);
+    let go_on = daemon.hold_words();
     let mut stream = daemon.chat();
     assert!(stream.head.contains(" 200 "), "{}", stream.head);
     assert!(stream.head.contains("content-type: text/event-stream"));
     assert!(stream.head.contains("x-bloomery-template: model"));
-    let (first, at) = stream.next().unwrap();
-    // The whole reply takes 800 ms.
-    assert!(at < Duration::from_millis(400), "{at:?}");
-    let first: Value = serde_json::from_str(&first).unwrap();
-    assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+    // Each word is here before the next one is made.
+    let mut said = Vec::new();
+    for word in ["Paris", " is", " big."] {
+        let event: Value = serde_json::from_str(&stream.next().unwrap()).unwrap();
+        assert_eq!(event["choices"][0]["delta"]["content"], word);
+        said.push(event);
+        go_on.send(()).unwrap();
+    }
+    assert_eq!(said[0]["choices"][0]["delta"]["role"], "assistant");
+    drop(go_on);
 
     let mut events = stream.rest();
     assert_eq!(events.pop().unwrap(), "[DONE]");
     let last = events.pop().unwrap();
     assert_eq!(last["choices"][0]["finish_reason"], "stop");
     assert_eq!(last["usage"]["total_tokens"], 8);
-    events.insert(0, first);
-    assert!(events.len() > 2);
+    said.extend(events);
     let mut text = String::new();
-    for event in &events {
+    for event in &said {
         assert_eq!(event["id"], last["id"]);
         assert_eq!(event["choices"][0]["finish_reason"], Value::Null);
         text.push_str(event["choices"][0]["delta"]["content"].as_str().unwrap());
@@ -157,14 +165,12 @@ fn a_chat_is_sent_word_by_word_and_ends_as_openai_ends_it() {
 
 #[test]
 fn an_agent_reply_streams_when_asked_and_shows_no_end_token_either_way() {
-    let daemon = serve(
-        Duration::from_millis(100),
-        &["one two <|im_end|>", "three <|im_end|>"],
-    );
+    let daemon = serve(Duration::ZERO, &["one two <|im_end|>", "three <|im_end|>"]);
+    let go_on = daemon.hold_words();
     let mut stream = daemon.infer();
-    let (first, at) = stream.next().unwrap();
-    assert_eq!(first, r#"{"text":"one"}"#);
-    assert!(at < Duration::from_millis(200), "{at:?}");
+    // It is here before the second word is made.
+    assert_eq!(stream.next().unwrap(), r#"{"text":"one"}"#);
+    drop(go_on);
     let mut events = stream.rest();
     let last = events.pop().unwrap();
     assert_eq!(last["done"], true);

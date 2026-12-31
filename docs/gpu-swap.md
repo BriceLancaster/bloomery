@@ -271,8 +271,8 @@ daemon has counts as saved even without an image: it reads them again.
 swap saved. An agent that
 was paged out before is not counted: the daemon holds its image already, and
 it survives the swap too. With one Basalt slot the count is therefore never
-above 1. A task that is running holds the pager until it ends, so its agent
-is not saved if the wait runs out first.
+above 1. A running task holds the pager for one reply at a time, so its agent
+is saved like any other, and the task goes on after the swap.
 
 A saved agent is a file in `images/` under the daemon's `data_dir`, about
 12 KB per token on Qwen4-35B-A3B with `int8` K/V: 1.5 GB at 131,072 tokens. It is

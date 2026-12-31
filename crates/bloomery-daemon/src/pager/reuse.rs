@@ -93,6 +93,7 @@ impl<S: Substrate> Pager<S> {
         turns: &[ChatTurn<'_>],
         mut opts: InferOptions<'_>,
     ) -> Result<VerifiedReply, PagerError> {
+        self.refuse_on_task(id)?;
         let Some(first) = turns.first() else {
             return self.infer_with(id, prompt, opts);
         };

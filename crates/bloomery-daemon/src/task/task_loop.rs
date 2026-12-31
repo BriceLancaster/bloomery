@@ -26,13 +26,15 @@ use bloomery_core::action::{
 };
 use bloomery_core::grant::Grant;
 use bloomery_core::journal::{Event, Journal};
-use bloomery_substrate::Substrate;
+use bloomery_substrate::{StopFlag, Substrate};
 
 use crate::config::EnvelopeLens;
 use crate::pager::{Pager, PagerError};
 use crate::task::exec::absolutize;
+use crate::task::exec_run::exec_run_until;
 use crate::task::grant_line::grant_line;
-use crate::task::{exec_find, exec_patch, exec_read, exec_run, ExecBounds, Observation, PreTouch};
+use crate::task::turns::{Held, TurnError, Turns};
+use crate::task::{exec_find, exec_patch, exec_read, ExecBounds, Observation, PreTouch};
 
 /// Everything `run_task` needs to run one task to completion: what the
 /// model is trying to do, the capability boundary it may act within, and
@@ -140,7 +142,13 @@ pub enum TaskStatus {
     StepsExhausted,
     WindowExhausted,
     Error,
+    /// Ended by `POST /agents/{id}/task/{task_id}/cancel`, or by the daemon
+    /// stopping. It measured nothing, like `Error`.
+    Cancelled,
 }
+
+/// The `TaskResult::summary` of a cancelled task.
+pub(crate) const CANCELLED: &str = "cancelled before it was done";
 
 /// One step's outcome, as returned to `run_task`'s caller — richer than the
 /// journaled `Event::TaskStep` (it carries `content`, the full observation
@@ -658,8 +666,8 @@ enum ProposeOutcome {
 /// time, not just the terminal verdict — but the final attempt's outcome is
 /// overridden to the fixed, binding string `"unparseable after 2 re-asks"`
 /// rather than that attempt's raw diagnostic.
-fn propose_action<S: Substrate>(
-    pager: &mut Pager<S>,
+fn propose_action(
+    turns: &mut impl Turns,
     agent_id: &str,
     spec: &TaskSpec,
     journal: &mut Journal,
@@ -684,12 +692,14 @@ fn propose_action<S: Substrate>(
         let (reply, duration_ms, sent_rung) = loop {
             let prompt = render_prompt_at_rung(spec, &state.steps, &state.transcript, rung);
             let started = Instant::now();
-            match pager.infer(agent_id, &prompt, STEP_MAX_TOKENS, stop) {
+            match turns.infer(agent_id, &prompt, STEP_MAX_TOKENS, stop) {
                 Ok(reply) => {
                     let d = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     break (reply, d, rung);
                 }
-                Err(PagerError::PromptTooLarge { .. }) if spec.window_ladder && rung < MAX_RUNG => {
+                Err(TurnError::Pager(PagerError::PromptTooLarge { .. }))
+                    if spec.window_ladder && rung < MAX_RUNG =>
+                {
                     rung += 1;
                 }
                 Err(e) => {
@@ -701,8 +711,17 @@ fn propose_action<S: Substrate>(
                     // `BudgetExhausted` at every rung; everything else stays
                     // `Error`, the infrastructure abort §3 already defines.
                     let status = match &e {
-                        PagerError::Budget { .. } => TaskStatus::BudgetExhausted,
-                        PagerError::PromptTooLarge { .. } => TaskStatus::WindowExhausted,
+                        TurnError::Pager(PagerError::Budget { .. }) => TaskStatus::BudgetExhausted,
+                        TurnError::Pager(PagerError::PromptTooLarge { .. }) => {
+                            TaskStatus::WindowExhausted
+                        }
+                        // Only the task's own flag stops its turns.
+                        TurnError::Pager(PagerError::Stopped) => {
+                            return ProposeOutcome::Terminate(
+                                TaskStatus::Cancelled,
+                                Some(CANCELLED.to_string()),
+                            );
+                        }
                         _ => TaskStatus::Error,
                     };
                     return ProposeOutcome::Terminate(status, Some(e.to_string()));
@@ -750,6 +769,7 @@ fn execute_action(
     cwd: &Path,
     action: &Action,
     bounds: &ExecBounds,
+    cancelled: &StopFlag,
 ) -> (&'static str, Observation) {
     match action {
         Action::Read { path, lines } => ("read", exec_read(grant, cwd, path, *lines, bounds)),
@@ -765,7 +785,7 @@ fn execute_action(
             )
         }
         Action::Patch { path, body } => ("patch", exec_patch(grant, cwd, path, body)),
-        Action::Run { argv } => ("run", exec_run(grant, cwd, argv, bounds)),
+        Action::Run { argv } => ("run", exec_run_until(grant, cwd, argv, bounds, cancelled)),
         Action::Done { .. } => unreachable!("Done is handled by run_task before dispatch"),
     }
 }
@@ -773,11 +793,25 @@ fn execute_action(
 /// Runs one task to completion against `pager`, from `spec.goal` to a
 /// terminal [`TaskStatus`]. See this module's docs for the loop's shape.
 ///
+/// The caller holds the pager throughout, so nothing comes between two steps.
+/// That is what the codec probe measures under; a task that a client asked
+/// for goes through [`run_steps`] with `turns::Shared` instead.
+///
 /// Generic over [`Substrate`] so it's `FakeSubstrate`-tested. Journals an
 /// `Event::TaskStep` for every model turn this loop takes, whether that
 /// turn executed cleanly, failed a grant check, or failed to parse.
 pub fn run_task<S: Substrate>(
     pager: &mut Pager<S>,
+    agent_id: &str,
+    spec: &TaskSpec,
+    journal: &mut Journal,
+) -> TaskResult {
+    run_steps(&mut Held::new(pager), agent_id, spec, journal)
+}
+
+/// The loop itself, whoever gives it its model turns.
+pub(crate) fn run_steps(
+    turns: &mut impl Turns,
     agent_id: &str,
     spec: &TaskSpec,
     journal: &mut Journal,
@@ -791,7 +825,7 @@ pub fn run_task<S: Substrate>(
 
     for step in 1..=spec.max_steps {
         let (action, propose_duration_ms, rung) =
-            match propose_action(pager, agent_id, spec, journal, &mut state, step) {
+            match propose_action(turns, agent_id, spec, journal, &mut state, step) {
                 ProposeOutcome::Action(action, duration_ms, rung) => (action, duration_ms, rung),
                 ProposeOutcome::StepFailed => continue,
                 ProposeOutcome::Terminate(status, summary) => {
@@ -852,8 +886,19 @@ pub fn run_task<S: Substrate>(
             }
         }
 
+        // Cancelled just as the reply ended: nothing more is touched.
+        if turns.cancelled().is_stopped() {
+            return finish(state, TaskStatus::Cancelled, Some(CANCELLED.to_string()));
+        }
+
         let started = Instant::now();
-        let (verb, obs) = execute_action(&spec.grant, &spec.cwd, &action, &spec.bounds);
+        let (verb, obs) = execute_action(
+            &spec.grant,
+            &spec.cwd,
+            &action,
+            &spec.bounds,
+            turns.cancelled(),
+        );
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let report = StepReport {
             verb,
@@ -910,5 +955,8 @@ pub fn run_task<S: Substrate>(
         }
     }
 
+    if turns.cancelled().is_stopped() {
+        return finish(state, TaskStatus::Cancelled, Some(CANCELLED.to_string()));
+    }
     finish(state, TaskStatus::StepsExhausted, None)
 }

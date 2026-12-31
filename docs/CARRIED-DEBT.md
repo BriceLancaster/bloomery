@@ -1585,6 +1585,9 @@ requested context window; still unaddressed, unchanged by this turn.
     per-fixture budget, which is strictly longer than POST's own ~110 s
     per model. See the "G4 codec probe costs real GPU minutes" line in the
     README's Honest limits.
+    **Amended 2026-12-31**: a task that a client asked for no longer holds the
+    lock between its turns (`task::turns`). The probe still does, on purpose:
+    nothing may come between the steps of a measurement.
 11. **Demotion is per-boot state, never persisted, item (d) of the
     2026-08-15 batch.** A completed G4 verdict lives only in the pager's
     in-memory `codec_gate` field (`crates/bloomery-daemon/src/pager/codec_gate.rs`);

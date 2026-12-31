@@ -216,6 +216,7 @@ impl<S: Substrate> Pager<S> {
             only_tokens: is_back && !has_image,
             chat: kept.chat.filter(|_| is_back),
             kept_chat: false,
+            on_task: std::sync::Weak::new(),
             one_call: false,
         });
         Ok(true)

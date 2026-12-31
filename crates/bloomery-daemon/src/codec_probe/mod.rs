@@ -437,7 +437,7 @@ fn run_one_fixture<S: Substrate + Send + 'static>(
         // exhaustion since Amendment 1. `Running` is unreachable from
         // `run_task`, and is treated the same way rather than scored: an
         // unfinished task has no honest score.
-        TaskStatus::Error | TaskStatus::Running => {
+        TaskStatus::Error | TaskStatus::Cancelled | TaskStatus::Running => {
             return Err(abort(format!(
                 "fixture {}: task ended {:?}: {}",
                 fixture.name,
