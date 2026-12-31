@@ -23,6 +23,7 @@ mod api_task;
 mod api_v1;
 pub mod basalt_boot;
 mod chat_options;
+mod chat_prompt;
 pub mod chat_stops;
 pub mod codec_probe;
 pub mod config;

@@ -953,6 +953,15 @@ impl TaskRegistry {
         entries.get(task_id).map(|entry| entry.result.clone())
     }
 
+    /// [`Self::get`] for a client that names the agent as well: `None` also
+    /// when the task is another agent's.
+    pub fn get_for(&self, agent_id: &str, task_id: &str) -> Option<TaskResult> {
+        lock_entries(&self.entries)
+            .get(task_id)
+            .filter(|entry| entry.agent_id == agent_id)
+            .map(|entry| entry.result.clone())
+    }
+
     /// Asks a running task of `agent_id` to end. It becomes
     /// [`TaskStatus::Cancelled`] once it has noticed, which takes a moment
     /// unless another request holds the pager's lock that it is waiting for:
