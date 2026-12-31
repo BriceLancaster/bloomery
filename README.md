@@ -154,8 +154,8 @@ p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
   Design: `docs/superpowers/specs/2026-08-26-memory-organ-design.md`; live
   acceptance: `docs/superpowers/evidence/2026-08-26-memory-organ-acceptance.md`.
 * **Two HTTP surfaces.** A native API (`/agents`, `/agents/{id}/infer`,
-  `/suspend`, `/resume`, `DELETE /agents/{id}`, `POST /agents/{id}/task`,
-  `GET /agents/{id}/task/{task_id}`, `/models/{m}/unload`, `/models/{m}/bless`,
+  `/suspend`, `/resume`, `/budget`, `DELETE /agents/{id}`, `/agents/clear`,
+  `/agents/{id}/task`, `/models/{m}/unload`, `/models/{m}/bless`,
   `/models/{m}/unblock`, `POST`/`GET /models/{m}/swap-candidate`,
   `POST /gpu/release`, `GET /memory`, `DELETE /memory/{id}`, `/health`,
   `/status`) and an OpenAI-compatible shim
@@ -397,6 +397,14 @@ The limits known today, none hidden:
   An agent nobody has used for `agent_keep_days` (30) is dropped at the next
   start, and with 0 all agents end with the daemon. Agent ids are never used
   twice: they end with the start they were made in (`a1-myai21s0`).
+* **Agents can be looked after.** `GET /agents` and `GET /agents/{id}` give the
+  rows of `/status`, with `last_used` in seconds since the epoch and the
+  `task_id` of a task that has the agent, and do not wait for a running reply.
+  `POST /agents/{id}/budget {"add_tokens": n}` gives a spent agent more.
+  `POST /agents/clear {"unused_secs": n}` deletes every agent that nobody asked
+  for anything that long, with its conversation, and `"dry_run": true` only
+  names them. It spares agents with a task. bloomery never clears by itself
+  while it runs.
 * **A model file is read whole once, not at every start.** Its digest says
   which model an image belongs to, and is kept in
   `data_dir/model-digests.json` beside the file's size, inode and times. The
@@ -521,9 +529,14 @@ The limits known today, none hidden:
   `grants` fails P2's `Grant::from_json` validation (or has neither a
   `write_roots` nor a `read_roots` entry to run in), or `404` for an unknown
   agent; `GET /agents/{id}/task/{task_id}` polls a snapshot, `200
-  {status, steps, summary}` or `404`. `steps` always lists every recorded
-  `TaskStep`, in order, a re-asked step can produce more than one record
-  sharing a step number, so nothing here assumes one record per step.
+  {status, steps, summary}` or `404`. `steps` lists every `TaskStep` recorded
+  so far, in order, also while the task runs; a re-asked step can produce more
+  than one record sharing a step number, so nothing here assumes one record per
+  step.
+* **Old results do not pile up.** `GET /agents/{id}/task` lists an agent's
+  tasks, and `DELETE /agents/{id}/task/{task_id}` drops the result of one that
+  is over (`409 task_running` otherwise). The daemon keeps the last 100
+  finished ones. A row for every step stays in the journal.
 * **Codec choice and mutating verbs come from the gate.** A task
   resolves its per-model `patch` codec and whether mutating verbs
   (`patch`/`run`) are even available from the pager's G4 verdict.

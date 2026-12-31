@@ -24,7 +24,6 @@
 //! written is said in the journal, and the request goes on.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bloomery_core::budget::Budget;
 use bloomery_core::geometry::{BoundBy, Window};
@@ -32,6 +31,7 @@ use bloomery_substrate::{KvCacheType, Substrate};
 use serde::{Deserialize, Serialize};
 
 use super::journal as jrnl;
+use super::roster::now;
 use super::{Pager, PagerError};
 use crate::agents::{Agent, AgentState, ChatSpot};
 
@@ -86,11 +86,6 @@ struct KeptAgent {
 struct KeptImage {
     bytes: u64,
     format: String,
-}
-
-fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.unwrap_or(Duration::ZERO).as_secs()
 }
 
 impl<S: Substrate> Pager<S> {
@@ -218,6 +213,7 @@ impl<S: Substrate> Pager<S> {
             kept_chat: false,
             on_task: std::sync::Weak::new(),
             one_call: false,
+            last_used: kept.last_used,
         });
         Ok(true)
     }
@@ -248,7 +244,7 @@ impl<S: Substrate> Pager<S> {
             holds_memory: agent.holds_memory,
             memory_lost: agent.memory_lost,
             chat: agent.chat.clone(),
-            last_used: now(),
+            last_used: agent.last_used,
             image: self.images.len_on_disk(id).map(|bytes| KeptImage {
                 bytes,
                 format: self.substrate.image_format(),

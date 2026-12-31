@@ -302,6 +302,25 @@ fn only_agents_somebody_can_still_use_are_kept() {
     assert!(second.file(&elsewhere).exists() && second.file(&newer).exists());
 }
 
+/// A larger budget outlives the daemon. Being saved by one that stops is not
+/// a use, or an agent nobody wants would never get old.
+#[test]
+fn a_restart_changes_neither_the_budget_nor_when_an_agent_was_used() {
+    let first = Start::new("bloomery-restart-roster");
+    let mut p = first.pager();
+    let id = agent(&mut p);
+    assert_eq!(p.top_up_budget(&id, 500).unwrap().granted(), 1_500);
+    p.age_agent(&id, 29 * 86_400);
+    let was = p.status().agents[0].last_used;
+    p.close();
+
+    let second = first.next();
+    let p = second.pager();
+    let agent = &p.status().agents[0];
+    assert_eq!((agent.budget_granted, agent.last_used), (1_500, was));
+    assert_eq!(p.unused_agents(29 * 86_400)[0].id, id);
+}
+
 #[test]
 fn with_no_days_an_agent_ends_with_its_daemon() {
     let first = Start::new("bloomery-restart-off");
