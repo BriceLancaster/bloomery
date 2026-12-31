@@ -144,6 +144,12 @@ image_node_id = 6
 workflow = "/w/extend.json"
 prompt_node_id = 5
 video_node_id = 7
+
+[video.extend.sound]
+frames_node_id = 64
+old_node_id = 72
+new_node_id = 73
+volume_node_id = 68
 "#,
     );
     let cfg = SwapConfig::load(Some(&path)).expect("load video config");
@@ -151,7 +157,9 @@ video_node_id = 7
     assert_eq!(cfg.video.comfy_args, ["--reserve-vram", "1"]);
     assert_eq!(cfg.video.text.unwrap().source_node_id, None);
     assert_eq!(cfg.video.picture.unwrap().source_node_id, Some(6));
-    assert_eq!(cfg.video.extend.unwrap().source_node_id, Some(7));
+    let extend = cfg.video.extend.unwrap();
+    assert_eq!(extend.source_node_id, Some(7));
+    assert_eq!(extend.sound.unwrap().volume_node_id, 68);
     assert_eq!(cfg.generate_wait_secs, 600, "pictures keep their own limit");
     assert!(cfg.comfy_args.is_empty());
 }
@@ -172,6 +180,11 @@ fn a_video_workflow_with_the_wrong_source_node_is_rejected() {
             "text",
             "video_node_id = 6",
             "put that workflow in [video.extend]",
+        ),
+        (
+            "text",
+            "sound = { frames_node_id = 1, old_node_id = 2, new_node_id = 3, volume_node_id = 4 }",
+            "only [video.extend] does",
         ),
     ] {
         let path = write_config(

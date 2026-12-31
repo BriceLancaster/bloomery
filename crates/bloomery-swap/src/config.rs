@@ -71,6 +71,8 @@ pub struct SourceFile {
     pub kind: SourceKind,
     /// The node that loads it.
     pub node_id: u32,
+    /// How many pictures a video has, and 0 for a picture.
+    pub frames: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,24 @@ pub struct VideoWorkflow {
     /// The node that loads the starting picture (`LoadImage`) or the video
     /// that gets longer (`LoadVideo`).
     pub source_node_id: Option<u32>,
+    /// Only for a video that gets longer. Without it, the new part keeps the
+    /// loudness that the model gave it.
+    pub sound: Option<SoundNodes>,
+}
+
+/// `[video.extend.sound]`: the nodes by which the swap makes the new part as
+/// loud as the end of the old one (`crate::loudness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundNodes {
+    /// `PrimitiveInt`: gets the number of frames of the old video.
+    pub frames_node_id: u32,
+    /// `PreviewAudio`: the end of the old sound, turned down by 12 dB.
+    pub old_node_id: u32,
+    /// `PreviewAudio`: the new sound, turned down by 12 dB.
+    pub new_node_id: u32,
+    /// `AudioAdjustVolume`: gets the dB by which the new sound changes.
+    pub volume_node_id: u32,
 }
 
 /// Paths, ports, and timeouts. Defaults match Brice's Linux PC.
@@ -143,6 +163,8 @@ pub struct SwapConfig {
     pub media: Media,
     /// What a video starts from, when it is more than a prompt.
     pub source: Option<SourceFile>,
+    /// Set with `source`, for a video that gets longer.
+    pub sound: Option<SoundNodes>,
     pub video: VideoConfig,
     /// bloomery-daemon, asked to save its agents before the engine stops
     /// (`crate::daemon`). `None` leaves them to lose their memory.
@@ -190,6 +212,7 @@ impl Default for SwapConfig {
             comfy_args: Vec::new(),
             media: Media::Picture,
             source: None,
+            sound: None,
             video: VideoConfig::default(),
             daemon: None,
             lock_path: PathBuf::from("/tmp/bloomery-swap.lock"),
@@ -543,6 +566,7 @@ struct VideoWorkflowSection {
     prompt_node_id: u32,
     image_node_id: Option<u32>,
     video_node_id: Option<u32>,
+    sound: Option<SoundNodes>,
 }
 
 impl VideoWorkflowSection {
@@ -567,10 +591,14 @@ impl VideoWorkflowSection {
             }
             (_, image, video) => image.or(video),
         };
+        if self.sound.is_some() && starts_from != Some(SourceKind::Video) {
+            return fail("takes no sound table; only [video.extend] does");
+        }
         Ok(VideoWorkflow {
             workflow: self.workflow,
             prompt_node_id: self.prompt_node_id,
             source_node_id,
+            sound: self.sound,
         })
     }
 }

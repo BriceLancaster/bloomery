@@ -1,8 +1,9 @@
-use crate::config::{Media, SwapConfig};
+use crate::config::{Media, SoundNodes, SwapConfig};
 use crate::error::SwapError;
 use crate::http;
+use crate::loudness;
 use crate::video::{self, InputCopy};
-use crate::workflow::{prepare_api_prompt, set_seeds, set_source};
+use crate::workflow::{prepare_api_prompt, set_number, set_seeds, set_source};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +29,43 @@ pub fn generate(cfg: &SwapConfig, prompt: &str, abort: &AtomicBool) -> Result<Pa
         set_source(&mut api, source.kind, &copy.name, source.node_id)?;
         _input = Some(copy);
     }
-    let prompt_id = submit(cfg, &api)?;
-    let result = wait_for_file(cfg, &prompt_id, abort);
+    let deadline = Instant::now() + Duration::from_secs(cfg.generate_wait_secs);
+    if let (Some(sound), Some(source)) = (&cfg.sound, &cfg.source) {
+        set_number(
+            &mut api,
+            sound.frames_node_id,
+            "value",
+            source.frames as i64,
+        )?;
+        // The same workflow, but only up to the sound. ComfyUI keeps what it
+        // has made, so the second run goes on from there.
+        let only = [sound.old_node_id, sound.new_node_id];
+        let volume = run(cfg, &api, &only, deadline, abort, |entry| {
+            finished_previews(cfg, sound, entry)
+        })?;
+        let volume = volume.unwrap_or_else(|why| {
+            eprintln!("bloomery-swap: the new part keeps its own loudness: {why}");
+            0
+        });
+        set_number(&mut api, sound.volume_node_id, "volume", volume)?;
+    }
+    run(cfg, &api, &[], deadline, abort, |entry| {
+        finished_file(cfg, entry)
+    })
+}
+
+/// Run a prompt until `finished` finds in its history what it was for. With
+/// `only`, ComfyUI runs these nodes and what they need, and no other.
+fn run<T>(
+    cfg: &SwapConfig,
+    api: &Value,
+    only: &[u32],
+    deadline: Instant,
+    abort: &AtomicBool,
+    finished: impl Fn(&Value) -> Result<Option<T>, SwapError>,
+) -> Result<T, SwapError> {
+    let prompt_id = submit(cfg, api, only)?;
+    let result = wait_for(cfg, &prompt_id, deadline, abort, finished);
     if result.is_err() {
         // A ComfyUI that the swap did not start is not stopped afterwards,
         // so work that nobody waits for would keep the card.
@@ -38,7 +74,43 @@ pub fn generate(cfg: &SwapConfig, prompt: &str, abort: &AtomicBool) -> Result<Pa
     result
 }
 
-fn submit(cfg: &SwapConfig, api: &Value) -> Result<String, SwapError> {
+/// The volume for the new sound, by the previews of both, or why there is
+/// none. `None` while the prompt has not ended.
+fn finished_previews(
+    cfg: &SwapConfig,
+    sound: &SoundNodes,
+    entry: &Value,
+) -> Result<Option<Result<i64, String>>, SwapError> {
+    match entry.pointer("/status/status_str").and_then(Value::as_str) {
+        Some("error") => return Err(generation_failed(entry)),
+        Some("success") => {}
+        _ => return Ok(None),
+    }
+    let level = |node_id: u32| {
+        let file = entry
+            .pointer(&format!("/outputs/{node_id}/audio/0"))
+            .ok_or(format!("node {node_id} saved no preview"))?;
+        let text = |name: &str| file.get(name).and_then(Value::as_str).unwrap_or("");
+        let folder = match text("type") {
+            "temp" => cfg.comfy_dir.join("temp"),
+            _ => cfg.comfy_output_dir.clone(),
+        };
+        let path = folder.join(text("subfolder")).join(text("filename"));
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|flac| loudness::level(&flac))
+            .map_err(|why| format!("{}: {why}", path.display()))
+    };
+    Ok(Some(level(sound.old_node_id).and_then(|old| {
+        Ok(loudness::volume(old, level(sound.new_node_id)?))
+    })))
+}
+
+fn generation_failed(entry: &Value) -> SwapError {
+    SwapError::Generate(format!("ComfyUI generation failed: {entry}"))
+}
+
+fn submit(cfg: &SwapConfig, api: &Value, only: &[u32]) -> Result<String, SwapError> {
     let client_id = format!(
         "bloomery-swap-{}",
         SystemTime::now()
@@ -46,7 +118,12 @@ fn submit(cfg: &SwapConfig, api: &Value) -> Result<String, SwapError> {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let payload = json!({ "prompt": api, "client_id": client_id }).to_string();
+    let mut payload = json!({ "prompt": api, "client_id": client_id });
+    if !only.is_empty() {
+        let only: Vec<String> = only.iter().map(u32::to_string).collect();
+        payload["partial_execution_targets"] = json!(only);
+    }
+    let payload = payload.to_string();
     let submitted = http::request(
         &cfg.comfy_host,
         cfg.comfy_port,
@@ -77,12 +154,13 @@ fn submit(cfg: &SwapConfig, api: &Value) -> Result<String, SwapError> {
         .to_string())
 }
 
-fn wait_for_file(
+fn wait_for<T>(
     cfg: &SwapConfig,
     prompt_id: &str,
+    deadline: Instant,
     abort: &AtomicBool,
-) -> Result<PathBuf, SwapError> {
-    let deadline = Instant::now() + Duration::from_secs(cfg.generate_wait_secs);
+    finished: impl Fn(&Value) -> Result<Option<T>, SwapError>,
+) -> Result<T, SwapError> {
     let mut last_answer = Instant::now();
     loop {
         if abort.load(Ordering::SeqCst) {
@@ -103,8 +181,8 @@ fn wait_for_file(
                     let value: Value = serde_json::from_str(&history.body)
                         .map_err(|e| SwapError::Generate(format!("ComfyUI history JSON: {e}")))?;
                     if let Some(entry) = value.get(prompt_id) {
-                        if let Some(path) = finished_file(cfg, entry)? {
-                            return Ok(path);
+                        if let Some(result) = finished(entry)? {
+                            return Ok(result);
                         }
                     }
                 }
@@ -136,9 +214,7 @@ fn finished_file(cfg: &SwapConfig, entry: &Value) -> Result<Option<PathBuf>, Swa
         return Ok(found);
     }
     match entry.pointer("/status/status_str").and_then(Value::as_str) {
-        Some("error") => Err(SwapError::Generate(format!(
-            "ComfyUI generation failed: {entry}"
-        ))),
+        Some("error") => Err(generation_failed(entry)),
         Some("success") => Err(SwapError::Generate(format!(
             "the workflow {} finished without saving a file",
             cfg.comfy_workflow.display()

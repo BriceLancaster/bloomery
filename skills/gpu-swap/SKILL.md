@@ -163,7 +163,7 @@ bloomery-swap --video --prompt "it runs off into the trees" --extend /home/brice
 {"videos":["/home/brice/AI/ComfyUI/output/video/ltx-2.5-text_00001_.mp4"],"restored_basalt":true}
 ```
 
-Videos need `[video.text]` (from a prompt), `[video.picture]` (from a prompt and a picture) or `[video.extend]` (makes a finished video longer) in `swap.toml`, each with `workflow` and `prompt_node_id`, plus `image_node_id` for the picture or `video_node_id` for the video. Use API-format workflows. Ready ones are in `crates/bloomery-swap/workflows`; `docs/gpu-swap.md` has the setup.
+Videos need `[video.text]` (from a prompt), `[video.picture]` (from a prompt and a picture) or `[video.extend]` (makes a finished video longer) in `swap.toml`, each with `workflow` and `prompt_node_id`, plus `image_node_id` for the picture or `video_node_id` for the video. `[video.extend.sound]` names the nodes by which the swap makes the new part as loud as the old one. Use API-format workflows. Ready ones are in `crates/bloomery-swap/workflows`; `docs/gpu-swap.md` has the setup.
 
 The MCP tool is `generate_video`: `prompt` (string) and optionally `image` (the full path of a PNG, JPEG or WebP) or `extend` (the full path of an MP4), not both. It is listed only when `swap.toml` sets up a video workflow. It makes one video per call and answers with `videos`. A call takes minutes, so the client's tool limit has to allow it: `timeout: 900` under the server in Hermes, whose default is 300 s.
 
