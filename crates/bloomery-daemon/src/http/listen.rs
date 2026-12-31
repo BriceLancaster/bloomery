@@ -199,12 +199,15 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream as Client;
+    use std::sync::atomic::AtomicUsize;
 
     /// A server that answers `/` with the body it got, and `slow` when the
     /// body stalled. `fail` is how many accepts fail first.
     struct Server {
         addr: std::net::SocketAddr,
         stop: watch::Sender<bool>,
+        /// How many requests have reached the app.
+        asked: Arc<AtomicUsize>,
         thread: std::thread::JoinHandle<()>,
     }
 
@@ -213,7 +216,10 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = watch::channel(false);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
         let app = Router::new().fallback(move |request: Request| async move {
+            count.fetch_add(1, Ordering::Relaxed);
             match read_body(request.into_body(), 8, limits.body).await {
                 Ok(bytes) => String::from_utf8(bytes).unwrap(),
                 Err(e) => format!("{e:?}"),
@@ -239,7 +245,12 @@ mod tests {
                 let _ = places.acquire_many(all).await.unwrap();
             });
         });
-        Server { addr, stop, thread }
+        Server {
+            addr,
+            stop,
+            asked,
+            thread,
+        }
     }
 
     impl Server {
@@ -327,7 +338,13 @@ mod tests {
         let head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n";
         let idle = server.send(&format!("{head}hello"));
         let mut busy = server.send(&format!("{head}he"));
-        std::thread::sleep(Duration::from_millis(100));
+        // Stopping keeps only the requests the server knows of, so both have
+        // to have arrived, however slow the machine is.
+        let patience = std::time::Instant::now() + Duration::from_secs(30);
+        while server.asked.load(Ordering::Relaxed) < 2 {
+            assert!(std::time::Instant::now() < patience, "no request arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         server.stop.send(true).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!server.thread.is_finished());
