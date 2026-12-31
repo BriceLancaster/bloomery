@@ -4,7 +4,8 @@
 //! sized to the card as it is now. A created agent keeps its window for
 //! life, so that one still ignores other models (CARRIED-DEBT.md, item 7).
 
-use bloomery_substrate::{ChatTurn, Substrate};
+use bloomery_core::geometry::Window;
+use bloomery_substrate::{ChatTurn, KvCacheType, Substrate};
 
 use super::{AgentInfo, Pager, PagerError};
 
@@ -33,5 +34,18 @@ impl<S: Substrate> Pager<S> {
             agent.one_call = true;
         }
         Ok(info)
+    }
+
+    /// The window that [`Self::create_call_agent`] would give such a call.
+    pub(super) fn call_window(
+        &mut self,
+        model: &str,
+        priority: u8,
+        turns: &[ChatTurn<'_>],
+        max_tokens: u32,
+    ) -> Result<Window, PagerError> {
+        let others = self.weights_to_leave(model, priority, turns, max_tokens)?;
+        let kv = self.models.get(model).map(|m| m.kv_cache_default);
+        self.window_now(model, kv.unwrap_or(KvCacheType::F16), None, others)
     }
 }

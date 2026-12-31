@@ -310,6 +310,18 @@ pub trait Substrate {
         None
     }
 
+    /// The same for a context that is gone, held `tokens`
+    /// ([`Self::context_tokens`]) and can come back from its image. `None`
+    /// also where such a context could not go back to where the two part.
+    fn shared_prefix_of(
+        &self,
+        _m: ModelHandle,
+        _tokens: &[i32],
+        _prompt: &str,
+    ) -> Option<SharedPrefix> {
+        None
+    }
+
     /// [`Self::infer_with`] with nobody listening and nothing to end it early.
     fn infer(
         &mut self,

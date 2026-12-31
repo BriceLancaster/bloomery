@@ -729,12 +729,14 @@ pub struct Config {
     #[serde(default = "default_ctx_overhead_mib")]
     pub ctx_overhead_mib: u64,
     /// RAM the images of evicted llama.cpp agents may take, in MiB. Past it
-    /// the oldest go to `images/` on disk; 0 keeps none in RAM. Basalt
-    /// agents are always saved to disk.
+    /// the oldest go to `images/` on disk; 0 keeps none in RAM. Kept chats
+    /// use what the agents leave of it. Basalt agents are always saved to
+    /// disk.
     #[serde(default = "default_image_ram_mib")]
     pub image_ram_mib: u64,
-    /// How many finished `/v1` chats a llama.cpp model keeps in VRAM at most
-    /// for their next turn, while nothing else needs the room. 0 for none.
+    /// How many finished `/v1` chats of llama.cpp models are kept at most for
+    /// their next turn: in VRAM while nothing else needs the room, then in
+    /// RAM. 0 for none.
     #[serde(default = "default_kept_chats")]
     pub kept_chats: usize,
     /// How long an agent that nobody uses is kept over restarts, in days. 0

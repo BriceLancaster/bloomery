@@ -354,6 +354,17 @@ impl ImageStore {
         self.ram_limit = bytes;
     }
 
+    /// How large `id`'s image in RAM is, 0 without one.
+    pub fn len_in_ram(&self, id: &str) -> u64 {
+        self.ram.get(id).map_or(0, |e| e.bytes.len() as u64)
+    }
+
+    /// What the RAM tier could still take.
+    pub fn ram_left(&self) -> u64 {
+        let held = self.ram.values().map(|e| e.bytes.len() as u64).sum::<u64>();
+        self.ram_limit.saturating_sub(held)
+    }
+
     /// Whether an image of `len` bytes may stay in RAM, once the older ones
     /// have made room for it.
     pub fn fits_ram(&self, len: u64) -> bool {

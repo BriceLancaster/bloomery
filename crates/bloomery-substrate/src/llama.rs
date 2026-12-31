@@ -519,6 +519,22 @@ impl Substrate for LlamaSubstrate {
         })
     }
 
+    /// A running state only goes back to where one was set aside, and an
+    /// image does not hold that.
+    fn shared_prefix_of(&self, m: ModelHandle, held: &[i32], prompt: &str) -> Option<SharedPrefix> {
+        let model = self.models.get(&m)?.borrow_owner();
+        if reuse::has_running_state(model) {
+            return None;
+        }
+        let prompt = tokenize(model, prompt, true);
+        let same = held.iter().zip(&prompt).take_while(|(a, b)| **a == b.0);
+        Some(SharedPrefix {
+            shared: same.count(),
+            held: held.len(),
+            prompt: prompt.len(),
+        })
+    }
+
     /// Serialize this context's sequence-0 KV state.
     ///
     /// Size-bounded by construction: the buffer is allocated at exactly the

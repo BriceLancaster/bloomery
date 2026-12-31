@@ -555,6 +555,20 @@ impl Substrate for FakeSubstrate {
         })
     }
 
+    fn shared_prefix_of(
+        &self,
+        _m: ModelHandle,
+        held: &[i32],
+        prompt: &str,
+    ) -> Option<SharedPrefix> {
+        let same = held.iter().zip(prompt.bytes());
+        self.rewinds.then(|| SharedPrefix {
+            shared: same.take_while(|(a, b)| **a == i32::from(*b)).count(),
+            held: held.len(),
+            prompt: prompt.len(),
+        })
+    }
+
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
     }

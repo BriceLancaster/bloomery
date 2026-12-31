@@ -356,9 +356,14 @@ The limits known today, none hidden:
   state is set aside near the end of each prompt, in RAM. `kept_chats` (4)
   says how many chats are kept at most, 0 for none. They show in `/status`
   with `"kept_chat": true` and are nobody's agent: one that anything else
-  needs the room of is dropped at once, without being saved, and its next turn
-  reads the whole conversation as before. On one card that is often every
-  other chat, because a chat's window is as large as fits. Native Basalt
+  needs the room of leaves the card at once. On one card that is often every
+  other chat, because a chat's window is as large as fits. It then waits in
+  RAM, in what the agents' images leave of `image_ram_mib`, and its next turn
+  loads it from there. A chat of 8,600 tokens on Qwen3 14B takes about
+  1.3 GiB, so the default of 2,048 MiB holds one such chat beside the one on
+  the card. Where there is no room in RAM, before a GPU swap, and for a hybrid
+  model, whose image does not hold the state that was set aside, the chat is
+  dropped and its next turn reads the whole conversation. Native Basalt
   keeps no chat here. One that is forwarded to it reuses Basalt's own cache.
 * **An agent's chat can be sent whole or a message at a time.** With an
   `X-Bloomery-Agent` header, a request of several messages that starts with
@@ -650,11 +655,12 @@ ctx_overhead_mib = 384             # VRAM each resident context reserves beyond
                                    # until a context of that model is measured
 image_ram_mib = 2048               # RAM for the KV images of evicted llama.cpp
                                    # agents; past it the oldest go to images/ on
-                                   # disk, and 0 keeps none in RAM. Basalt agents
-                                   # are always saved to disk.
-kept_chats = 4                     # finished /v1 chats that llama.cpp keeps in
-                                   # VRAM for their next turn, while nothing
-                                   # else needs the room; 0 keeps none
+                                   # disk, and 0 keeps none in RAM. Kept chats
+                                   # use what the agents leave of it. Basalt
+                                   # agents are always saved to disk.
+kept_chats = 4                     # finished /v1 chats that llama.cpp keeps for
+                                   # their next turn: in VRAM while nothing else
+                                   # needs the room, then in RAM; 0 keeps none
 agent_keep_days = 30               # agents come back after a restart, unless
                                    # nobody used them for this long; 0 ends
                                    # every agent with the daemon

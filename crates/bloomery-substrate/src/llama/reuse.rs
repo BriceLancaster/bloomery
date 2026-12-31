@@ -237,7 +237,7 @@ impl LlamaSubstrate {
 }
 
 /// Whether the model keeps a state that only goes forward.
-fn has_running_state(model: &LlamaModel) -> bool {
+pub(super) fn has_running_state(model: &LlamaModel) -> bool {
     model.is_recurrent() || model.is_hybrid()
 }
 

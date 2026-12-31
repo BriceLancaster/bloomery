@@ -292,6 +292,8 @@ impl<S: Substrate> Pager<S> {
             // What went wrong is in the journal, and the tokens are kept.
             let _ = self.page_out(&id);
         }
+        // A finished chat in RAM ends with the daemon.
+        let _ = self.drop_kept_chats("the daemon ends");
         for id in self.images.in_ram() {
             if self.images.spill(&id).is_ok() {
                 self.remember(&id);

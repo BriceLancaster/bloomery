@@ -271,9 +271,7 @@ impl<S: Substrate> Pager<S> {
         }
         // Then the finished chats that were kept on the chance of a next
         // turn, one by one: they never cost an agent its place.
-        if !matches!(placement, Placement::Fits)
-            && self.drop_oldest_kept_chat("its room is needed")?
-        {
+        if !matches!(placement, Placement::Fits) && self.move_oldest_kept_chat()? {
             return self.place(id);
         }
         // Last, the weights of models nobody uses. Not without a budget, for
@@ -799,10 +797,14 @@ impl<S: Substrate> Pager<S> {
     }
 
     /// Moves the oldest images from RAM to disk until the RAM tier is within
-    /// its limit. One that cannot be written stays in RAM, and the rest with
-    /// it: the disk that refused it would refuse them too.
+    /// its limit, once no finished chat is left there to drop. One that cannot
+    /// be written stays in RAM, and the rest with it: the disk that refused it
+    /// would refuse them too.
     fn keep_ram_limit(&mut self) -> Result<(), PagerError> {
         while let Some(oldest) = self.images.oldest_over_limit() {
+            if self.drop_oldest_chat_in_ram()? {
+                continue;
+            }
             let started = Instant::now();
             match self.images.spill(&oldest) {
                 Ok(len) => jrnl::pager_op(
