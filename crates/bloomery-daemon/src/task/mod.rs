@@ -107,7 +107,7 @@ pub struct Observation {
 /// operator-configurable values in); the numbers in each field's doc are
 /// the shipped defaults, not compiled-in constants here — this struct is
 /// just the carrier.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ExecBounds {
     /// Max bytes a single `read` action returns. Default 256 KiB.
     pub read_cap_bytes: usize,
@@ -121,6 +121,9 @@ pub struct ExecBounds {
     /// Max wall-clock seconds a `run` action's subprocess gets. Default
     /// 120. Unused by Task 1's executors; see `run_output_cap_bytes`.
     pub run_timeout_secs: u64,
+    /// Folders a `run` action's command is looked for in before `/usr/bin`
+    /// and `/bin`. Default none.
+    pub run_path: Vec<std::path::PathBuf>,
 }
 
 /// The shipped defaults named in each field's own doc comment above —
@@ -137,6 +140,7 @@ impl Default for ExecBounds {
             find_result_cap: 100,
             run_output_cap_bytes: 64 * 1024,
             run_timeout_secs: 120,
+            run_path: Vec::new(),
         }
     }
 }

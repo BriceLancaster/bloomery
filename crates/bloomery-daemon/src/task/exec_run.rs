@@ -75,18 +75,31 @@ use crate::task::run_capture::{new_sink, spawn_drain_thread, take_captured};
 use crate::task::{ExecBounds, Observation};
 use bloomery_core::grant::Grant;
 use bloomery_substrate::StopFlag;
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Fixed `PATH` every `run` action's subprocess gets, regardless of the
-/// daemon's own environment. Never the invoking process's inherited
+/// The end of the `PATH` every `run` action's subprocess gets, regardless of
+/// the daemon's own environment. Never the invoking process's inherited
 /// `PATH` — see [`exec_run`]'s doc comment for why that must not leak
 /// through.
 const RUN_PATH: &str = "/usr/bin:/bin";
+
+/// The whole of it: the operator's own folders come first, so a Python
+/// environment's `python3` is found before the system's.
+fn run_path(own: &[PathBuf]) -> OsString {
+    let mut path = OsString::new();
+    for dir in own {
+        path.push(dir);
+        path.push(":");
+    }
+    path.push(RUN_PATH);
+    path
+}
 
 /// Poll interval for [`exec_run`]'s timeout loop and for
 /// [`join_or_detach`]'s bounded join — same value, same reasoning, as
@@ -176,8 +189,8 @@ fn join_or_detach(handle: JoinHandle<()>, deadline: Instant) {
 /// module's docs for how those are cleaned up.
 ///
 /// The environment is fully scrubbed and rebuilt from nothing:
-/// `.env_clear()` then exactly `PATH` (fixed at [`RUN_PATH`], never the
-/// daemon's own), `HOME` (`cwd`), and `LANG=C` — no proxy vars, no
+/// `.env_clear()` then exactly `PATH` (the operator's `run_path` and [`RUN_PATH`],
+/// never the daemon's own), `HOME` (`cwd`), and `LANG=C` — no proxy vars, no
 /// inherited secrets. `stdin` is `/dev/null`; stdout+stderr are piped and
 /// drained into one combined, bounded buffer — see
 /// [`crate::task::run_capture`]'s docs for why that draining is
@@ -238,7 +251,7 @@ pub(crate) fn exec_run_until(
         .args(&argv[1..])
         .current_dir(cwd)
         .env_clear()
-        .env("PATH", RUN_PATH)
+        .env("PATH", run_path(&bounds.run_path))
         .env("HOME", cwd)
         .env("LANG", "C")
         .stdin(Stdio::null())

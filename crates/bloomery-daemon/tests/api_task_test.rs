@@ -197,6 +197,10 @@ fn a_task_runs_and_is_pollable_to_done() {
     assert_eq!(steps[1]["rung"], 1, "{last_body}");
     assert_eq!(v["summary"], "read the file");
 
+    // It is this agent's task, and no other's.
+    let (st, body) = http(&addr, "GET", &format!("/agents/a999/task/{task_id}"), "");
+    assert_eq!(st, 404, "{body}");
+
     handle.shutdown();
 }
 
