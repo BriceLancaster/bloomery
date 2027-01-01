@@ -382,6 +382,7 @@ fn a_demoted_v4_task_renders_the_none_line_even_with_a_command_bearing_grant() {
             find_result_cap: 100,
             run_output_cap_bytes: 64 * 1024,
             run_timeout_secs: 120,
+            run_path: Vec::new(),
         },
         // Gate G4 demotion — the fail-closed value an unmeasured model gets.
         mutating_verbs: false,

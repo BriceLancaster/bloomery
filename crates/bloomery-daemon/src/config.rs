@@ -15,9 +15,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The five task-loop prompt envelopes a model can be configured for
+/// The six task-loop prompt envelopes a model can be configured for
 /// (`docs/superpowers/evidence/2026-08-15-g4-protocol.md` §10/§11,
-/// Amendments 2 and 3; turn-4 spec §2 for `V4`; turn-6 spec §3.1 for `V5`).
+/// Amendments 2 and 3; turn-4 spec §2 for `V4`; turn-6 spec §3.1 for `V5`;
+/// protocol §12, Amendment 4, for `V6`).
 ///
 /// - `V1`: the raw completion prompt, no pre-seed, no stop sequence
 ///   (`bloomery-task-envelope-v1`).
@@ -36,6 +37,9 @@ use std::path::{Path, PathBuf};
 /// - `V5`: `V4` with the declared `done` card in place of the plain one
 ///   (`bloomery-task-envelope-v5`, turn-6 spec §3.1): `done` names its
 ///   outcome and reason, and carries `evidence:` lines.
+/// - `V6`: what `V4` says, as a conversation in the model's own chat format
+///   (`bloomery-task-envelope-v6`, protocol §12, Amendment 4). It replaces
+///   what the agent holds of the task instead of being added to it.
 ///
 /// `Default` is `V1` — an unconfigured model gets today's behavior,
 /// byte-for-byte. Every earlier lens is byte-frozen: `V1`/`V2`/`V3` render
@@ -50,6 +54,7 @@ pub enum EnvelopeLens {
     V3,
     V4,
     V5,
+    V6,
 }
 
 impl EnvelopeLens {
@@ -65,13 +70,15 @@ impl EnvelopeLens {
             EnvelopeLens::V3 => "bloomery-task-envelope-v3",
             EnvelopeLens::V4 => "bloomery-task-envelope-v4",
             EnvelopeLens::V5 => "bloomery-task-envelope-v5",
+            EnvelopeLens::V6 => "bloomery-task-envelope-v6",
         }
     }
 
     /// Whether this lens appends the `THINK_PRESEED` literal
     /// (`task::task_loop::THINK_PRESEED`) to the rendered prompt — `V2` and
     /// up all do (`V3` = `V2` + the action stop; `V4` = `V3` + the grant
-    /// line; `V5` = `V4` + the declared `done` card).
+    /// line; `V5` = `V4` + the declared `done` card). `V6` does not: there the
+    /// chat format turns thinking off.
     pub const fn think_preseed(&self) -> bool {
         matches!(
             self,
@@ -81,21 +88,31 @@ impl EnvelopeLens {
 
     /// Whether this lens stops task-loop generation at the first
     /// `</action>` occurrence (protocol §11, Amendment 3) — `V3`, and `V4`
-    /// and `V5`, which are built on it (turn-4 spec §2: v4's only delta is
+    /// to `V6`, which are built on it (turn-4 spec §2: v4's only delta is
     /// the rendered line, so dropping the stop here would be a silent
     /// regression against the lens turn 4 succeeds).
     pub const fn action_stop(&self) -> bool {
-        matches!(self, EnvelopeLens::V3 | EnvelopeLens::V4 | EnvelopeLens::V5)
+        matches!(
+            self,
+            EnvelopeLens::V3 | EnvelopeLens::V4 | EnvelopeLens::V5 | EnvelopeLens::V6
+        )
     }
 
     /// Whether this lens renders the grant line
     /// (`task::grant_line::grant_line`) between the goal and the verb card
-    /// — `V4` and `V5` (turn-4 spec §2; v5 carries it, turn-6 spec §3.1).
+    /// — `V4` and `V5` (turn-4 spec §2; v5 carries it, turn-6 spec §3.1), and
+    /// `V6`, in its system message.
     /// The one predicate `render_prompt_from`
     /// branches on, so "which lenses show the grant" is stated here rather
     /// than spelled out at the render site.
     pub const fn grant_line(&self) -> bool {
-        matches!(self, EnvelopeLens::V4 | EnvelopeLens::V5)
+        matches!(self, EnvelopeLens::V4 | EnvelopeLens::V5 | EnvelopeLens::V6)
+    }
+
+    /// Whether the task is a conversation in the model's own chat format
+    /// (protocol §12) rather than one text that grows: `V6`.
+    pub const fn is_chat(&self) -> bool {
+        matches!(self, EnvelopeLens::V6)
     }
 
     /// Whether the `done` verb card is the DECLARED card (outcome/reason
@@ -106,7 +123,7 @@ impl EnvelopeLens {
         matches!(self, EnvelopeLens::V5)
     }
 
-    /// Parses the TOML `envelope = "v1" | "v2" | "v3" | "v4" | "v5"` string value.
+    /// Parses the TOML `envelope = "v1"` to `"v6"` string value.
     /// Any other value is a named config error listing the valid set —
     /// never a silent fallback to a default.
     fn parse(raw: &str) -> Result<EnvelopeLens, String> {
@@ -116,8 +133,10 @@ impl EnvelopeLens {
             "v3" => Ok(EnvelopeLens::V3),
             "v4" => Ok(EnvelopeLens::V4),
             "v5" => Ok(EnvelopeLens::V5),
+            "v6" => Ok(EnvelopeLens::V6),
             other => Err(format!(
-                "invalid envelope {other:?}: valid values are \"v1\", \"v2\", \"v3\", \"v4\", \"v5\""
+                "invalid envelope {other:?}: valid values are \"v1\", \"v2\", \"v3\", \"v4\", \"v5\", \
+                 \"v6\""
             )),
         }
     }
@@ -402,6 +421,11 @@ impl ModelSpec {
             (Some(EnvelopeLens::V5), Some(false)) => {
                 Err("envelope = \"v5\" conflicts with think_preseed = false".to_string())
             }
+            (Some(EnvelopeLens::V6), Some(true)) => Err(
+                "envelope = \"v6\" conflicts with think_preseed = true (its chat format turns \
+                 thinking off)"
+                    .to_string(),
+            ),
             (Some(lens), _) => Ok(lens),
             (None, Some(true)) => Ok(EnvelopeLens::V2),
             (None, _) => Ok(EnvelopeLens::V1),
@@ -786,6 +810,11 @@ pub struct Config {
     /// Max wall-clock seconds a `run` action's subprocess gets.
     #[serde(default = "default_run_timeout_secs")]
     pub run_timeout_secs: u64,
+    /// Folders a `run` action's command is looked for in before `/usr/bin`
+    /// and `/bin`: a Python environment's `bin`, or a Rust toolchain's. A task
+    /// may still run only what its grant names.
+    #[serde(default)]
+    pub run_path: Vec<PathBuf>,
     /// The memory organ's config switch and retention cap (spec §6). Dark
     /// by default, same convention as `tasks_enabled` — an operator opts in
     /// rather than the organ turning itself on under an existing config.
@@ -878,6 +907,15 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
             .map_err(|e| format!("model {name}: {e}"))?;
         spec.kv_cache_type()
             .map_err(|e| format!("model {name}: {e}"))?;
+    }
+    // One of these would silently name another folder, or none.
+    for dir in &config.run_path {
+        if !dir.is_absolute() || dir.as_os_str().as_encoded_bytes().contains(&b':') {
+            return Err(format!(
+                "run_path: {} is not an absolute path without a colon",
+                dir.display()
+            ));
+        }
     }
     config.http.validate(config.assay.enabled)?;
     Ok(config)

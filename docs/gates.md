@@ -89,6 +89,12 @@ tokens, where two switches took over 2000 ms. A first long run reached only
 
 **Protocol (pre-registered 2026-08-15, before the instrument):** fixture set codec-tasks-v1 (N=20; 10 python + 10 plaintext lenses), run through the daemon's own task loop at admission; landing = applies-and-parses scored per docs/superpowers/evidence/2026-08-15-g4-protocol.md §3; decision landed*5 >= n*4 on the point estimate; Wilson 95% recorded, provisional when the interval straddles 0.80; infrastructure aborts yield unmeasured (fail-closed demotion), never a score.
 
+**Amendment (2026-12-31, recorded before the instrument exists):** a model
+configured with `envelope = "v6"` is measured under `bloomery-task-envelope-v6`,
+a conversation in its own chat format: the same fixture set, scoring and
+decision as above, per the protocol's §12. v1 stays the default, every recorded
+result stands, and a v6 result is never compared with one of v1 to v5.
+
 ---
 
 ## G5: refusal honesty (Phase 2, advisory)

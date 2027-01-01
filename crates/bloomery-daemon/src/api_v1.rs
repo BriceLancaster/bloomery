@@ -53,11 +53,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use bloomery_substrate::contract::VerifiedReply;
-use bloomery_substrate::defuse::defuse_control_tokens;
 use bloomery_substrate::{ChatPrompt, ChatTurn, InferOptions, Substrate};
 
 use crate::api_native::lock_pager;
 use crate::chat_options;
+use crate::chat_prompt::{chat_prompt, Template};
 use crate::chat_stops::{self, CleanStream};
 use crate::http::client::{Client, Events};
 use crate::pager::{Pager, PagerError};
@@ -625,13 +625,6 @@ fn finish_reason(hit_stop: bool, completion_tokens: u32, max_tokens: u32) -> &'s
     }
 }
 
-/// Which prompt format a request used, as `X-Bloomery-Template` names it.
-#[derive(Clone, Copy)]
-enum Template {
-    Model,
-    Fallback,
-}
-
 impl Template {
     fn name(self) -> &'static str {
         match self {
@@ -672,55 +665,6 @@ fn resume_kept_chat<S: Substrate>(
     let prompt = chat_prompt(p, &any, turns).ok()?;
     let id = p.take_kept_chat(model, &prompt.1.text, turns, max_tokens)?;
     Some((id, prompt))
-}
-
-/// The prompt for `turns`: what the engine renders, else the format of the
-/// loaded model, else the fallback.
-///
-/// The last two are written here, so their message text is defused here: the
-/// substrate tokenizes control tokens in it, and a message must not be able
-/// to open a turn of its own.
-fn chat_prompt<S: Substrate>(
-    p: &mut Pager<S>,
-    agent_id: &str,
-    turns: &[ChatTurn<'_>],
-) -> Result<(Template, ChatPrompt), PagerError> {
-    let whole = |text| ChatPrompt {
-        text,
-        after_reply: None,
-    };
-    if let Some(text) = p.render_chat(turns)? {
-        return Ok((Template::Model, whole(text)));
-    }
-    let vocab = p.chat_control_tokens(agent_id)?;
-    let defuse = |text| defuse_control_tokens(text, &vocab);
-    let defused: Vec<_> = turns
-        .iter()
-        .map(|t| (defuse(t.role), defuse(t.content)))
-        .collect();
-    let turns: Vec<_> = defused
-        .iter()
-        .map(|(role, content)| ChatTurn { role, content })
-        .collect();
-    Ok(match p.format_chat(agent_id, &turns) {
-        Some(prompt) => (Template::Model, prompt),
-        None => (Template::Fallback, whole(fallback_prompt(&turns))),
-    })
-}
-
-/// D4's documented fallback template: `"{role}: {content}\n"` per message,
-/// plus a trailing `"assistant:"` to prompt the completion.
-///
-/// No space follows that colon. English words carry their own leading space
-/// as part of the token, so a prompt that already ends in one steers the
-/// model away from them: Qwen4 answered English prompts in Chinese.
-fn fallback_prompt(turns: &[ChatTurn<'_>]) -> String {
-    let mut out = String::new();
-    for t in turns {
-        out.push_str(&format!("{}: {}\n", t.role, t.content));
-    }
-    out.push_str("assistant:");
-    out
 }
 
 /// A `stream:true` answer. It begins with the first text there is.
