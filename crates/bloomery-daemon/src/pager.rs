@@ -898,13 +898,30 @@ impl<S: Substrate> Pager<S> {
         Ok(info)
     }
 
-    /// The window law for an agent on `model` with the card as it is now.
+    /// The window law for an agent on `model` with the card as it is now,
+    /// beside `other_weights_bytes`, unless that leaves no window.
     fn window_now(
         &mut self,
         model: &str,
         kv: KvCacheType,
         window_cap: Option<u32>,
         other_weights_bytes: u64,
+    ) -> Result<Window, PagerError> {
+        let beside = self.window_beside(model, kv, window_cap, other_weights_bytes)?;
+        if beside.tokens == 0 && other_weights_bytes > 0 {
+            return self.window_beside(model, kv, window_cap, 0);
+        }
+        Ok(beside)
+    }
+
+    /// The window law beside `other_bytes` of the card. Zero tokens when they
+    /// leave no room.
+    fn window_beside(
+        &mut self,
+        model: &str,
+        kv: KvCacheType,
+        window_cap: Option<u32>,
+        other_bytes: u64,
     ) -> Result<Window, PagerError> {
         let (kv_per_token, model_ctx, weights_bytes, measured_ceiling) = {
             let entry = self
@@ -943,20 +960,14 @@ impl<S: Substrate> Pager<S> {
         let geometry = GeometryInput {
             training_ctx,
             kv_per_token,
-            weights_bytes: weights_bytes.saturating_add(other_weights_bytes),
+            weights_bytes: weights_bytes.saturating_add(other_bytes),
             free_vram_bytes,
             overhead_bytes: self.overhead_bytes,
             ctx_overhead_bytes: self.ctx_extra_bytes(model, kv, largest_window),
             user_cap: window_cap,
             measured_ceiling,
         };
-        let mut window = match usable_window(&geometry) {
-            w if w.tokens == 0 && other_weights_bytes > 0 => usable_window(&GeometryInput {
-                weights_bytes,
-                ..geometry
-            }),
-            w => w,
-        };
+        let mut window = usable_window(&geometry);
         if window.bound_by == BoundBy::TrainingCtx && training_ctx < model_ctx {
             window.bound_by = BoundBy::EngineWindow;
         }
