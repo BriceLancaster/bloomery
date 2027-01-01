@@ -84,7 +84,8 @@ pub struct TaskSpec {
     /// `V4` and up render [`grant_line`] from this spec's own [`Grant`],
     /// between the goal and the verb card; and `V5` shows the declared
     /// `done` card (turn-6 spec §3.1). `V6` renders no prompt here at all:
-    /// it is [`chat_at_rung`]'s conversation. `V1` renders exactly
+    /// it is [`chat_at_rung`]'s conversation, and so is `V7`, whose model
+    /// thinks before each reply (`task::thinking`). `V1` renders exactly
     /// envelope-v1's prompt, byte-for-byte, with no stop sequence.
     pub envelope: EnvelopeLens,
     /// The memory organ's injected block, already rendered
@@ -560,7 +561,7 @@ fn render_prompt_from(goal: &str, inputs: RenderInputs<'_>, transcript: &str) ->
 /// What a conversation says under a reply that held no usable action.
 const REPLY_WITH_ONE_ACTION: &str = "Reply with exactly one action block.";
 
-/// The task as a conversation (protocol §12, envelope-v6), as `(role, text)`:
+/// The task as a conversation (protocol §12, envelope-v6 and v7), as `(role, text)`:
 /// the verb card and the grant line from the system, the goal, and for each
 /// step the model's own reply and its result.
 ///
@@ -802,7 +803,10 @@ fn propose_action(
                     .iter()
                     .map(|(role, content)| ChatTurn { role, content })
                     .collect();
-                Ask::Chat(&chat_turns)
+                Ask::Chat {
+                    turns: &chat_turns,
+                    thinks: spec.envelope.thinks(),
+                }
             } else {
                 prompt = render_prompt_at_rung(spec, &state.steps, &state.transcript, rung);
                 Ask::Text(&prompt)

@@ -21,6 +21,7 @@ use crate::pager::{Pager, PagerError};
 use crate::queue::TurnQueue;
 use crate::swap_gate::{lock_when_clear_or, LockFault, Patience};
 use crate::task::registry::panic_message;
+use crate::task::thinking;
 use crate::task::TaskStepRecord;
 
 /// How long a task stays away from the lock before its next turn, for code
@@ -65,38 +66,71 @@ pub(crate) enum Ask<'a> {
     Text(&'a str),
     /// The task's whole conversation so far: what the system says, the goal,
     /// then a reply and its result for each turn already taken.
-    Chat(&'a [ChatTurn<'a>]),
+    Chat {
+        turns: &'a [ChatTurn<'a>],
+        /// Whether the model thinks before it replies.
+        thinks: bool,
+    },
 }
 
 /// A turn that opens its task's conversation has these messages and no more.
 const OPENING: usize = 2;
 
-/// One turn of a conversation, in the chat format of the agent's model.
+/// One turn of a conversation, in the chat format of the agent's model. With
+/// `thinks` it thinks first ([`thinking`]), and what comes back is the reply
+/// alone.
 fn infer_chat<S: Substrate>(
     pager: &mut Pager<S>,
     agent_id: &str,
     turns: &[ChatTurn<'_>],
+    thinks: bool,
     max_tokens: u32,
     stop: Option<&str>,
     stop_flag: &StopFlag,
 ) -> TurnResult {
+    let unusable = |why: &str| {
+        let version = if thinks { "v7" } else { "v6" };
+        Err(TurnError::Broken(format!(
+            "envelope {version} cannot be used: {why}"
+        )))
+    };
     if !pager.can_replace() {
-        return Err(TurnError::Broken(
-            "envelope v6 cannot be used: this engine adds to a conversation and never replaces it"
-                .to_string(),
-        ));
+        return unusable("this engine adds to a conversation and never replaces it");
     }
-    let (template, prompt) = chat_prompt(pager, agent_id, turns).map_err(TurnError::Pager)?;
+    let (template, mut prompt) =
+        chat_prompt(pager, agent_id, turns, thinks).map_err(TurnError::Pager)?;
     if matches!(template, Template::Fallback) {
-        return Err(TurnError::Broken(
-            "envelope v6 cannot be used: this model's chat format is not known".to_string(),
-        ));
+        return unusable("this model's chat format is not known");
+    }
+    let mut goes_on = turns.len() > OPENING;
+    if thinks {
+        let Some(close) = thinking::close_for(&prompt.text) else {
+            return unusable("this model's chat format opens no <think> block");
+        };
+        let mut opts = InferOptions::new(thinking::MOST_TOKENS)
+            .with_stop(Some(thinking::THINK_END))
+            .with_stop_flag(stop_flag);
+        opts.after_reply = prompt.after_reply.as_deref();
+        opts.sampling = pager.samples().then_some(&thinking::SAMPLING);
+        let thought = pager
+            .infer_task_chat(agent_id, &prompt.text, &turns[0], goes_on, opts)
+            .map_err(TurnError::Pager)?;
+        let vocab = pager
+            .chat_control_tokens(agent_id)
+            .map_err(TurnError::Pager)?;
+        let closed = thinking::closed(&thought, close, &vocab);
+        prompt.text.push_str(&closed);
+        if let Some(after_reply) = &mut prompt.after_reply {
+            after_reply.push_str(&closed);
+        }
+        // An engine may hold a little more than it gave out, so the thinking
+        // is read back rather than added to.
+        goes_on = true;
     }
     let mut opts = InferOptions::new(max_tokens)
         .with_stop(stop)
         .with_stop_flag(stop_flag);
     opts.after_reply = prompt.after_reply.as_deref();
-    let goes_on = turns.len() > OPENING;
     pager
         .infer_task_chat(agent_id, &prompt.text, &turns[0], goes_on, opts)
         .map_err(TurnError::Pager)
@@ -147,9 +181,15 @@ impl<S: Substrate> Turns for Held<'_, S> {
                 .pager
                 .infer(agent_id, prompt, max_tokens, stop)
                 .map_err(TurnError::Pager),
-            Ask::Chat(turns) => {
-                infer_chat(self.pager, agent_id, turns, max_tokens, stop, &self.never)
-            }
+            Ask::Chat { turns, thinks } => infer_chat(
+                self.pager,
+                agent_id,
+                turns,
+                thinks,
+                max_tokens,
+                stop,
+                &self.never,
+            ),
         }
     }
 
@@ -214,10 +254,11 @@ impl<'a, S: Substrate> Shared<'a, S> {
                     .infer_on_task(agent_id, prompt, opts)
                     .map_err(TurnError::Pager)
             }
-            Ask::Chat(turns) => infer_chat(
+            Ask::Chat { turns, thinks } => infer_chat(
                 &mut pager,
                 agent_id,
                 turns,
+                thinks,
                 max_tokens,
                 stop,
                 self.cancelled,

@@ -366,7 +366,12 @@ impl Substrate for LlamaSubstrate {
     /// The format is the template in the model file, as far as llama.cpp's
     /// own engine knows it. A file without one still has a format when its
     /// control tokens are ChatML's.
-    fn format_chat(&self, m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+    fn format_chat(
+        &self,
+        m: ModelHandle,
+        turns: &[ChatTurn<'_>],
+        thinking: bool,
+    ) -> Option<ChatPrompt> {
         let model = self.models.get(&m)?.borrow_owner();
         let is_token = |text: &str| tokenize(model, text, false).len() == 1;
         let (template, skips_thinking) = match model.chat_template(None) {
@@ -388,7 +393,11 @@ impl Substrate for LlamaSubstrate {
             let chat: Vec<_> = turns.iter().map(message).collect::<Option<_>>()?;
             let mut text = model.apply_chat_template(&template, &chat, true).ok()?;
             if skips_thinking {
-                text.push_str(chat_format::NO_THINKING);
+                text.push_str(if thinking {
+                    chat_format::THINKING
+                } else {
+                    chat_format::NO_THINKING
+                });
             }
             Some(text)
         };

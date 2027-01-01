@@ -491,7 +491,7 @@ fn chat_completions<S: Substrate>(
     let reused = std::cell::Cell::new(None);
     let rendered = match kept_prompt {
         Some(prompt) => Ok(prompt),
-        None => chat_prompt(&mut p, &agent_id, &turns),
+        None => chat_prompt(&mut p, &agent_id, &turns, false),
     };
     let infer_result = rendered.and_then(|(kind, prompt)| {
         template = kind;
@@ -670,7 +670,7 @@ fn resume_kept_chat<S: Substrate>(
     max_tokens: u32,
 ) -> Option<(String, (Template, ChatPrompt))> {
     let any = p.any_kept_chat(model)?;
-    let prompt = chat_prompt(p, &any, turns).ok()?;
+    let prompt = chat_prompt(p, &any, turns, false).ok()?;
     let id = p.take_kept_chat(model, &prompt.1.text, turns, max_tokens)?;
     Some((id, prompt))
 }

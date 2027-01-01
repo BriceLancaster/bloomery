@@ -652,15 +652,20 @@ impl Substrate for BasaltSubstrate {
         self.tells_tokens()
     }
 
-    /// Thinking is off: a reasoning block would spend the caller's
-    /// `max_tokens` before the answer starts.
-    fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+    /// The switch is always sent, because Basalt thinks unless it is told not
+    /// to: a reasoning block would spend the `max_tokens` of a caller who did
+    /// not ask for one before the answer starts.
+    fn render_chat(
+        &mut self,
+        turns: &[ChatTurn<'_>],
+        thinking: bool,
+    ) -> Result<Option<String>, SubstrateError> {
         let messages: Vec<_> = turns
             .iter()
             // Basalt does not expose its vocabulary, so the known shapes.
             .map(|t| json!({"role": t.role, "content": defuse_control_tokens(t.content, &[])}))
             .collect();
-        let body = json!({"messages": messages, "enable_thinking": false}).to_string();
+        let body = json!({"messages": messages, "enable_thinking": thinking}).to_string();
         let (status, text) = http_json("POST", &self.origin(), "/apply-template", Some(&body))
             .map_err(SubstrateError::Infer)?;
         match status {

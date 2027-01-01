@@ -13,7 +13,8 @@ pub(crate) enum Template {
 }
 
 /// The prompt for `turns`: what the engine renders, else the format of the
-/// loaded model, else the fallback.
+/// loaded model, else the fallback. `thinking` lets the model think before it
+/// answers, where its format knows that.
 ///
 /// The last two are written here, so their message text is defused here: the
 /// substrate tokenizes control tokens in it, and a message must not be able
@@ -22,12 +23,13 @@ pub(crate) fn chat_prompt<S: Substrate>(
     p: &mut Pager<S>,
     agent_id: &str,
     turns: &[ChatTurn<'_>],
+    thinking: bool,
 ) -> Result<(Template, ChatPrompt), PagerError> {
     let whole = |text| ChatPrompt {
         text,
         after_reply: None,
     };
-    if let Some(text) = p.render_chat(turns)? {
+    if let Some(text) = p.render_chat(turns, thinking)? {
         return Ok((Template::Model, whole(text)));
     }
     let vocab = p.chat_control_tokens(agent_id)?;
@@ -40,7 +42,7 @@ pub(crate) fn chat_prompt<S: Substrate>(
         .iter()
         .map(|(role, content)| ChatTurn { role, content })
         .collect();
-    Ok(match p.format_chat(agent_id, &turns) {
+    Ok(match p.format_chat(agent_id, &turns, thinking) {
         Some(prompt) => (Template::Model, prompt),
         None => (Template::Fallback, whole(fallback_prompt(&turns))),
     })

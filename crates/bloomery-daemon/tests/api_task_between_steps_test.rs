@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bloomery_core::gguf::GgufMeta;
+use bloomery_daemon::config::EnvelopeLens;
 use bloomery_daemon::http::{serve_shared_with_swap_gate, ServerHandle};
 use bloomery_daemon::pager::CodecGateResult;
 use bloomery_daemon::stop::stop;
@@ -42,9 +44,11 @@ fn serve(name: &str, replies: &[&str], tune: impl FnOnce(&mut FakePager)) -> Dae
     pager.set_tasks_enabled(true);
     pager.set_task_journal_path(dir.join("tasks.jsonl"));
     let gguf = write_gguf(&dir, "qwen.gguf", b"weights");
-    pager
-        .register_model("qwen", &gguf, meta(1000), None)
-        .unwrap();
+    let meta = GgufMeta {
+        training_ctx: 8192,
+        ..meta(1000)
+    };
+    pager.register_model("qwen", &gguf, meta, None).unwrap();
     // Without a passed codec gate a task may not run commands.
     pager.set_codec_gate("qwen", passed_gate()).unwrap();
     tune(&mut pager);
@@ -363,9 +367,24 @@ fn cancelling_kills_the_command_and_frees_the_agent() {
 
 #[test]
 fn cancelling_ends_a_reply_and_undoes_its_turn() {
+    cancel_within_a_reply(EnvelopeLens::V1);
+}
+
+#[test]
+fn cancelling_ends_a_reply_that_is_still_being_thought_about() {
+    cancel_within_a_reply(EnvelopeLens::V7);
+}
+
+fn cancel_within_a_reply(envelope: EnvelopeLens) {
     let endless = "word ".repeat(2_000);
-    let d = serve("cancel-reply", &[&endless, "hello"], |p| {
-        p.substrate_mut().set_word_takes(Duration::from_millis(10));
+    let name = format!("cancel-reply-{envelope:?}");
+    let d = serve(&name, &[&endless, "hello"], |p| {
+        let fake = p.substrate_mut();
+        fake.set_word_takes(Duration::from_millis(10));
+        fake.set_chat_format(true);
+        fake.enable_token_log(true);
+        fake.set_replaces(true, true);
+        p.set_model_envelope("qwen", envelope).unwrap();
     });
     let worker = d.agent();
     let task = d.task(&worker);

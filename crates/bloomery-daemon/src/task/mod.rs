@@ -18,6 +18,7 @@ pub mod lens_py;
 pub mod registry;
 mod run_capture;
 pub mod task_loop;
+mod thinking;
 pub(crate) mod turns;
 
 pub use exec::{exec_find, exec_patch, exec_read};

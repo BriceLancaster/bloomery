@@ -10,6 +10,9 @@ const REPLY: &str = "@@the reply so far@@";
 /// An answer that skips the thinking, as Qwen's templates open one.
 pub(crate) const NO_THINKING: &str = "<think>\n\n</think>\n\n";
 
+/// An answer that starts with the thinking, as Qwen's own replies do.
+pub(crate) const THINKING: &str = "<think>\n";
+
 /// The two control tokens that make up ChatML.
 pub(crate) const CHATML: [&str; 2] = ["<|im_start|>", "<|im_end|>"];
 

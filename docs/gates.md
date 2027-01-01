@@ -95,6 +95,11 @@ a conversation in its own chat format: the same fixture set, scoring and
 decision as above, per the protocol's §12. v1 stays the default, every recorded
 result stands, and a v6 result is never compared with one of v1 to v5.
 
+**Amendment (2027-01-01, recorded before the instrument exists):** a model
+configured with `envelope = "v7"` is measured under `bloomery-task-envelope-v7`,
+which is v6 with thinking on: the same fixture set, scoring and decision, per
+the protocol's §13. Nothing selects it by itself, and a v7 result is its own.
+
 ---
 
 ## G5: refusal honesty (Phase 2, advisory)

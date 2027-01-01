@@ -15,10 +15,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The six task-loop prompt envelopes a model can be configured for
+/// The seven task-loop prompt envelopes a model can be configured for
 /// (`docs/superpowers/evidence/2026-08-15-g4-protocol.md` §10/§11,
 /// Amendments 2 and 3; turn-4 spec §2 for `V4`; turn-6 spec §3.1 for `V5`;
-/// protocol §12, Amendment 4, for `V6`).
+/// protocol §12, Amendment 4, for `V6`; §13, Amendment 5, for `V7`).
 ///
 /// - `V1`: the raw completion prompt, no pre-seed, no stop sequence
 ///   (`bloomery-task-envelope-v1`).
@@ -40,6 +40,9 @@ use std::path::{Path, PathBuf};
 /// - `V6`: what `V4` says, as a conversation in the model's own chat format
 ///   (`bloomery-task-envelope-v6`, protocol §12, Amendment 4). It replaces
 ///   what the agent holds of the task instead of being added to it.
+/// - `V7`: `V6` with thinking on (`bloomery-task-envelope-v7`, protocol §13,
+///   Amendment 5): before each reply the model thinks, up to a limit, and no
+///   later step is shown what it thought (`task::thinking`).
 ///
 /// `Default` is `V1` — an unconfigured model gets today's behavior,
 /// byte-for-byte. Every earlier lens is byte-frozen: `V1`/`V2`/`V3` render
@@ -55,6 +58,7 @@ pub enum EnvelopeLens {
     V4,
     V5,
     V6,
+    V7,
 }
 
 impl EnvelopeLens {
@@ -71,6 +75,7 @@ impl EnvelopeLens {
             EnvelopeLens::V4 => "bloomery-task-envelope-v4",
             EnvelopeLens::V5 => "bloomery-task-envelope-v5",
             EnvelopeLens::V6 => "bloomery-task-envelope-v6",
+            EnvelopeLens::V7 => "bloomery-task-envelope-v7",
         }
     }
 
@@ -78,7 +83,7 @@ impl EnvelopeLens {
     /// (`task::task_loop::THINK_PRESEED`) to the rendered prompt — `V2` and
     /// up all do (`V3` = `V2` + the action stop; `V4` = `V3` + the grant
     /// line; `V5` = `V4` + the declared `done` card). `V6` does not: there the
-    /// chat format turns thinking off.
+    /// chat format turns thinking off, and under `V7` on.
     pub const fn think_preseed(&self) -> bool {
         matches!(
             self,
@@ -88,31 +93,43 @@ impl EnvelopeLens {
 
     /// Whether this lens stops task-loop generation at the first
     /// `</action>` occurrence (protocol §11, Amendment 3) — `V3`, and `V4`
-    /// to `V6`, which are built on it (turn-4 spec §2: v4's only delta is
+    /// to `V7`, which are built on it (turn-4 spec §2: v4's only delta is
     /// the rendered line, so dropping the stop here would be a silent
     /// regression against the lens turn 4 succeeds).
     pub const fn action_stop(&self) -> bool {
         matches!(
             self,
-            EnvelopeLens::V3 | EnvelopeLens::V4 | EnvelopeLens::V5 | EnvelopeLens::V6
+            EnvelopeLens::V3
+                | EnvelopeLens::V4
+                | EnvelopeLens::V5
+                | EnvelopeLens::V6
+                | EnvelopeLens::V7
         )
     }
 
     /// Whether this lens renders the grant line
     /// (`task::grant_line::grant_line`) between the goal and the verb card
     /// — `V4` and `V5` (turn-4 spec §2; v5 carries it, turn-6 spec §3.1), and
-    /// `V6`, in its system message.
+    /// `V6` and `V7`, in their system message.
     /// The one predicate `render_prompt_from`
     /// branches on, so "which lenses show the grant" is stated here rather
     /// than spelled out at the render site.
     pub const fn grant_line(&self) -> bool {
-        matches!(self, EnvelopeLens::V4 | EnvelopeLens::V5 | EnvelopeLens::V6)
+        matches!(
+            self,
+            EnvelopeLens::V4 | EnvelopeLens::V5 | EnvelopeLens::V6 | EnvelopeLens::V7
+        )
     }
 
     /// Whether the task is a conversation in the model's own chat format
-    /// (protocol §12) rather than one text that grows: `V6`.
+    /// (protocol §12) rather than one text that grows: `V6` and `V7`.
     pub const fn is_chat(&self) -> bool {
-        matches!(self, EnvelopeLens::V6)
+        matches!(self, EnvelopeLens::V6 | EnvelopeLens::V7)
+    }
+
+    /// Whether the model thinks before each reply (protocol §13): `V7`.
+    pub const fn thinks(&self) -> bool {
+        matches!(self, EnvelopeLens::V7)
     }
 
     /// Whether the `done` verb card is the DECLARED card (outcome/reason
@@ -123,7 +140,7 @@ impl EnvelopeLens {
         matches!(self, EnvelopeLens::V5)
     }
 
-    /// Parses the TOML `envelope = "v1"` to `"v6"` string value.
+    /// Parses the TOML `envelope = "v1"` to `"v7"` string value.
     /// Any other value is a named config error listing the valid set —
     /// never a silent fallback to a default.
     fn parse(raw: &str) -> Result<EnvelopeLens, String> {
@@ -134,9 +151,10 @@ impl EnvelopeLens {
             "v4" => Ok(EnvelopeLens::V4),
             "v5" => Ok(EnvelopeLens::V5),
             "v6" => Ok(EnvelopeLens::V6),
+            "v7" => Ok(EnvelopeLens::V7),
             other => Err(format!(
                 "invalid envelope {other:?}: valid values are \"v1\", \"v2\", \"v3\", \"v4\", \"v5\", \
-                 \"v6\""
+                 \"v6\", \"v7\""
             )),
         }
     }
@@ -424,6 +442,10 @@ impl ModelSpec {
             (Some(EnvelopeLens::V6), Some(true)) => Err(
                 "envelope = \"v6\" conflicts with think_preseed = true (its chat format turns \
                  thinking off)"
+                    .to_string(),
+            ),
+            (Some(EnvelopeLens::V7), Some(true)) => Err(
+                "envelope = \"v7\" conflicts with think_preseed = true (it lets the model think)"
                     .to_string(),
             ),
             (Some(lens), _) => Ok(lens),

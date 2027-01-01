@@ -27,7 +27,7 @@ fn prompt(s: &LlamaSubstrate, m: ModelHandle, chat: &Chat) -> String {
         .iter()
         .map(|(role, content)| ChatTurn { role, content })
         .collect();
-    match s.format_chat(m, &turns) {
+    match s.format_chat(m, &turns, false) {
         Some(prompt) => prompt.text,
         None => chat.iter().map(turn).collect::<String>() + "assistant:",
     }

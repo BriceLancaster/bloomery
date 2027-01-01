@@ -1,5 +1,7 @@
 //! Envelope-v6 (protocol §12, Amendment 4): a task as a conversation in the
 //! model's own chat format, which takes the place of itself at every step.
+//! And envelope-v7 (§13, Amendment 5), where the model thinks before each
+//! reply.
 
 mod common;
 
@@ -15,7 +17,7 @@ use bloomery_daemon::config::EnvelopeLens;
 use bloomery_daemon::pager::Pager;
 use bloomery_daemon::task::{run_task, TaskResult, TaskSpec, TaskStatus};
 use bloomery_substrate::fake::FakeSubstrate;
-use bloomery_substrate::Reply;
+use bloomery_substrate::{Reply, Sampling};
 
 use common::task_loop::{demoted_spec, fixture, fresh_dir, sandbox, scripted, spec};
 
@@ -308,6 +310,116 @@ fn a_task_that_may_only_read_is_not_shown_how_to_write() {
     }
 }
 
+fn thinking_spec(grant: Grant, cwd: PathBuf) -> TaskSpec {
+    TaskSpec {
+        envelope: EnvelopeLens::V7,
+        ..chat_spec(grant, cwd)
+    }
+}
+
+/// Each step thinks and then replies. A later step sees the reply alone, and
+/// an action that was only thought of is none.
+#[test]
+fn a_thinking_task_forgets_what_it_thought_at_the_next_step() {
+    let dir = fresh_dir("think");
+    let (sb, g) = sandbox(&dir);
+    let plan = format!("I could end it with {DONE} but I know nothing yet.</think>");
+    let replies = [plan.as_str(), READ, "Now I know.</think>", DONE].map(scripted);
+    let (mut pager, agent) = chat_fixture(&dir, replies.to_vec());
+    pager.substrate_mut().set_samples(true);
+
+    let result = run(&mut pager, &agent, &thinking_spec(g, sb), &dir);
+
+    assert_eq!(result.status, TaskStatus::Done, "{:?}", result.summary);
+    let verbs: Vec<_> = result.steps.iter().map(|s| s.verb.as_str()).collect();
+    assert_eq!(verbs, ["read", "done"]);
+    assert_eq!(
+        after_the_card(held(&pager)),
+        format!(
+            "</system><user>exercise the task loop</user>\
+             <assistant>{READ}</assistant>\
+             <user>[step 1 read] read 12 bytes\nhello\nworld</user>\
+             <assistant><think>Now I know.</think>"
+        )
+    );
+    let fake = pager.substrate();
+    let stops: Vec<_> = fake.infer_stops().iter().flatten().collect();
+    assert_eq!(stops, ["</think>", "</action>", "</think>", "</action>"]);
+    let seen = fake.infer_sampling();
+    let sampled = |s: &Option<Sampling>| {
+        s.as_ref()
+            .is_some_and(|s| s.temperature > 0.0 && s.seed.is_some())
+    };
+    assert!(sampled(&seen[0]) && sampled(&seen[2]), "{seen:?}");
+    assert!(
+        seen[1].is_none() && seen[3].is_none(),
+        "the reply is greedy"
+    );
+}
+
+/// The reply comes anyway, and has all of its own tokens.
+#[test]
+fn thinking_that_reaches_its_limit_still_gets_its_reply() {
+    let dir = fresh_dir("think-cut");
+    let (sb, g) = sandbox(&dir);
+    let cut = Reply {
+        completion_tokens: Some(4096),
+        ..scripted("It may be this, or")
+    };
+    let (mut pager, agent) = chat_fixture(&dir, vec![cut, scripted(DONE)]);
+
+    let result = run(&mut pager, &agent, &thinking_spec(g, sb), &dir);
+
+    assert_eq!(result.status, TaskStatus::Done, "{:?}", result.summary);
+    assert!(
+        held(&pager).ends_with(
+            "<think>It may be this, or\n\nI have thought about this long enough. \
+             Now I give my action.</think>"
+        ),
+        "{}",
+        held(&pager)
+    );
+    // An engine that cannot sample is not asked to.
+    assert!(pager.substrate().infer_sampling()[0].is_none());
+}
+
+#[test]
+fn a_thinking_task_leaves_what_the_agent_held_before_it() {
+    let dir = fresh_dir("think-after-chat");
+    let (sb, g) = sandbox(&dir);
+    let replies = ["noted", "a</think>", READ, "b</think>", DONE].map(scripted);
+    let (mut pager, agent) = chat_fixture(&dir, replies.to_vec());
+    pager.infer(&agent, "remember 7", 16, None).unwrap();
+
+    let result = run(&mut pager, &agent, &thinking_spec(g, sb), &dir);
+
+    assert_eq!(result.status, TaskStatus::Done, "{:?}", result.summary);
+    let held = held(&pager);
+    assert!(
+        held.starts_with("remember 7\n</assistant><system>"),
+        "{held}"
+    );
+    assert_eq!(held.matches("<system>").count(), 1, "{held}");
+    assert!(held.ends_with("<assistant><think>b</think>"), "{held}");
+}
+
+#[test]
+fn a_model_that_cannot_think_says_so() {
+    let dir = fresh_dir("think-never");
+    let (sb, g) = sandbox(&dir);
+    let (mut pager, agent) = chat_fixture(&dir, vec![scripted(DONE)]);
+    pager.substrate_mut().never_think();
+
+    let result = run(&mut pager, &agent, &thinking_spec(g, sb), &dir);
+
+    assert_eq!(result.status, TaskStatus::Error);
+    assert_eq!(
+        result.summary.as_deref(),
+        Some("envelope v7 cannot be used: this model's chat format opens no <think> block")
+    );
+    assert!(pager.substrate().infer_stops().is_empty());
+}
+
 const ONE_REPAIR: &str = r#"
 set = "one-repair"
 
@@ -333,11 +445,17 @@ fn the_gate_measures_under_the_chat_envelope_and_names_it() {
     let patch = "<action verb=\"patch\" path=\"a.txt\">\n<<<<<<< SEARCH\nbroken\n=======\n\
                  fixed\n>>>>>>> REPLACE\n</action>";
     let set = parse_fixture_set(ONE_REPAIR).unwrap();
-    for has_format in [true, false] {
+    let (v6, v7) = (EnvelopeLens::V6, EnvelopeLens::V7);
+    for (envelope, has_format) in [(v6, true), (v7, true), (v6, false)] {
         let dir = fresh_dir("chat-gate");
-        let (mut pager, _) = chat_fixture(&dir, vec![scripted(patch), scripted(DONE)]);
+        let replies = if envelope.thinks() {
+            vec!["Hm.</think>", patch, "Hm.</think>", DONE]
+        } else {
+            vec![patch, DONE]
+        };
+        let (mut pager, _) = chat_fixture(&dir, replies.into_iter().map(scripted).collect());
         pager.substrate_mut().set_chat_format(has_format);
-        pager.set_model_envelope("m", EnvelopeLens::V6).unwrap();
+        pager.set_model_envelope("m", envelope).unwrap();
         pager.set_task_journal_path(dir.join("tasks.jsonl"));
         let pager = Mutex::new(pager);
 
@@ -354,7 +472,8 @@ fn the_gate_measures_under_the_chat_envelope_and_names_it() {
         if has_format {
             let gate = verdict.unwrap();
             assert_eq!((gate.landed, gate.n), (1, 1));
-            assert!(names[0].contains("bloomery-task-envelope-v6"), "{names:?}");
+            let under = format!("under bloomery-task-envelope-{envelope:?};").to_lowercase();
+            assert!(names[0].contains(&under), "{names:?}");
         } else {
             let why = format!("{:?}", verdict.unwrap_err());
             assert!(why.contains("chat format is not known"), "{why}");

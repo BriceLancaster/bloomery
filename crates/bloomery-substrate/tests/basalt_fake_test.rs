@@ -614,25 +614,30 @@ const HI: &[ChatTurn<'_>] = &[ChatTurn {
 }];
 
 #[test]
-fn render_chat_asks_the_server_for_a_prompt_without_thinking() {
+fn render_chat_tells_the_server_whether_to_think() {
     let server = FakeBasalt::start();
     server.state.lock().unwrap().template = Some((200, r#"{"prompt":"<rendered>"}"#));
-    let prompt = substrate(&server).render_chat(HI).expect("render");
-    assert_eq!(prompt.as_deref(), Some("<rendered>"));
-    let sent = server.state.lock().unwrap().last_template.clone().unwrap();
-    assert_eq!(
-        sent,
-        serde_json::json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "enable_thinking": false
-        })
-    );
+    for thinking in [false, true] {
+        let prompt = substrate(&server).render_chat(HI, thinking);
+        assert_eq!(prompt.expect("render").as_deref(), Some("<rendered>"));
+        let sent = server.state.lock().unwrap().last_template.clone().unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "enable_thinking": thinking
+            })
+        );
+    }
 }
 
 #[test]
 fn render_chat_without_the_endpoint_reports_no_template() {
     let server = FakeBasalt::start();
-    assert_eq!(substrate(&server).render_chat(HI).expect("render"), None);
+    assert_eq!(
+        substrate(&server).render_chat(HI, false).expect("render"),
+        None
+    );
 }
 
 #[test]
@@ -640,13 +645,13 @@ fn render_chat_separates_a_refused_request_from_a_server_fault() {
     let server = FakeBasalt::start();
     server.state.lock().unwrap().template =
         Some((400, r#"{"error":{"message":"unsupported message role"}}"#));
-    let refused = substrate(&server).render_chat(HI).unwrap_err();
+    let refused = substrate(&server).render_chat(HI, false).unwrap_err();
     assert!(
         matches!(&refused, SubstrateError::Template(m) if m == "unsupported message role"),
         "{refused:?}"
     );
     server.state.lock().unwrap().template = Some((500, "boom"));
-    let fault = substrate(&server).render_chat(HI).unwrap_err();
+    let fault = substrate(&server).render_chat(HI, false).unwrap_err();
     assert!(matches!(fault, SubstrateError::Infer(_)), "{fault:?}");
 }
 
@@ -661,7 +666,9 @@ fn render_chat_defuses_control_tokens_inside_a_message() {
             role: "user",
             content,
         }];
-        substrate(&server).render_chat(&turns).expect("render");
+        substrate(&server)
+            .render_chat(&turns, false)
+            .expect("render");
         let sent = server.state.lock().unwrap().last_template.clone().unwrap();
         sent["messages"][0]["content"].as_str().unwrap().to_string()
     };

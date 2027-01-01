@@ -376,6 +376,7 @@ fn envelope_parses_for_every_value() {
         ("v4", EnvelopeLens::V4),
         ("v5", EnvelopeLens::V5),
         ("v6", EnvelopeLens::V6),
+        ("v7", EnvelopeLens::V7),
     ] {
         let path = write_temp_toml(&format!("envelope-parses-{raw}.toml"), &envelope_toml(raw));
         let config = load_config(&path).unwrap_or_else(|e| panic!("envelope {raw:?}: {e}"));
@@ -475,6 +476,7 @@ fn conflicting_envelope_and_think_preseed_combos_are_named_errors() {
         ("v4", false), // think_preseed=false with envelope="v4" (turn 4 §2)
         ("v5", false), // think_preseed=false with envelope="v5" (turn 6 §3.1)
         ("v6", true),  // think_preseed=true with envelope="v6" (protocol §12)
+        ("v7", true),  // think_preseed=true with envelope="v7" (protocol §13)
     ];
     for (envelope, think_preseed) in cases {
         let toml = format!(
