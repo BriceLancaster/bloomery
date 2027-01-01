@@ -40,6 +40,7 @@ use crate::api_v1::{self, V1Result};
 use crate::memory::MemoryContext;
 use crate::pager::{Pager, StatusBoard};
 use crate::passthrough::PassthroughConfig;
+use crate::queue::{self, Rank, Ticket, TurnQueue, Use};
 use crate::request_guard::{self, HttpConfig};
 use crate::swap::SwapContext;
 use crate::swap_gate::{self, SwapGateConfig};
@@ -64,6 +65,9 @@ struct PassthroughRuntime {
 struct App<S: Substrate> {
     pager: Arc<Mutex<Pager<S>>>,
     board: Option<Arc<StatusBoard>>,
+    /// `None` with a pager that broke before it was served.
+    queue: Option<Arc<TurnQueue>>,
+    default_priority: u8,
     /// One for the daemon, so a poll finds a task whoever started it.
     registry: Arc<TaskRegistry>,
     swap: Option<Arc<SwapContext>>,
@@ -71,6 +75,21 @@ struct App<S: Substrate> {
     passthrough: Option<PassthroughRuntime>,
     native_gate: Option<SwapGateConfig>,
     http: HttpConfig,
+}
+
+impl<S: Substrate> App<S> {
+    /// The priority `agent` was created with, without waiting for a running
+    /// reply: the board is written whenever an agent is made here, and when a
+    /// reply begins.
+    fn priority_of(&self, agent: &str) -> Option<u8> {
+        if let Ok(pager) = self.pager.try_lock() {
+            return pager.agent_priority(agent);
+        }
+        let report = self.board.as_ref()?.latest()?.report;
+        let agents = report["agents"].as_array()?;
+        let row = agents.iter().find(|row| row["id"] == agent)?;
+        u8::try_from(row["priority"].as_u64()?).ok()
+    }
 }
 
 /// Cap on a request body's size. A long agent chat is a megabyte or two of
@@ -395,18 +414,22 @@ fn serve_inner<S: Substrate + Send + 'static>(
     };
 
     // Taken now, before any request is, so none can hold the lock.
-    let board = pager.lock().ok().map(|mut p| {
+    let shared = pager.lock().ok().map(|mut p| {
         if let Some(gate) = &native_gate {
             p.set_swap_gate(gate.clone());
         }
         // Published once up front, so `/status` always has an answer.
         p.publish_status(None);
-        p.status_board()
+        (p.status_board(), p.queue(), p.default_priority())
     });
+    let default_priority = shared.as_ref().map_or(0, |(_, _, priority)| *priority);
+    let (board, queue) = shared.map(|(board, queue, _)| (board, queue)).unzip();
     let tasks = Arc::new(TaskRegistry::new());
     let app = Arc::new(App {
         pager,
         board,
+        queue,
+        default_priority,
         registry: Arc::clone(&tasks),
         swap,
         memory,
@@ -467,7 +490,7 @@ fn run<S: Substrate + Send + 'static>(
 ///
 /// Once it is handed on it runs to its end, also when the client leaves:
 /// the job owns itself, and only the answer waits here. What a client that
-/// left stops is inference, through [`Leaving`].
+/// left stops is inference, through [`Leaving`], and the wait for it.
 async fn answer<S: Substrate + Send + 'static>(
     State(app): State<Arc<App<S>>>,
     request: Request,
@@ -531,16 +554,48 @@ async fn answer<S: Substrate + Send + 'static>(
         }
     }
 
+    let is_v1 = segments.first().is_some_and(|first| first == "v1");
+    let used = queue::uses_model(&method, &segments);
+    let ticket = match (used, app.queue.as_ref()) {
+        (Some(used), Some(queue)) => {
+            let limits = match queue::Limits::read(&head.headers) {
+                Ok(limits) => limits,
+                Err(why) => return json(400, &why.body(is_v1)),
+            };
+            let (rank, is_limited) = match used {
+                Use::Control => (Rank::Control, false),
+                Use::Reply(agent) => {
+                    let agent = agent.or(agent_header.as_deref());
+                    let priority = limits
+                        .priority
+                        .or_else(|| agent.and_then(|id| app.priority_of(id)))
+                        .unwrap_or(app.default_priority);
+                    (Rank::Reply(priority), !is_probe)
+                }
+            };
+            Some(Ticket {
+                queue: Arc::clone(queue),
+                rank,
+                max_wait: limits.max_wait,
+                is_limited,
+            })
+        }
+        _ => None,
+    };
+
     let left = StopFlag::new();
     let leaving = Leaving::new(left.clone());
     let (send, answer) = oneshot::channel();
-    let client = Client::new(left, is_probe, send);
+    let client = Client::new(left, is_probe, send).with_ticket(ticket);
     let respond = move |client: &Client| {
         if method == "GET" && segments.as_slice() == ["health"] {
             return json(200, &native_health(app.native_gate.as_ref()));
         }
         if let Some(gate) = &app.native_gate {
-            if swap_gate::native_inference_request(&method, &segments) {
+            // What takes a turn waits for a swap once it has it, so that the
+            // line keeps its order.
+            let takes_turn = queue::uses_model(&method, &segments).is_some();
+            if !takes_turn && swap_gate::native_inference_request(&method, &segments) {
                 if let Err(err) = gate.wait_until_ready() {
                     eprintln!("bloomery-daemon: native inference waited out: {err}");
                     let body = swap_gate::unavailable_body(&err, gate.unavailable_code());
@@ -548,6 +603,10 @@ async fn answer<S: Substrate + Send + 'static>(
                 }
             }
         }
+        let queue = app.queue.as_ref();
+        let _quick = queue
+            .filter(|_| queue::is_quick(&method, &segments))
+            .map(|queue| queue.quick());
         dispatch_local(
             &app,
             &method,
@@ -588,6 +647,7 @@ fn dispatch_local<S: Substrate + Send + 'static>(
     client: &Client,
 ) -> Response {
     let memory = app.memory.as_ref();
+    let names: Vec<&str> = segments.iter().map(String::as_str).collect();
     let (status, value) = if segments.first().map(String::as_str) == Some("v1") {
         return v1(api_v1::dispatch(
             &app.pager,
@@ -608,12 +668,10 @@ fn dispatch_local<S: Substrate + Send + 'static>(
         method,
         segments,
         body,
+        client,
     ) {
         answer
-    } else if let Some(answer) = {
-        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        api_memory::dispatch(memory, method, &parts)
-    } {
+    } else if let Some(answer) = api_memory::dispatch(memory, method, &names) {
         answer
     } else {
         api_native::dispatch(
@@ -628,7 +686,12 @@ fn dispatch_local<S: Substrate + Send + 'static>(
         )
     };
     match value {
-        Some(value) => json(status, &value),
+        Some(mut value) => {
+            if let (("GET", ["status"]), Some(queue)) = ((method, &names[..]), &app.queue) {
+                value["queue"] = queue.report();
+            }
+            json(status, &value)
+        }
         None => empty(status),
     }
 }

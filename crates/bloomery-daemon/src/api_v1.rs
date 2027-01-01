@@ -61,6 +61,7 @@ use crate::chat_prompt::{chat_prompt, Template};
 use crate::chat_stops::{self, CleanStream};
 use crate::http::client::{Client, Events};
 use crate::pager::{Pager, PagerError};
+use crate::queue::Using;
 use crate::swap_gate::{self, LockFault};
 
 /// `max_tokens` a request omits entirely. Chosen as a small, safe default
@@ -272,17 +273,22 @@ fn poisoned_v1() -> V1Result {
     )
 }
 
-/// [`lock_pager_v1`] for a chat: it also waits out a swap that started while
-/// the request queued for the lock.
-fn lock_pager_for_chat<S: Substrate>(
-    pager: &Mutex<Pager<S>>,
-) -> Result<MutexGuard<'_, Pager<S>>, V1Result> {
-    swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+/// [`lock_pager_v1`] for a chat: it waits for its turn ([`crate::queue`]) and
+/// for a swap to end.
+fn lock_pager_for_chat<'a, S: Substrate>(
+    pager: &'a Mutex<Pager<S>>,
+    client: &Client,
+) -> Result<Using<'a, S>, V1Result> {
+    let turn = client
+        .turn()
+        .map_err(|refused| V1Result::json(503, refused.body(true)))?;
+    let pager = swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
         LockFault::Poisoned => poisoned_v1(),
         LockFault::Unavailable { message, code } => {
             V1Result::json(502, swap_gate::unavailable_body(&message, code))
         }
-    })
+    })?;
+    Ok(Using::new(pager, turn))
 }
 
 fn models<S: Substrate>(pager: &Mutex<Pager<S>>) -> V1Result {
@@ -359,7 +365,7 @@ fn chat_completions<S: Substrate>(
     };
     let max_tokens = options.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
 
-    let mut p = match lock_pager_for_chat(pager) {
+    let mut p = match lock_pager_for_chat(pager, client) {
         Ok(p) => p,
         Err(resp) => return resp,
     };

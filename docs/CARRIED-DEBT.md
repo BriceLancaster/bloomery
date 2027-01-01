@@ -2407,6 +2407,11 @@ other.
   stuck inside the engine still cannot be ended. The lock is still held for a
   whole reply. `llama_send.rs`, which findings 3 and 5 argue from, went away
   with llama-cpp-2 0.1.161 (see *Standing rulings*).
+
+  **Later on 2026-12-31: who gets the lock next is settled** (`queue.rs`): one
+  line in front of it, by priority and then by arrival, with a limit on how
+  many wait and for how long. It changes nothing in the findings above, and
+  the lock is still a `Mutex` held for a whole reply.
 - **The stall itself did not reproduce.** Six subsequent inferences
   succeeded, including a byte-for-byte replay of the failing request on a
   cold boot. Best-supported but unproven explanation is a one-time Vulkan

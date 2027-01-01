@@ -77,6 +77,18 @@ p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
   that has waited out `time_share_quantum_secs` (default 30 s) is retried as
   an eviction of the least-recently-used peer, journaled as
   `evict_timeshare(waited_Nms)`.
+* **A line for the model, in a set order.** One reply is made at a time.
+  Suspending, resuming, removing and unloading go first, then replies by
+  priority, the highest first, and equal ones in the order they came. A reply
+  has its agent's priority, or `default_priority` without an agent, or what the
+  request says in `X-Bloomery-Priority` (0 to 255), which changes its place in
+  line and nothing about room on the card. After 15 minutes a reply gives up
+  (`503 queue_timeout`), sooner with `X-Bloomery-Max-Wait-Ms`, and with 64 in
+  line the next one is refused (`503 queue_full`). Nothing was done for either,
+  so it can be sent again. A steady stream of higher priorities can keep a low
+  one waiting until it gives up. `/status` shows the line under `queue`.
+  Reading `/v1/models`, making an agent and starting a task never stand in it:
+  they wait for the running reply at most.
 * **A substrate that cannot lie about token counts.** llama.cpp via
   `llama-cpp-2`, per-sequence `state_seq_*_ext` save/restore, prompt and
   completion counts derived from vectors this process built. A reply without
@@ -751,6 +763,11 @@ lock_path = "/tmp/bloomery-swap.lock"
 hold_secs = 900
 start_basalt = false               # true = start Basalt again when a request finds
                                    # it stopped (docs/gpu-swap.md)
+
+[queue]                            # all optional
+max_waiting = 64                   # replies in line before the next is refused;
+                                   # 0 = no limit (128 connections are taken)
+max_wait_secs = 900                # how long a reply waits; 0 = as long as it takes
 
 # All optional. Without this section only loopback names are answered, web
 # pages are refused, and no token is needed.

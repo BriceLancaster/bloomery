@@ -1035,3 +1035,24 @@ fn run_path_takes_absolute_folders_only() {
         assert!(err.contains("run_path") && err.contains(bad), "{err}");
     }
 }
+
+/// A config from before the section, and one that sets half of it.
+#[test]
+fn queue_limits_have_defaults() {
+    let toml = |queue: &str| {
+        format!(
+            "data_dir = \"/tmp/x\"\ntier = {{ name = \"t\", emulated = false }}\n\
+             assay = {{ enabled = false }}\n\n[models]\nm = \"/m.gguf\"\n{queue}"
+        )
+    };
+    for (section, max_waiting, max_wait_secs) in
+        [("", 64, 900), ("\n[queue]\nmax_waiting = 0\n", 0, 900)]
+    {
+        let path = write_temp_toml("queue.toml", &toml(section));
+        let queue = load_config(&path).unwrap().queue;
+        assert_eq!(
+            (queue.max_waiting, queue.max_wait_secs),
+            (max_waiting, max_wait_secs)
+        );
+    }
+}

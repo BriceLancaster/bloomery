@@ -192,6 +192,26 @@ fn only_agents_unused_for_long_enough_are_cleared() {
     d.handle.shutdown();
 }
 
+/// While a reply holds the pager, lists come from what it said last.
+#[test]
+fn an_agent_that_is_gone_is_not_listed_while_the_pager_is_busy() {
+    let d = serve("gone", &[]);
+    let (cleared, deleted, stays) = (d.agent(100), d.agent(100), d.agent(100));
+    d.age(&cleared, 8 * DAY);
+    assert_eq!(d.ids().len(), 3);
+    let while_busy = || {
+        let _busy = d.pager.lock().unwrap();
+        d.ids()
+    };
+
+    d.ask("POST", "/agents/clear", &json!({"unused_secs": 7 * DAY}));
+    assert_eq!(while_busy(), [deleted.clone(), stays.clone()]);
+    let path = format!("/agents/{deleted}");
+    assert_eq!(d.ask("DELETE", &path, &Value::Null).0, 204);
+    assert_eq!(while_busy(), [stays]);
+    d.handle.shutdown();
+}
+
 #[test]
 fn an_agent_with_a_task_is_not_cleared() {
     let d = serve(

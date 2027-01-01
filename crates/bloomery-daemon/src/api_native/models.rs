@@ -11,12 +11,17 @@ use serde_json::json;
 use bloomery_substrate::Substrate;
 
 use crate::drift::DriftError;
+use crate::http::client::Client;
 use crate::pager::{BlessError, Pager, PagerError};
 
 use super::{lock_pager, lock_pager_for_gpu, map_error, ApiResult};
 
-pub(super) fn unload<S: Substrate>(pager: &Mutex<Pager<S>>, name: &str) -> ApiResult {
-    let mut p = match lock_pager_for_gpu(pager) {
+pub(super) fn unload<S: Substrate>(
+    pager: &Mutex<Pager<S>>,
+    name: &str,
+    client: &Client,
+) -> ApiResult {
+    let mut p = match lock_pager_for_gpu(pager, client) {
         Ok(p) => p,
         Err(poisoned) => return poisoned,
     };
