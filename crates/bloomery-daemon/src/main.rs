@@ -293,6 +293,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
         find_result_cap: config.find_result_cap,
         run_output_cap_bytes: config.run_output_cap_bytes,
         run_timeout_secs: config.run_timeout_secs,
+        run_path: config.run_path.clone(),
     });
     // A single shared file every task run appends to, distinct from the
     // boot journal above (`journal_path`) — see `task::registry`'s module
@@ -743,6 +744,7 @@ fn run_basalt(config: Config, journal: Journal) -> ! {
         find_result_cap: config.find_result_cap,
         run_output_cap_bytes: config.run_output_cap_bytes,
         run_timeout_secs: config.run_timeout_secs,
+        run_path: config.run_path.clone(),
     });
     pager.set_task_journal_path(config.data_dir.join("journal").join("tasks.jsonl"));
     let profiles_dir = config.data_dir.join("profiles");

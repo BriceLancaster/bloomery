@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bloomery_substrate::contract::VerifiedReply;
-use bloomery_substrate::{InferOptions, Substrate};
+use bloomery_substrate::{ChatTurn, InferOptions, Substrate};
 
 use super::PagerError;
+use crate::agents::ChatSpot;
 use crate::task::ExecBounds;
 
 impl<S: Substrate> crate::pager::Pager<S> {
@@ -40,7 +41,7 @@ impl<S: Substrate> crate::pager::Pager<S> {
     }
 
     pub fn exec_bounds(&self) -> ExecBounds {
-        self.exec_bounds
+        self.exec_bounds.clone()
     }
 
     /// Sets where Task 5's task registry opens its per-task `Journal`
@@ -92,5 +93,34 @@ impl<S: Substrate> crate::pager::Pager<S> {
         opts: InferOptions<'_>,
     ) -> Result<VerifiedReply, PagerError> {
         self.infer_from(id, prompt, opts, None)
+    }
+
+    /// Whether a task can be a conversation here: each turn of one replaces
+    /// what the last left in the context.
+    pub(crate) fn can_replace(&self) -> bool {
+        self.substrate.can_replace()
+    }
+
+    /// [`Self::infer_on_task`] for a task that is a conversation, which
+    /// `prompt` renders whole. Its first turn is added to what the agent
+    /// holds, and `goes_on` says that a later one takes its place.
+    pub(crate) fn infer_task_chat(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        first: &ChatTurn<'_>,
+        goes_on: bool,
+        mut opts: InferOptions<'_>,
+    ) -> Result<VerifiedReply, PagerError> {
+        if goes_on {
+            let spot = self.table.get(id).and_then(|agent| agent.chat.as_ref());
+            opts.replaces_from = spot.map(|spot| spot.from);
+        }
+        let spot = ChatSpot {
+            from: 0,
+            first_role: first.role.to_string(),
+            first_content: first.content.to_string(),
+        };
+        self.infer_from(id, prompt, opts, Some(spot))
     }
 }

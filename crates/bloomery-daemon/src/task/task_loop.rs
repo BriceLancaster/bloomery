@@ -22,18 +22,20 @@ use std::path::Path;
 use std::time::Instant;
 
 use bloomery_core::action::{
-    parse_action_with_codec, verb_card_for, Action, DoneCard, PatchBody, PatchCodec,
+    parse_action_with_codec, reading_verb_card, verb_card_for, Action, DoneCard, PatchBody,
+    PatchCodec,
 };
 use bloomery_core::grant::Grant;
 use bloomery_core::journal::{Event, Journal};
-use bloomery_substrate::{StopFlag, Substrate};
+use bloomery_substrate::{ChatTurn, StopFlag, Substrate};
 
+use crate::chat_stops;
 use crate::config::EnvelopeLens;
 use crate::pager::{Pager, PagerError};
 use crate::task::exec::absolutize;
 use crate::task::exec_run::exec_run_until;
 use crate::task::grant_line::grant_line;
-use crate::task::turns::{Held, TurnError, Turns};
+use crate::task::turns::{Ask, Held, TurnError, Turns};
 use crate::task::{exec_find, exec_patch, exec_read, ExecBounds, Observation, PreTouch};
 
 /// Everything `run_task` needs to run one task to completion: what the
@@ -81,7 +83,8 @@ pub struct TaskSpec {
     /// [`ACTION_STOP`] as the substrate's stop sequence for `V3` and up;
     /// `V4` and up render [`grant_line`] from this spec's own [`Grant`],
     /// between the goal and the verb card; and `V5` shows the declared
-    /// `done` card (turn-6 spec §3.1). `V1` renders exactly
+    /// `done` card (turn-6 spec §3.1). `V6` renders no prompt here at all:
+    /// it is [`chat_at_rung`]'s conversation. `V1` renders exactly
     /// envelope-v1's prompt, byte-for-byte, with no stop sequence.
     pub envelope: EnvelopeLens,
     /// The memory organ's injected block, already rendered
@@ -222,6 +225,9 @@ const MAX_PARSE_ATTEMPTS: u32 = 3;
 /// direction, ever).
 const MAX_RUNG: u32 = 4;
 
+/// The verb of a step whose reply held no single usable action.
+const NO_ACTION: &str = "?";
+
 /// The pinned gate-G4 refusal outcome (Task 7 brief — exact bytes; Task 9's
 /// scoring and the journal read this string). Recorded, not raised: a
 /// refused `patch`/`run` is a failed step like a grant violation or a parse
@@ -234,6 +240,9 @@ const MUTATING_VERB_DEMOTED: &str = "verb unavailable: mutating verbs demoted (g
 /// toward clippy's `too_many_arguments` threshold.
 struct TaskState {
     steps: Vec<TaskStepRecord>,
+    /// The model's reply behind each of `steps`, for a task that is a
+    /// conversation. One longer than `steps` until its step is recorded.
+    replies: Vec<String>,
     transcript: String,
     /// The memory-organ capture accumulating across this task's steps —
     /// see [`TaskResult`]'s fields of the same names, which these are
@@ -548,6 +557,77 @@ fn render_prompt_from(goal: &str, inputs: RenderInputs<'_>, transcript: &str) ->
     }
 }
 
+/// What a conversation says under a reply that held no usable action.
+const REPLY_WITH_ONE_ACTION: &str = "Reply with exactly one action block.";
+
+/// The task as a conversation (protocol §12, envelope-v6), as `(role, text)`:
+/// the verb card and the grant line from the system, the goal, and for each
+/// step the model's own reply and its result.
+///
+/// The ladder is [`render_prompt_at_rung`]'s: rung 2 leaves the memory block
+/// out, and rungs 3 and 4 the contents of all but the last results.
+fn chat_at_rung(
+    spec: &TaskSpec,
+    steps: &[TaskStepRecord],
+    replies: &[String],
+    rung: u32,
+) -> Vec<(&'static str, String)> {
+    assert!(
+        (1..=MAX_RUNG).contains(&rung),
+        "rung {rung} outside the fixed ladder 1..={MAX_RUNG} (spec §7: no silent clamping)"
+    );
+    let commands: &[Vec<String>] = if spec.mutating_verbs {
+        spec.grant.commands()
+    } else {
+        &[]
+    };
+    // A task that may write nothing and run nothing is not shown how. Every
+    // repair of the gate may write, so what the gate measures is not touched.
+    let only_reads = spec.grant.write_roots().is_empty() && commands.is_empty();
+    let card = if spec.mutating_verbs && only_reads {
+        reading_verb_card()
+    } else {
+        verb_card_for(spec.patch_codec, spec.mutating_verbs, DoneCard::Summary)
+    };
+    let mut goal = spec.goal.clone();
+    if let Some(memory) = spec.memory_block.as_deref().filter(|_| rung == 1) {
+        goal.push_str("\n\n");
+        goal.push_str(memory);
+    }
+    let whole = match rung {
+        1 | 2 => steps.len(),
+        3 => 2,
+        _ => 1,
+    };
+    let elided = steps.len().saturating_sub(whole);
+    if elided > 0 {
+        goal.push_str("\n\n");
+        goal.push_str(head_note(steps[0].step, steps[elided - 1].step).trim_end());
+    }
+    let mut turns = vec![
+        (
+            "system",
+            format!("{}\n\n{}", grant_line(commands), card.trim_end()),
+        ),
+        ("user", goal),
+    ];
+    for (i, (step, reply)) in steps.iter().zip(replies).enumerate() {
+        let result = if i < elided {
+            elided_entry(step.step, &step.verb, &step.outcome)
+        } else if step.verb == NO_ACTION {
+            format!(
+                "[step {} {}] {}\n{REPLY_WITH_ONE_ACTION}",
+                step.step, step.verb, step.outcome
+            )
+        } else {
+            transcript_entry(step.step, &step.verb, &step.outcome, &step.content)
+        };
+        turns.push(("assistant", reply.clone()));
+        turns.push(("user", result.trim().to_string()));
+    }
+    turns
+}
+
 /// Spec §2 rung 3/4: an elided entry is [`transcript_entry`]'s pinned shape
 /// minus the content line — the record of what was done survives, the
 /// re-obtainable content goes.
@@ -661,6 +741,26 @@ enum ProposeOutcome {
     Terminate(TaskStatus, Option<String>),
 }
 
+/// The [`TaskResult::summary`] of a task that got no further turn: `error`,
+/// and for a task that ran out of room or budget also where that was and what
+/// used it up. A window full of replies without an action reads like a prompt
+/// that was too long otherwise.
+fn why_no_turn(steps: &[TaskStepRecord], status: &TaskStatus, step: u32, error: &str) -> String {
+    let mut why = match status {
+        TaskStatus::WindowExhausted => format!("no room in the window for step {step}: {error}"),
+        TaskStatus::BudgetExhausted => format!("no budget for step {step}: {error}"),
+        _ => return error.to_string(),
+    };
+    let unusable = steps.iter().filter(|s| s.verb == NO_ACTION).count();
+    if unusable > 0 {
+        let all = steps.len();
+        why.push_str(&format!(
+            "; {unusable} of the model's {all} replies held no single usable action"
+        ));
+    }
+    why
+}
+
 /// One step's propose-and-validate half: renders the prompt, calls
 /// `pager.infer`, and decodes the reply through `parse_action_with_codec`,
 /// re-asking on a parse failure up to [`MAX_PARSE_ATTEMPTS`] times total.
@@ -694,9 +794,21 @@ fn propose_action(
         // a window refusal is a window refusal.
         let mut rung: u32 = 1;
         let (reply, duration_ms, sent_rung) = loop {
-            let prompt = render_prompt_at_rung(spec, &state.steps, &state.transcript, rung);
+            let (prompt, chat);
+            let chat_turns: Vec<ChatTurn<'_>>;
+            let ask = if spec.envelope.is_chat() {
+                chat = chat_at_rung(spec, &state.steps, &state.replies, rung);
+                chat_turns = chat
+                    .iter()
+                    .map(|(role, content)| ChatTurn { role, content })
+                    .collect();
+                Ask::Chat(&chat_turns)
+            } else {
+                prompt = render_prompt_at_rung(spec, &state.steps, &state.transcript, rung);
+                Ask::Text(&prompt)
+            };
             let started = Instant::now();
-            match turns.infer(agent_id, &prompt, STEP_MAX_TOKENS, stop) {
+            match turns.infer(agent_id, ask, STEP_MAX_TOKENS, stop) {
                 Ok(reply) => {
                     let d = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     break (reply, d, rung);
@@ -728,11 +840,16 @@ fn propose_action(
                         }
                         _ => TaskStatus::Error,
                     };
-                    return ProposeOutcome::Terminate(status, Some(e.to_string()));
+                    let why = why_no_turn(&state.steps, &status, step, &e.to_string());
+                    return ProposeOutcome::Terminate(status, Some(why));
                 }
             }
         };
 
+        if spec.envelope.is_chat() {
+            let said = chat_stops::strip_thinking(chat_stops::strip_eos(&reply.text));
+            state.replies.push(said.to_string());
+        }
         match parse_action_with_codec(&reply.text, spec.patch_codec) {
             Ok(action) => return ProposeOutcome::Action(action, duration_ms, sent_rung),
             Err(e) => {
@@ -743,7 +860,7 @@ fn propose_action(
                     format!("{e:?}")
                 };
                 let report = StepReport {
-                    verb: "?",
+                    verb: NO_ACTION,
                     outcome: &outcome,
                     content: &outcome,
                     duration_ms,
@@ -822,6 +939,7 @@ pub(crate) fn run_steps(
 ) -> TaskResult {
     let mut state = TaskState {
         steps: Vec::new(),
+        replies: Vec::new(),
         transcript: String::new(),
         touched: std::collections::BTreeMap::new(),
         landed: Vec::new(),

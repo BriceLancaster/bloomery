@@ -1557,6 +1557,10 @@ requested context window; still unaddressed, unchanged by this turn.
    **Amended 2026-12-31:** idle models are unloaded for a request that needs
    their room now (`pager/idle_models.rs`). Such a call still leaves them their
    weights, unless its chat may be too long for the window that is left.
+   **Amended 2026-12-31, later:** such a call also leaves the agents on the card
+   their room, if its chat fits beside them (`pager/call_agent.rs`). Found live:
+   498 of 572 short chats were refused beside two idle agents of the same
+   priority. Agents from `POST /agents` are as before.
 
 9. **Recorded scoring edges (protocol §3), item (b) of the 2026-08-15
    batch.** Two landing-score edge cases are pinned by test, not by
