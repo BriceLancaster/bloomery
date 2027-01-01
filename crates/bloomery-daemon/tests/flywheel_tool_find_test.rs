@@ -115,7 +115,9 @@ fn envelope_tag(envelope: EnvelopeLens) -> &'static str {
         EnvelopeLens::V3 => "v3",
         EnvelopeLens::V4 => "v4",
         EnvelopeLens::V5 => "v5",
-        EnvelopeLens::V6 => unreachable!("a conversation is not one text to train on"),
+        EnvelopeLens::V6 | EnvelopeLens::V7 => {
+            unreachable!("a conversation is not one text to train on")
+        }
     }
 }
 

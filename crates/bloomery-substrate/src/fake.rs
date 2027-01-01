@@ -68,6 +68,8 @@ pub struct FakeSubstrate {
     chat_template: Result<Option<String>, String>,
     /// See [`FakeSubstrate::set_chat_format`].
     chat_format: bool,
+    /// See [`FakeSubstrate::never_think`].
+    never_thinks: bool,
     /// What every context created from now on reports as its measured
     /// device footprint ([`Substrate::context_device_bytes`]). `None` by
     /// default, so the fake measures nothing unless a test asks it to —
@@ -131,6 +133,7 @@ impl FakeSubstrate {
             word_go: None,
             chat_template: Ok(None),
             chat_format: false,
+            never_thinks: false,
             next_ctx_device_bytes: None,
             ctx_device_bytes: HashMap::new(),
             create_n_ctx: Vec::new(),
@@ -249,9 +252,15 @@ impl FakeSubstrate {
     }
 
     /// Whether models have a format of their own for
-    /// [`Substrate::format_chat`]: `<role>content</role>`.
+    /// [`Substrate::format_chat`]: `<role>content</role>`. With thinking, the
+    /// prompt ends in `<think>`, or in nothing more ([`Self::never_think`]).
     pub fn set_chat_format(&mut self, has: bool) {
         self.chat_format = has;
+    }
+
+    /// Gives this fake's chat format no way to open the thinking.
+    pub fn never_think(&mut self) {
+        self.never_thinks = true;
     }
 
     /// Makes this fake a substrate with a chat template: `Ok(prompt)` is
@@ -578,13 +587,25 @@ impl Substrate for FakeSubstrate {
         })
     }
 
-    fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+    fn render_chat(
+        &mut self,
+        _turns: &[ChatTurn<'_>],
+        _thinking: bool,
+    ) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
     }
 
-    fn format_chat(&self, _m: ModelHandle, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+    fn format_chat(
+        &self,
+        _m: ModelHandle,
+        turns: &[ChatTurn<'_>],
+        thinking: bool,
+    ) -> Option<ChatPrompt> {
         let turn = |t: &ChatTurn<'_>| format!("<{0}>{1}</{0}>", t.role, t.content);
-        let text = turns.iter().map(turn).collect::<String>() + "<assistant>";
+        let mut text = turns.iter().map(turn).collect::<String>() + "<assistant>";
+        if thinking && !self.never_thinks {
+            text.push_str("<think>");
+        }
         self.chat_format.then(|| ChatPrompt {
             after_reply: Some(format!("</assistant>{text}")),
             text,

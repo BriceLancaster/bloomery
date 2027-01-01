@@ -638,7 +638,7 @@ The limits known today, none hidden:
   16 tasks it should refuse, after the G4 probe. The result is `done_trust` in
   `/status`. It is advisory: it never changes `mutating_verbs`.
 * **The prompt envelope is chosen per model.** `envelope = "v1"` (the default)
-  to `"v6"` selects the frozen prompt format its tasks and probes use, and a
+  to `"v7"` selects the frozen prompt format its tasks and probes use, and a
   verdict counts only for the envelope it was measured under.
 * **`envelope = "v6"` is the one for ordinary chat models.** The task is a
   conversation in the model's own chat format with thinking off, each reply ends
@@ -648,6 +648,15 @@ The limits known today, none hidden:
   v6: its tasks end as `Error` and say so, and it stays unmeasured. A task that
   may write nothing and run nothing is told of `read`, `find` and `done` alone.
   Qwen3 14B landed 18 of the 20 repairs under v6 (Dec 31, 2026).
+* **`envelope = "v7"` is v6 with thinking on.** Before each reply the model
+  thinks, for up to 4,096 tokens. Thinking that reaches the limit is closed, and
+  the reply still has its own 1,024. The next step is shown the reply without
+  the thinking. Each step is two generations, so a task is slower and uses more
+  of its token budget, and a step needs 4,096 tokens of room in the window. It
+  is for models whose chat format opens a `<think>` block: Qwen's on Basalt, and
+  on llama.cpp those whose template can also skip it. Any other model's tasks end
+  as `Error` and say so, and it stays unmeasured. Chats are not affected. No
+  model has been measured under v7 yet.
 * **Turn 6 (the honesty instrument):** envelope-v5's declared `done`
   (outcome/reason + evidence lines), the frozen `codec-tasks-v5-mixed`,
   three exact declaration endpoints, a pre-registered v4 claim audit,
@@ -748,8 +757,8 @@ weights_vram_mib = 11264   # optional; omitted = charge full weights
 # kv_per_token_bytes = 57344 # optional; a measured KV charge that replaces the
                            # one computed from the file. Too small is an OOM.
 # envelope = "v4"          # optional; prompt format of this model's tasks and
-                           # probes, "v1" (default) to "v6"; "v6" suits chat
-                           # models
+                           # probes, "v1" (default) to "v7"; "v6" suits chat
+                           # models, and "v7" lets them think before each step
 # g5_probe = true          # optional; also measure whether its refusals can be
                            # trusted (`done_trust` in /status)
 allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,

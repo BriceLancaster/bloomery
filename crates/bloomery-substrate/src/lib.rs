@@ -339,18 +339,32 @@ pub trait Substrate {
     ///
     /// Control tokens written inside a message must come back as ordinary
     /// text: a message must not be able to open a turn of its own.
-    fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
+    ///
+    /// `thinking` asks for a prompt that lets the model think before it
+    /// answers. Where a format opens the thinking itself, the prompt ends in
+    /// what opens it.
+    fn render_chat(
+        &mut self,
+        _turns: &[ChatTurn<'_>],
+        _thinking: bool,
+    ) -> Result<Option<String>, SubstrateError> {
         Ok(None)
     }
 
-    /// Writes `turns` in the format of the loaded model `m`, with thinking
-    /// off where the model can skip it. `None` means the model has no chat
+    /// Writes `turns` in the format of the loaded model `m`. A model that can
+    /// skip its thinking is told to, or with `thinking` made to start with it;
+    /// of any other the format is the same either way. `None` means the model has no chat
     /// format this substrate knows. For one that reads the model file
     /// itself; a server that renders is [`Self::render_chat`].
     ///
     /// Control tokens in a message are taken as such, so the caller defuses
     /// them first ([`defuse::defuse_control_tokens`]).
-    fn format_chat(&self, _m: ModelHandle, _turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+    fn format_chat(
+        &self,
+        _m: ModelHandle,
+        _turns: &[ChatTurn<'_>],
+        _thinking: bool,
+    ) -> Option<ChatPrompt> {
         None
     }
 

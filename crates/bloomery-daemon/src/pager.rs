@@ -1403,18 +1403,27 @@ impl<S: Substrate> Pager<S> {
 
     /// Renders chat messages with the model's own template, or `None` when
     /// the substrate has none. See [`Substrate::render_chat`].
-    pub fn render_chat(&mut self, turns: &[ChatTurn<'_>]) -> Result<Option<String>, PagerError> {
-        self.substrate.render_chat(turns).map_err(sub)
+    pub fn render_chat(
+        &mut self,
+        turns: &[ChatTurn<'_>],
+        thinking: bool,
+    ) -> Result<Option<String>, PagerError> {
+        self.substrate.render_chat(turns, thinking).map_err(sub)
     }
 
     /// Writes chat messages in the format of `id`'s model, or `None` when
     /// that is not known or the model is not loaded
     /// ([`Pager::chat_control_tokens`] loads it). See
     /// [`Substrate::format_chat`].
-    pub fn format_chat(&self, id: &str, turns: &[ChatTurn<'_>]) -> Option<ChatPrompt> {
+    pub fn format_chat(
+        &self,
+        id: &str,
+        turns: &[ChatTurn<'_>],
+        thinking: bool,
+    ) -> Option<ChatPrompt> {
         let model = &self.table.get(id)?.model;
         let handle = self.models.get(model)?.handle?;
-        self.substrate.format_chat(handle, turns)
+        self.substrate.format_chat(handle, turns, thinking)
     }
 
     /// Pages `id` out to NVMe: save its image, spill it, drop the context.

@@ -96,7 +96,7 @@ fn live_infer_reports_stats_and_state_round_trips() {
         role: "user",
         content: "Again: OK",
     }];
-    let chat = s.format_chat(m, &turns).expect("a chat model");
+    let chat = s.format_chat(m, &turns, false).expect("a chat model");
     let after = chat.after_reply.as_deref().unwrap();
     assert!(after.ends_with(&chat.text) && after.len() > chat.text.len());
     let count = |s: &LlamaSubstrate, text: &str| s.count_tokens(m, text).unwrap().unwrap();
