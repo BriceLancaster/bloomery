@@ -402,6 +402,18 @@ pub trait Substrate {
         Ok(None)
     }
 
+    /// [`Self::save_state_to`] for a substrate that hands its images over in
+    /// RAM but can also write one to a file piece by piece, for when there is
+    /// no RAM to spare. `None` where it cannot. What it writes,
+    /// [`Self::load_state_from`] reads.
+    fn stream_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        self.save_state_to(c, path)
+    }
+
     /// [`Self::load_state`] from the file at `path`, which stays as it is
     /// whatever comes of the load.
     fn load_state_from(

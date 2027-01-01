@@ -280,6 +280,8 @@ impl<S: Substrate> Pager<S> {
     /// Saves an image of every agent that outlives this daemon, so that the
     /// next start has it sooner than from its tokens. Nothing depends on it.
     pub(super) fn save_for_next_start(&mut self) {
+        // A finished chat that waits somewhere ends with the daemon.
+        let _ = self.drop_kept_chats("the daemon ends");
         if self.agent_files.is_none() {
             return;
         }
@@ -292,8 +294,6 @@ impl<S: Substrate> Pager<S> {
             // What went wrong is in the journal, and the tokens are kept.
             let _ = self.page_out(&id);
         }
-        // A finished chat in RAM ends with the daemon.
-        let _ = self.drop_kept_chats("the daemon ends");
         for id in self.images.in_ram() {
             if self.images.spill(&id).is_ok() {
                 self.remember(&id);

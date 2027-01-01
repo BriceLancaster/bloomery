@@ -24,8 +24,8 @@
 //! llama.cpp's own server, which saves them, took 0.4 (GPU run, Dec 31, 2026).
 //! It shares the RAM of the agents' images (`image_ram_mib`) and comes second
 //! there too: it takes only what they leave, never pushes one of them to the
-//! disk, and is dropped before one has to go. It never goes to the disk
-//! itself. When it is dropped, the client still has the conversation, and
+//! disk, and is dropped before one has to go. With a folder set for them, chats
+//! wait there instead (`pager::chat_disk`). When one is dropped, the client still has the conversation, and
 //! reading it again is what every request did before.
 //!
 //! A model with a running state has its chats dropped at once: an image does
@@ -82,7 +82,7 @@ impl<S: Substrate> Pager<S> {
     ) -> Option<AgentId> {
         // What would keep a new agent out keeps this one out as well.
         self.admit(model).ok()?;
-        // One in RAM has no window to keep to: it gets the one that a new
+        // One off the card has no window to keep to: it gets the one that a new
         // agent would get now.
         let priority = self.default_priority;
         let window = self.call_window(model, priority, turns, max_tokens).ok()?;
@@ -169,12 +169,12 @@ impl<S: Substrate> Pager<S> {
         self.infer_with(id, prompt, opts)
     }
 
-    /// Loads a chat from RAM that a request took. Only a refusal, for want of
+    /// Loads a waiting chat that a request took. Only a refusal, for want of
     /// room, is passed on: whatever else goes wrong costs the chat its image,
     /// and it is read again.
     fn load_kept_chat(&mut self, id: &str) -> Result<(), PagerError> {
-        let in_ram = |a: &Agent| matches!(a.state, AgentState::Suspended);
-        if !self.table.get(id).is_some_and(in_ram) {
+        let waits = |a: &Agent| matches!(a.state, AgentState::Suspended);
+        if !self.table.get(id).is_some_and(waits) {
             return Ok(());
         }
         match self.ensure_resident(id) {
@@ -201,7 +201,7 @@ impl<S: Substrate> Pager<S> {
                 AgentState::Resident { ctx } => {
                     a.holds_memory && self.substrate.shared_prefix(ctx, "").is_some()
                 }
-                // Taken from RAM for a request that found no room.
+                // It waited, and the request that took it found no room.
                 _ => self.images.tokens(id).is_some(),
             });
         if !is_useful {
@@ -240,23 +240,26 @@ impl<S: Substrate> Pager<S> {
         self.remove_agent(id, &format!("a finished chat was kept until now: {why}"))
     }
 
-    /// Takes the kept chat that was used longest ago off the card: to RAM,
-    /// or away where that has no room for it or would not help its next turn.
-    /// Returns whether there was one.
+    /// Takes the kept chat that was used longest ago off the card: to where
+    /// chats wait, or away where that has no room for it or would not help its
+    /// next turn. Returns whether there was one.
     pub(super) fn move_oldest_kept_chat(&mut self) -> Result<bool, PagerError> {
         let on_card = |a: &Agent| matches!(a.state, AgentState::Resident { .. });
         let Some(id) = self.oldest_kept_chat(on_card) else {
             return Ok(false);
         };
-        if !self.kept_chat_to_ram(&id)? {
+        if self.save_kept_chat(&id)? {
+            self.destroy_context(&id)?;
+        } else {
             self.drop_kept_chat(&id, "its room is needed")?;
         }
         Ok(true)
     }
 
-    /// Saves kept chat `id` in RAM and lets go of its context. `false`, and
-    /// nothing done to the chat, where that cannot be or is of no use.
-    fn kept_chat_to_ram(&mut self, id: &str) -> Result<bool, PagerError> {
+    /// Saves kept chat `id`, which is on the card, in RAM or in the folder for
+    /// chats. `false`, and nothing done to the chat, where that cannot be or
+    /// is of no use.
+    fn save_kept_chat(&mut self, id: &str) -> Result<bool, PagerError> {
         let Some((ctx, model, kv)) = self.table.get(id).and_then(|a| match a.state {
             AgentState::Resident { ctx } => Some((ctx, a.model.clone(), a.kv_cache)),
             _ => None,
@@ -272,8 +275,11 @@ impl<S: Substrate> Pager<S> {
         }) else {
             return Ok(false);
         };
-        // Saving takes a moment, so not without a chance that it fits.
         let about = (tokens.len() as u64).saturating_mul(entry.kv_per_token_for(kv));
+        if self.chat_disk.is_some() {
+            return self.save_chat_to_disk(id, ctx, &model, &digest, tokens, about);
+        }
+        // Saving takes a moment, so not without a chance that it fits.
         let chats: u64 = self
             .table
             .iter()
@@ -304,18 +310,27 @@ impl<S: Substrate> Pager<S> {
             took,
             "ram",
         )?;
-        self.destroy_context(id)?;
         Ok(true)
     }
 
     /// Drops the kept chat in RAM that was used longest ago. Returns whether
     /// there was one.
     pub(super) fn drop_oldest_chat_in_ram(&mut self) -> Result<bool, PagerError> {
-        let in_ram = |a: &Agent| matches!(a.state, AgentState::Suspended);
-        let Some(id) = self.oldest_kept_chat(in_ram) else {
+        // With a folder for them, no chat is in RAM.
+        if self.chat_disk.is_some() {
+            return Ok(false);
+        }
+        self.drop_oldest_waiting_chat("the RAM for saved images is full")
+    }
+
+    /// Drops the kept chat off the card that was used longest ago. Returns
+    /// whether there was one.
+    pub(super) fn drop_oldest_waiting_chat(&mut self, why: &str) -> Result<bool, PagerError> {
+        let waits = |a: &Agent| matches!(a.state, AgentState::Suspended);
+        let Some(id) = self.oldest_kept_chat(waits) else {
             return Ok(false);
         };
-        self.drop_kept_chat(&id, "the RAM for saved images is full")?;
+        self.drop_kept_chat(&id, why)?;
         Ok(true)
     }
 

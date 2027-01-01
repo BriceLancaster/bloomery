@@ -1,5 +1,5 @@
-//! A chat that waited for its next turn in RAM goes on as if it had stayed on
-//! the card, on the real llama.cpp and a tiny model of noise (CPU, no
+//! A chat that waited for its next turn in RAM, or in a folder on disk, goes on
+//! as if it had stayed on the card, on the real llama.cpp and a tiny model of noise (CPU, no
 //! download). It takes the likeliest token each time, so an image that held
 //! anything else would change its nonsense.
 #![cfg(feature = "llama")]
@@ -49,7 +49,7 @@ fn messages(name: &str, turn: usize) -> Vec<Value> {
 
 /// One test, because the backend starts once in a process.
 #[test]
-fn a_chat_goes_on_from_ram_as_it_would_have_on_the_card() {
+fn a_waiting_chat_goes_on_as_it_would_have_on_the_card() {
     let dir = fresh_dir("bloomery-llama-chats-in-ram");
     let journal = dir.join("j.jsonl");
     // A token is charged 56 KiB, so one context of 1,024 fits.
@@ -72,15 +72,16 @@ fn a_chat_goes_on_from_ram_as_it_would_have_on_the_card() {
     for (name, file) in &models {
         p.register_model(name, file, charged.clone(), None).unwrap();
     }
-    let (port, handle) = bloomery_daemon::http::serve_shared(Arc::new(Mutex::new(p)), 0);
+    let p = Arc::new(Mutex::new(p));
+    let (port, handle) = bloomery_daemon::http::serve_shared(Arc::clone(&p), 0);
     let addr = format!("127.0.0.1:{port}");
-    let loads = || {
-        let from_ram = |e: &Event| {
+    let loads = |tier: &str| {
+        let of_tier = |e: &Event| {
             matches!(e, Event::PagerOp { op: PagerOpKind::ResumeLoad, image_tier, .. }
-                if image_tier == "ram")
+                if image_tier == tier)
         };
         let events = replay(&journal).unwrap().into_iter();
-        events.filter(from_ram).count()
+        events.filter(of_tier).count()
     };
 
     for (name, _) in &models {
@@ -100,16 +101,29 @@ fn a_chat_goes_on_from_ram_as_it_would_have_on_the_card() {
         // And in turns with the others. A running state cannot go back from
         // an image, so such a model reads its chats again.
         let goes_back = *name == "plain";
-        let before = loads();
-        for turn in 0..3 {
-            for (i, chat) in CHATS.iter().enumerate() {
-                let (text, cached) = ask(&addr, name, &messages(chat, turn));
-                assert_eq!(text, alone[i * 3 + turn], "{name}: {chat} {turn}");
-                let reused = turn > 0 && goes_back;
-                assert_eq!(cached > 100, reused, "{name}: {chat} {turn}: {cached}");
+        for tier in ["ram", "nvme"] {
+            if tier == "nvme" {
+                let chats = dir.join("chats");
+                let _ = std::fs::create_dir(&chats);
+                let mut p = p.lock().unwrap();
+                p.release_gpu().unwrap();
+                assert_eq!(p.set_chat_disk(&chats, u64::MAX, 0).unwrap(), None);
             }
+            let before = loads(tier);
+            for turn in 0..3 {
+                for (i, chat) in CHATS.iter().enumerate() {
+                    let (text, cached) = ask(&addr, name, &messages(chat, turn));
+                    assert_eq!(text, alone[i * 3 + turn], "{name} {tier}: {chat} {turn}");
+                    let reused = turn > 0 && goes_back;
+                    assert_eq!(
+                        cached > 100,
+                        reused,
+                        "{name} {tier}: {chat} {turn}: {cached}"
+                    );
+                }
+            }
+            assert_eq!(loads(tier) - before, if goes_back { 6 } else { 0 });
         }
-        assert_eq!(loads() - before, if goes_back { 6 } else { 0 });
     }
     handle.shutdown();
     for (_, file) in &models {

@@ -1078,6 +1078,12 @@ impl<S: Substrate> Pager<S> {
                                 substrate_msg(&e)
                             ),
                         )?;
+                    } else if self.table.get(id).is_some_and(|a| a.one_call) {
+                        let took = u64::try_from(started.elapsed().as_millis());
+                        self.chat_was_loaded(image.len(), took.unwrap_or(u64::MAX));
+                        if let Image::Nvme(file) = image {
+                            self.images.keep_behind(id, digest, file, tokens);
+                        }
                     }
                 }
                 return Ok(ctx);
