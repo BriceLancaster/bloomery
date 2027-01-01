@@ -37,6 +37,7 @@ fn bounds() -> ExecBounds {
         find_result_cap: 100,
         run_output_cap_bytes: 64 * 1024,
         run_timeout_secs: 120,
+        run_path: Vec::new(),
     }
 }
 

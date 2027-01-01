@@ -6,7 +6,9 @@
 //! 30.6 and 61.1 s, each time told to retry in 30 s.
 //!
 //! Same fixture arithmetic as `pager_retry_after_test.rs`: weights 200 MiB,
-//! budget 270 MiB, two contexts do not fit together.
+//! budget 270 MiB, and an agent of 1,024 tokens leaves room for 256. A chat
+//! that fits there does not wait (`api_v1_beside_agents_test.rs`), so this
+//! one asks for more.
 
 mod common;
 
@@ -42,7 +44,7 @@ fn contended(tag: &str) -> (Mutex<Pager<FakeSubstrate>>, Arc<AtomicU64>, String)
 }
 
 fn chat(pager: &Mutex<Pager<FakeSubstrate>>) -> (u16, String) {
-    let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+    let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":400}"#;
     dispatch_v1_fake(pager, "POST", "/v1/chat/completions", body, None)
 }
 

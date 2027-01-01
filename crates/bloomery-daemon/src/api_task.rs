@@ -84,7 +84,7 @@ pub(crate) fn dispatch<S: Substrate + Send + 'static>(
     match (method, parts.as_slice()) {
         ("POST", ["agents", id, "task"]) => Some(create_task(pager, registry, memory, id, body)),
         ("GET", ["agents", id, "task"]) => Some(list_tasks(registry, id)),
-        ("GET", ["agents", _id, "task", task_id]) => Some(get_task(registry, task_id)),
+        ("GET", ["agents", id, "task", task_id]) => Some(get_task(registry, id, task_id)),
         ("DELETE", ["agents", id, "task", task_id]) => Some(forget_task(registry, id, task_id)),
         ("POST", ["agents", id, "task", task_id, "cancel"]) => {
             Some(cancel_task(registry, id, task_id))
@@ -257,8 +257,8 @@ fn create_task<S: Substrate + Send + 'static>(
     (202, Some(json!({"task_id": task_id})))
 }
 
-fn get_task(registry: &Arc<TaskRegistry>, task_id: &str) -> ApiResult {
-    match registry.get(task_id) {
+fn get_task(registry: &TaskRegistry, agent_id: &str, task_id: &str) -> ApiResult {
+    match registry.get_for(agent_id, task_id) {
         Some(result) => (
             200,
             Some(json!({

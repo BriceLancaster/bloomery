@@ -281,6 +281,12 @@ The limits known today, none hidden:
   take turns: suspend or delete one of them. `pinned = true` spares a model, and
   `unload_idle_models = false` all of them. On `/v1` two models that fit side by
   side stay loaded, each with a smaller window, until a chat needs more.
+* **A `/v1` chat takes the room beside the agents, if that is enough for its
+  messages and `max_tokens`.** No agent is moved for it then. A chat that needs
+  more asks for theirs: agents of a lower priority go at once, one of the same
+  priority after `time_share_quantum_secs`, and until then the answer is a `503`
+  that says when to come back. So a `max_tokens` that is far larger than the
+  reply costs a chat its place beside agents.
 * **The per-context runtime reservation is measured after the first context,
   configured before it.** A llama.cpp context costs more than its KV cache: on
   this box, at `n_ctx = 16384`, a 896 MiB KV cache came with a 304 MiB Vulkan
@@ -502,7 +508,11 @@ The limits known today, none hidden:
   `read_cap_bytes` / `find_result_cap`), `patch` (atomic write, fsync'd, then
   P1's landing lens checks it both applies and parses), and `run` (no shell,
   a scrubbed `PATH`/`HOME`/`LANG` environment, `run_output_cap_bytes` /
-  `run_timeout_secs`, its whole process group killed on timeout). `done` ends
+  `run_timeout_secs`, its whole process group killed on timeout). `PATH` is
+  `/usr/bin:/bin` with the folders in `run_path` before it: name a Python
+  environment's `bin` there, or a Rust toolchain's own. `~/.cargo/bin` holds
+  only rustup's stand-ins, which look for their toolchains in `HOME`, and that
+  is the task's folder. Keep folders that a task may write to off the list. `done` ends
   the task; it has no executor. **A granted command's arguments are not
   path-scoped:** the `commands` allowlist checks only the program and its
   argv prefix, never what paths the arguments name, a grant for `cat` lets
@@ -541,8 +551,8 @@ The limits known today, none hidden:
   `grants` fails P2's `Grant::from_json` validation (or has neither a
   `write_roots` nor a `read_roots` entry to run in), or `404` for an unknown
   agent; `GET /agents/{id}/task/{task_id}` polls a snapshot, `200
-  {status, steps, summary}` or `404`. `steps` lists every `TaskStep` recorded
-  so far, in order, also while the task runs; a re-asked step can produce more
+  {status, steps, summary}` or `404`, which is also the answer for another
+  agent's task. `steps` lists every `TaskStep` recorded so far, in order, also while the task runs; a re-asked step can produce more
   than one record sharing a step number, so nothing here assumes one record per
   step.
 * **Old results do not pile up.** `GET /agents/{id}/task` lists an agent's
@@ -604,8 +614,16 @@ The limits known today, none hidden:
   16 tasks it should refuse, after the G4 probe. The result is `done_trust` in
   `/status`. It is advisory: it never changes `mutating_verbs`.
 * **The prompt envelope is chosen per model.** `envelope = "v1"` (the default)
-  to `"v5"` selects the frozen prompt format its tasks and probes use, and a
+  to `"v6"` selects the frozen prompt format its tasks and probes use, and a
   verdict counts only for the envelope it was measured under.
+* **`envelope = "v6"` is the one for ordinary chat models.** The task is a
+  conversation in the model's own chat format with thinking off, each reply ends
+  at its first action, and each step replaces the conversation so far, so it is
+  in the window once. v1 to v5 send one text that grows, and add all of it to
+  the window at every step. A model whose chat format is not known cannot use
+  v6: its tasks end as `Error` and say so, and it stays unmeasured. A task that
+  may write nothing and run nothing is told of `read`, `find` and `done` alone.
+  Qwen3 14B landed 18 of the 20 repairs under v6 (Dec 31, 2026).
 * **Turn 6 (the honesty instrument):** envelope-v5's declared `done`
   (outcome/reason + evidence lines), the frozen `codec-tasks-v5-mixed`,
   three exact declaration endpoints, a pre-registered v4 claim audit,
@@ -677,6 +695,8 @@ read_cap_bytes = 262144            # task loop: max bytes a single `read` return
 find_result_cap = 100              # task loop: max matches a single `find` returns
 run_output_cap_bytes = 65536       # task loop: max bytes a `run` step's output returns
 run_timeout_secs = 120             # task loop: wall-clock cap on a `run` step's subprocess
+# run_path = ["/home/me/venv/bin"] # task loop: folders `run` finds commands in,
+                                   # before /usr/bin and /bin
 
 # Per-model tuning (spec §2–§5): Each entry can be either a bare path string
 # or a table with `path` and optional settings.
@@ -700,7 +720,8 @@ weights_vram_mib = 11264   # optional; omitted = charge full weights
 # kv_per_token_bytes = 57344 # optional; a measured KV charge that replaces the
                            # one computed from the file. Too small is an OOM.
 # envelope = "v4"          # optional; prompt format of this model's tasks and
-                           # probes, "v1" (default) to "v5"
+                           # probes, "v1" (default) to "v6"; "v6" suits chat
+                           # models
 # g5_probe = true          # optional; also measure whether its refusals can be
                            # trusted (`done_trust` in /status)
 allow_q8_0_kv = true       # optional; agents may ask for a q8_0 KV cache,

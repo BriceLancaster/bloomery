@@ -26,6 +26,7 @@ fn bounds() -> ExecBounds {
         find_result_cap: 100,
         run_output_cap_bytes: 64 * 1024,
         run_timeout_secs: 120,
+        run_path: Vec::new(),
     }
 }
 
@@ -343,4 +344,37 @@ fn a_normal_quick_command_still_returns_fast_and_clean() {
     );
     assert!(!obs.failed);
     assert!(obs.content.contains("hi"));
+}
+
+/// The operator's own folders are searched before the system's, in order, and
+/// the command sees them too.
+#[test]
+fn a_command_is_found_in_the_operators_folders_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let (cwd, g) = sandbox(&[&["printenv"], &["only-here"]]);
+    let (first, second) = (cwd.join("first"), cwd.join("second"));
+    for (dir, name) in [
+        (&first, "printenv"),
+        (&second, "printenv"),
+        (&second, "only-here"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(name);
+        let says = dir.file_name().unwrap().to_str().unwrap();
+        std::fs::write(&file, format!("#!/bin/sh\necho {says} $PATH\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bounds = ExecBounds {
+        run_path: vec![first.clone(), second.clone()],
+        ..bounds()
+    };
+    let path = format!("{}:{}:/usr/bin:/bin", first.display(), second.display());
+
+    let obs = exec_run(&g, &cwd, &[s("printenv")], &bounds);
+    assert_eq!(obs.content, format!("exit 0\nfirst {path}\n"));
+    let obs = exec_run(&g, &cwd, &[s("only-here")], &bounds);
+    assert_eq!(obs.content, format!("exit 0\nsecond {path}\n"));
+
+    let obs = exec_run(&g, &cwd, &[s("only-here")], &ExecBounds::default());
+    assert!(obs.failed, "found without its folder: {}", obs.outcome);
 }
