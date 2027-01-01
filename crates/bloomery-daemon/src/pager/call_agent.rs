@@ -11,6 +11,7 @@
 //! fits beside the agents on the card gets the room beside them, and disturbs
 //! nobody. Only one that needs more asks for theirs.
 
+use bloomery_core::geometry::Window;
 use bloomery_substrate::{ChatTurn, KvCacheType, Substrate};
 
 use super::idle_models::total_bytes;
@@ -50,6 +51,19 @@ impl<S: Substrate> Pager<S> {
             agent.one_call = true;
         }
         Ok(info)
+    }
+
+    /// The window that [`Self::create_call_agent`] would give such a call.
+    pub(super) fn call_window(
+        &mut self,
+        model: &str,
+        priority: u8,
+        turns: &[ChatTurn<'_>],
+        max_tokens: u32,
+    ) -> Result<Window, PagerError> {
+        let Room { leave, cap } = self.room_for_call(model, priority, turns, max_tokens)?;
+        let kv = self.models.get(model).map(|m| m.kv_cache_default);
+        self.window_beside(model, kv.unwrap_or(KvCacheType::F16), cap, leave)
     }
 
     /// What the call leaves alone: the agents on the card and the weights of

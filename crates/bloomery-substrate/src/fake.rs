@@ -94,6 +94,8 @@ pub struct FakeSubstrate {
     image_format: String,
     /// See [`Self::save_images_to_files`].
     image_files: bool,
+    /// See [`Self::stream_images`].
+    streams: bool,
     /// See [`Self::run_weights_elsewhere`].
     weights_elsewhere: bool,
     /// See [`Self::fail_contexts_until_reload`]; `Some(curable)`.
@@ -140,6 +142,7 @@ impl FakeSubstrate {
             fail_next_prefill: None,
             image_format: "fake".to_string(),
             image_files: false,
+            streams: false,
             weights_elsewhere: false,
             contexts_fail: None,
             reload_recovers: false,
@@ -192,6 +195,12 @@ impl FakeSubstrate {
     /// Makes this fake write its images to files itself, the way Basalt does.
     pub fn save_images_to_files(&mut self) {
         self.image_files = true;
+    }
+
+    /// Makes [`Substrate::stream_state_to`] write a file, the way llama.cpp
+    /// does, while `save_state` still hands over the bytes.
+    pub fn stream_images(&mut self) {
+        self.streams = true;
     }
 
     /// Makes [`Substrate::weights_in_process`] say no, the way Basalt does.
@@ -555,6 +564,20 @@ impl Substrate for FakeSubstrate {
         })
     }
 
+    fn shared_prefix_of(
+        &self,
+        _m: ModelHandle,
+        held: &[i32],
+        prompt: &str,
+    ) -> Option<SharedPrefix> {
+        let same = held.iter().zip(prompt.bytes());
+        self.rewinds.then(|| SharedPrefix {
+            shared: same.take_while(|(a, b)| **a == i32::from(*b)).count(),
+            held: held.len(),
+            prompt: prompt.len(),
+        })
+    }
+
     fn render_chat(&mut self, _turns: &[ChatTurn<'_>]) -> Result<Option<String>, SubstrateError> {
         self.chat_template.clone().map_err(SubstrateError::Template)
     }
@@ -607,6 +630,25 @@ impl Substrate for FakeSubstrate {
         let bytes = self.save_state(c)?;
         std::fs::write(path, &bytes).map_err(|e| SubstrateError::State(e.to_string()))?;
         Ok(Some(bytes.len() as u64))
+    }
+
+    fn stream_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        if !self.streams {
+            return self.save_state_to(c, path);
+        }
+        self.log(format!("stream_state:c{c}"));
+        if let Some(msg) = self.fail_next_save.take() {
+            return Err(SubstrateError::State(msg));
+        }
+        let history = self.history.get(&c);
+        let held = history
+            .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+        std::fs::write(path, held).map_err(|e| SubstrateError::State(e.to_string()))?;
+        Ok(Some(held.len() as u64))
     }
 
     fn load_state(&mut self, c: CtxHandle, bytes: &[u8]) -> Result<(), SubstrateError> {

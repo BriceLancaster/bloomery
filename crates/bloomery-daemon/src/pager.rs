@@ -27,6 +27,7 @@
 
 mod anonymous_wait;
 mod call_agent;
+mod chat_disk;
 mod codec_gate;
 mod context_reload;
 mod drift_watch;
@@ -70,6 +71,7 @@ use journal as jrnl;
 use memory_loss::is_context_gone;
 use status::bound_by_str;
 
+pub use chat_disk::FREE_RESERVE as CHAT_DISK_RESERVE;
 pub use codec_gate::{CodecGateResult, RefusalGateResult};
 pub use drift_watch::BlessError;
 pub use error::PagerError;
@@ -314,6 +316,8 @@ pub struct Pager<S: Substrate> {
     priority_hold: Option<priority_hold::PriorityHold>,
     /// See [`Pager::set_kept_chats`].
     kept_chats: usize,
+    /// See [`Pager::set_chat_disk`].
+    chat_disk: Option<chat_disk::ChatDisk>,
     /// See [`Pager::set_unload_idle_models`].
     unload_idle_models: bool,
     /// Where agents are kept over a restart; see [`Pager::keep_agents`].
@@ -430,6 +434,7 @@ impl<S: Substrate> Pager<S> {
             engine_window: None,
             priority_hold: None,
             kept_chats: 0,
+            chat_disk: None,
             unload_idle_models: false,
             agent_files: None,
             waiting_since: HashMap::new(),
@@ -1221,8 +1226,12 @@ impl<S: Substrate> Pager<S> {
         jrnl::infer_started(&mut self.journal, id, prompt)?;
         self.republish_status(Some(format!("infer {id}")));
         let heard = std::cell::Cell::new(false);
+        let started = Instant::now();
+        let first_after = std::cell::Cell::new(None);
         let mut say = |text: &str| {
-            heard.set(true);
+            if !heard.replace(true) {
+                first_after.set(Some(started.elapsed()));
+            }
             if let Some(on_text) = on_text.as_mut() {
                 on_text(text);
             }
@@ -1292,6 +1301,10 @@ impl<S: Substrate> Pager<S> {
         };
         // What the context held already cost nothing this time.
         let read = (verified.prompt_tokens).saturating_sub(reused.get().unwrap_or(0));
+        if let Some(after) = first_after.get() {
+            let after_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+            self.prompt_was_read(&model, read, after_ms);
+        }
         let charged = u64::from(read).saturating_add(u64::from(verified.completion_tokens));
         let agent = self
             .table

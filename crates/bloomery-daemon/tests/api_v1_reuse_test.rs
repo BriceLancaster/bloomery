@@ -120,8 +120,9 @@ fn another_chat_leaves_a_kept_one_alone_while_there_is_room() {
 }
 
 /// Kept chats are a convenience. Whatever else wants the room gets it at
-/// once, without the wait or the refusal that an agent would mean, and
-/// nothing is saved for them.
+/// once, without the wait or the refusal that an agent would mean. Without
+/// RAM for saved images nothing is saved for them
+/// (`api_v1_chats_in_ram_test.rs` has it with).
 #[test]
 fn a_kept_chat_makes_room_for_anything_else() {
     type Need = fn(&Shared);
@@ -153,6 +154,7 @@ fn a_kept_chat_makes_room_for_anything_else() {
     ];
     for (what, need) in needs {
         let (pager, journal) = setup(&format!("bloomery-reuse-room-{what}"), true);
+        pager.lock().unwrap().set_image_ram_bytes(0);
         ask(&pager, &[RULES], None);
         let kept = agents(&pager)[0].0.clone();
         need(&pager);

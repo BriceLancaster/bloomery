@@ -205,6 +205,12 @@ struct SpillEntry {
     file: ImageFile,
 }
 
+/// An image that was loaded and may serve again, with the tokens it holds.
+struct Behind {
+    entry: SpillEntry,
+    tokens: Vec<i32>,
+}
+
 /// An image on its way from the store into a context.
 #[derive(Debug)]
 pub enum Image {
@@ -249,6 +255,9 @@ pub struct ImageStore {
     /// One token log per image, under the same digest rule: a log saved
     /// under another model's weights is a different tokenizer's tokens.
     token_logs: HashMap<String, TokenLog>,
+    /// Images of chats that are on the card again and still hold their
+    /// beginning; see [`ImageStore::keep_behind`].
+    behind: HashMap<String, Behind>,
     spill_dir: PathBuf,
     /// A lock on `spill_dir`, held while this store is open, so that another
     /// daemon started on it leaves its files alone. `None` when that other
@@ -294,6 +303,7 @@ impl ImageStore {
             next_age: 0,
             spilled: HashMap::new(),
             token_logs: HashMap::new(),
+            behind: HashMap::new(),
             spill_dir: spill_dir.to_path_buf(),
             _lock: lock,
         })
@@ -352,6 +362,17 @@ impl ImageStore {
     /// after. A new store has no limit.
     pub fn set_ram_limit(&mut self, bytes: u64) {
         self.ram_limit = bytes;
+    }
+
+    /// How large `id`'s image in RAM is, 0 without one.
+    pub fn len_in_ram(&self, id: &str) -> u64 {
+        self.ram.get(id).map_or(0, |e| e.bytes.len() as u64)
+    }
+
+    /// What the RAM tier could still take.
+    pub fn ram_left(&self) -> u64 {
+        let held = self.ram.values().map(|e| e.bytes.len() as u64).sum::<u64>();
+        self.ram_limit.saturating_sub(held)
     }
 
     /// Whether an image of `len` bytes may stay in RAM, once the older ones
@@ -442,6 +463,55 @@ impl ImageStore {
         self.put_tokens(id, digest, tokens);
     }
 
+    /// [`ImageStore::put_file`] for a file somewhere else than in this
+    /// store's folder.
+    pub fn put_file_at(
+        &mut self,
+        id: &str,
+        digest: &str,
+        path: PathBuf,
+        len: u64,
+        tokens: Vec<i32>,
+    ) {
+        self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
+        self.put_tokens(id, digest, Some(tokens));
+    }
+
+    /// Keeps the file that `id` was just loaded from, which holds `tokens`:
+    /// while the conversation only grows, it stays right for its beginning.
+    pub fn keep_behind(&mut self, id: &str, digest: &str, file: ImageFile, tokens: Vec<i32>) {
+        let digest = digest.to_string();
+        let entry = SpillEntry { digest, file };
+        self.behind.insert(id.to_string(), Behind { entry, tokens });
+    }
+
+    /// The tokens in the file that [`ImageStore::keep_behind`] kept for `id`.
+    pub fn behind(&self, id: &str) -> Option<&[i32]> {
+        self.behind.get(id).map(|b| b.tokens.as_slice())
+    }
+
+    /// Makes that file `id`'s image again. `false`, and no such file any
+    /// more, if it is not there as it was.
+    pub fn behind_to_front(&mut self, id: &str) -> bool {
+        let Some(Behind { entry, tokens }) = self.behind.remove(id) else {
+            return false;
+        };
+        let on_disk = std::fs::metadata(&entry.file.path);
+        let is_whole = on_disk.is_ok_and(|found| found.len() == entry.file.len);
+        if is_whole {
+            self.put_tokens(id, &entry.digest, Some(tokens));
+            self.spilled.insert(id.to_string(), entry);
+        }
+        is_whole
+    }
+
+    /// What `id`'s files take on disk.
+    pub fn len_in_files(&self, id: &str) -> u64 {
+        let behind = self.behind.get(id).map(|b| &b.entry);
+        let files = self.spilled.get(id).into_iter().chain(behind);
+        files.map(|entry| entry.file.len).sum()
+    }
+
     /// Puts an image that [`ImageStore::take`] gave out back into its tier.
     pub fn put_back(&mut self, id: &str, digest: &str, image: Image) {
         match image {
@@ -493,6 +563,7 @@ impl ImageStore {
     pub fn drop_image(&mut self, id: &str) {
         self.ram.remove(id);
         self.spilled.remove(id);
+        self.behind.remove(id);
         self.put_tokens(id, "", None);
     }
 

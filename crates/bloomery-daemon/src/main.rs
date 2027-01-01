@@ -93,6 +93,31 @@ fn keep_agents<S: bloomery_substrate::Substrate>(
     }
 }
 
+/// Has finished chats wait in the folder that the config names. One that is
+/// missing now may turn up later, so it is no reason not to start.
+#[cfg(feature = "llama")]
+fn keep_chats_on_disk<S: bloomery_substrate::Substrate>(
+    pager: &mut bloomery_daemon::pager::Pager<S>,
+    config: &Config,
+) {
+    let Some(dir) = &config.kept_chats_dir else {
+        return;
+    };
+    if !dir.is_absolute() {
+        fail(format!(
+            "kept_chats_dir has to be a whole path, not {}",
+            dir.display()
+        ));
+    }
+    let limit = config.kept_chats_disk_mib.saturating_mul(1024 * 1024);
+    let reserve = bloomery_daemon::pager::CHAT_DISK_RESERVE;
+    match pager.set_chat_disk(dir, limit, reserve) {
+        Ok(None) => println!("bloomery-daemon: finished chats wait in {}", dir.display()),
+        Ok(Some(why)) => eprintln!("bloomery-daemon: {why}"),
+        Err(e) => fail(format!("failed to write the journal: {e}")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config_path = parse_config_path(&args).unwrap_or_else(|e| fail(e));
@@ -248,6 +273,7 @@ fn run_llama(config: Config, journal: Journal) -> ! {
     pager.set_ctx_overhead_bytes(config.ctx_overhead_mib.saturating_mul(1024 * 1024));
     pager.set_image_ram_bytes(config.image_ram_mib.saturating_mul(1024 * 1024));
     pager.set_kept_chats(config.kept_chats);
+    keep_chats_on_disk(&mut pager, &config);
     pager.set_unload_idle_models(config.unload_idle_models);
     pager.set_boot_tag(std::time::SystemTime::now());
     pager.set_digest_cache(&config.data_dir.join("model-digests.json"));

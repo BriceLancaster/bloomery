@@ -41,6 +41,7 @@ mod reuse;
 mod sampling;
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
@@ -69,6 +70,25 @@ const CRATE_VERSION: &str = "0.1.161";
 /// The single sequence every bloomery context uses. Phase 1 gives each agent
 /// its own context, so per-context state is exactly sequence 0's state.
 const SEQ_ID: i32 = 0;
+
+/// What llama.cpp begins a sequence's file with (`LLAMA_STATE_SEQ_MAGIC`).
+/// The bytes of a `save_state` begin with a small count.
+const STREAMED_MAGIC: u32 = 0x6767_7371;
+
+/// What is in front of the state in such a file: the magic, a version, the
+/// number of tokens, and two of them. Ours are no tokens but the two halves of
+/// the file's length, because llama.cpp ends the process over a file that is
+/// too short.
+const STREAMED_HEAD: usize = 20;
+
+/// The length that a streamed image says it has. `None` for other files.
+fn streamed_len(head: &[u8; STREAMED_HEAD]) -> Option<u64> {
+    let word = |n: usize| u32::from_ne_bytes([head[n], head[n + 1], head[n + 2], head[n + 3]]);
+    (word(0) == STREAMED_MAGIC).then(|| match word(8) {
+        2 => u64::from(word(12)) | u64::from(word(16)) << 32,
+        _ => 0,
+    })
+}
 
 /// Flags for every state call. `empty()` on purpose: `ON_DEVICE` would keep
 /// the bytes in GPU buffers where the host cannot read them, which is the
@@ -519,6 +539,22 @@ impl Substrate for LlamaSubstrate {
         })
     }
 
+    /// A running state only goes back to where one was set aside, and an
+    /// image does not hold that.
+    fn shared_prefix_of(&self, m: ModelHandle, held: &[i32], prompt: &str) -> Option<SharedPrefix> {
+        let model = self.models.get(&m)?.borrow_owner();
+        if reuse::has_running_state(model) {
+            return None;
+        }
+        let prompt = tokenize(model, prompt, true);
+        let same = held.iter().zip(&prompt).take_while(|(a, b)| **a == b.0);
+        Some(SharedPrefix {
+            shared: same.count(),
+            held: held.len(),
+            prompt: prompt.len(),
+        })
+    }
+
     /// Serialize this context's sequence-0 KV state.
     ///
     /// Size-bounded by construction: the buffer is allocated at exactly the
@@ -558,6 +594,79 @@ impl Substrate for LlamaSubstrate {
                 )));
             }
             Ok(image)
+        })
+    }
+
+    /// llama.cpp writes the image layer by layer, so no whole copy of it is
+    /// ever in RAM. Its errors reach us as a length of zero or a file that is
+    /// too short: the last bytes are only written when it closes the file.
+    fn stream_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        self.read_again(c)?;
+        let arena = self.ctx_arena(c)?;
+        let written = arena.with_dependent_mut(|_, contexts| {
+            let ctx = contexts
+                .get_mut(&c)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+            ctx.state_seq_save_file(path, SEQ_ID, &[LlamaToken(0); 2])
+                .map_err(|e| SubstrateError::State(format!("writing the image: {e}")))
+        });
+        let on_disk = std::fs::metadata(path).map_or(0, |m| m.len());
+        let finished = written.and_then(|len| {
+            if len as u64 != on_disk {
+                return Err(SubstrateError::State(format!(
+                    "only {on_disk} of the image's {len} bytes were written"
+                )));
+            }
+            // Until here the file says 0, so a part of one is never taken
+            // for a whole one.
+            let file = std::fs::OpenOptions::new().write(true).open(path);
+            file.and_then(|mut f| {
+                f.seek(SeekFrom::Start(STREAMED_HEAD as u64 - 8))?;
+                f.write_all(&(on_disk as u32).to_ne_bytes())?;
+                f.write_all(&((on_disk >> 32) as u32).to_ne_bytes())
+            })
+            .map_err(|e| SubstrateError::State(format!("writing the image: {e}")))
+        });
+        if finished.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        finished.map(|()| Some(on_disk))
+    }
+
+    /// Reads both kinds of file: one from [`Self::stream_state_to`], layer by
+    /// layer, and the bytes of a [`Self::save_state`].
+    fn load_state_from(&mut self, c: CtxHandle, path: &Path) -> Result<(), SubstrateError> {
+        let unreadable = |e| SubstrateError::State(format!("reading the image: {e}"));
+        let mut file = std::fs::File::open(path).map_err(unreadable)?;
+        let on_disk = file.metadata().map_err(unreadable)?.len();
+        let mut head = [0; STREAMED_HEAD];
+        let has_head = file.read_exact(&mut head).is_ok();
+        let Some(len) = has_head.then(|| streamed_len(&head)).flatten() else {
+            let bytes = std::fs::read(path).map_err(unreadable)?;
+            return self.load_state(c, &bytes);
+        };
+        if len != on_disk {
+            return Err(SubstrateError::State(format!(
+                "state seq {STATE_SIZE_MISMATCH} on load: the image has {on_disk} bytes, not {len}"
+            )));
+        }
+        self.ctx_tokens.remove(&c);
+        self.unread.remove(&c);
+        self.checkpoints.remove(&c);
+        let arena = self.ctx_arena(c)?;
+        arena.with_dependent_mut(|_, contexts| {
+            let ctx = contexts
+                .get_mut(&c)
+                .ok_or_else(|| SubstrateError::Context(format!("unknown context handle {c}")))?;
+            ctx.state_seq_load_file(path, SEQ_ID, 2)
+                .map(|_| ())
+                .map_err(|e| {
+                    SubstrateError::State(format!("state seq {STATE_SIZE_MISMATCH} on load: {e}"))
+                })
         })
     }
 

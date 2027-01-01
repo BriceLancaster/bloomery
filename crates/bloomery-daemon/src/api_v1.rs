@@ -669,7 +669,7 @@ fn resume_kept_chat<S: Substrate>(
 ) -> Option<(String, (Template, ChatPrompt))> {
     let any = p.any_kept_chat(model)?;
     let prompt = chat_prompt(p, &any, turns).ok()?;
-    let id = p.take_kept_chat(model, &prompt.1.text, max_tokens)?;
+    let id = p.take_kept_chat(model, &prompt.1.text, turns, max_tokens)?;
     Some((id, prompt))
 }
 

@@ -310,6 +310,18 @@ pub trait Substrate {
         None
     }
 
+    /// The same for a context that is gone, held `tokens`
+    /// ([`Self::context_tokens`]) and can come back from its image. `None`
+    /// also where such a context could not go back to where the two part.
+    fn shared_prefix_of(
+        &self,
+        _m: ModelHandle,
+        _tokens: &[i32],
+        _prompt: &str,
+    ) -> Option<SharedPrefix> {
+        None
+    }
+
     /// [`Self::infer_with`] with nobody listening and nothing to end it early.
     fn infer(
         &mut self,
@@ -388,6 +400,18 @@ pub trait Substrate {
     ) -> Result<Option<u64>, SubstrateError> {
         let _ = (c, path);
         Ok(None)
+    }
+
+    /// [`Self::save_state_to`] for a substrate that hands its images over in
+    /// RAM but can also write one to a file piece by piece, for when there is
+    /// no RAM to spare. `None` where it cannot. What it writes,
+    /// [`Self::load_state_from`] reads.
+    fn stream_state_to(
+        &mut self,
+        c: CtxHandle,
+        path: &std::path::Path,
+    ) -> Result<Option<u64>, SubstrateError> {
+        self.save_state_to(c, path)
     }
 
     /// [`Self::load_state`] from the file at `path`, which stays as it is

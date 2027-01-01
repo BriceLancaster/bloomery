@@ -581,6 +581,11 @@ fn default_kept_chats() -> usize {
     4
 }
 
+/// A dozen long conversations with a model of 14B.
+fn default_kept_chats_disk_mib() -> u64 {
+    16384
+}
+
 /// Long enough for a project put aside, short enough that forgotten agents
 /// do not fill the disk with their images.
 fn default_agent_keep_days() -> u64 {
@@ -753,14 +758,24 @@ pub struct Config {
     #[serde(default = "default_ctx_overhead_mib")]
     pub ctx_overhead_mib: u64,
     /// RAM the images of evicted llama.cpp agents may take, in MiB. Past it
-    /// the oldest go to `images/` on disk; 0 keeps none in RAM. Basalt
-    /// agents are always saved to disk.
+    /// the oldest go to `images/` on disk; 0 keeps none in RAM. Kept chats
+    /// use what the agents leave of it. Basalt agents are always saved to
+    /// disk.
     #[serde(default = "default_image_ram_mib")]
     pub image_ram_mib: u64,
-    /// How many finished `/v1` chats a llama.cpp model keeps in VRAM at most
-    /// for their next turn, while nothing else needs the room. 0 for none.
+    /// How many finished `/v1` chats of llama.cpp models are kept at most for
+    /// their next turn: in VRAM while nothing else needs the room, then in
+    /// RAM or in `kept_chats_dir`. 0 for none.
     #[serde(default = "default_kept_chats")]
     pub kept_chats: usize,
+    /// A folder where finished chats wait for their next turn instead of in
+    /// RAM, for example on a second drive. It has to exist: while it does
+    /// not, chats are read again and go nowhere else. None for RAM.
+    #[serde(default)]
+    pub kept_chats_dir: Option<PathBuf>,
+    /// How much the chats in `kept_chats_dir` may take, in MiB.
+    #[serde(default = "default_kept_chats_disk_mib")]
+    pub kept_chats_disk_mib: u64,
     /// How long an agent that nobody uses is kept over restarts, in days. 0
     /// ends every agent with the daemon, and writes none of them down.
     #[serde(default = "default_agent_keep_days")]
