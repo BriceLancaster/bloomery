@@ -1,5 +1,9 @@
 //! MCP generate_image must honor notifications/cancelled and interrupt ComfyUI.
 
+#[path = "common/script.rs"]
+mod script;
+
+use script::write_script;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -67,14 +71,10 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &str) {
 
 fn write_fake_nvidia_smi(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("nvidia-smi");
-    std::fs::write(
+    write_script(
         &path,
         "#!/bin/sh\ncase \"$*\" in\n  *compute-apps*) echo \"\" ;;\n  *) echo 200 ;;\nesac\n",
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    );
     path
 }
 

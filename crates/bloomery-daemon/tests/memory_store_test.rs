@@ -208,3 +208,14 @@ fn retention_evicts_contradicted_oldest_first_then_verified_oldest() {
     reloaded_ids.sort();
     assert_eq!(reloaded_ids, vec!["v2".to_string(), "v3".to_string()]);
 }
+
+/// Episodes quote goals and patches, which are for this user only.
+#[test]
+fn nobody_else_can_read_a_new_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = fresh_dir("private").join("episodes.jsonl");
+    let mut store = MemoryStore::load(&path).unwrap();
+    store.mint(ep("e1", "g1", 1), 10).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+}

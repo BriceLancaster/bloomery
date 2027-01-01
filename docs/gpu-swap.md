@@ -459,7 +459,10 @@ of its steps.
 A daemon that runs llama.cpp models in its own process waits on the same
 lock, with the same settings. A request that waits longer than `hold_secs`
 answers `502` with the code `gpu_swap_timeout` (`basalt_unavailable` in
-native Basalt mode).
+native Basalt mode). One that set `X-Bloomery-Max-Wait-Ms` gives up when that
+is over, with `503 queue_timeout`, and one whose client left ends at once. Only
+what manages agents and models is then still done: a `DELETE` waits out the
+swap. A Basalt that is being brought back for such a request goes on loading.
 
 ## Daemon passthrough
 

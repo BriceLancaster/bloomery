@@ -12,6 +12,9 @@
 //! or the operator's `allow_unprofiled` override) each leave a different,
 //! checkable record.
 
+#[path = "../../bloomery-swap/tests/common/script.rs"]
+mod script;
+
 use bloomery_core::journal::{replay, Event, Journal};
 use bloomery_core::profile::Profile;
 use bloomery_daemon::agents::ImageStore;
@@ -19,6 +22,7 @@ use bloomery_daemon::config::Tier;
 use bloomery_daemon::pager::{Pager, PagerError};
 use bloomery_daemon::post::{PostError, PostRunner};
 use bloomery_substrate::fake::FakeSubstrate;
+use script::write_script;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -697,17 +701,10 @@ fn post_runner_new_honors_its_configured_probe_timeout() {
     let marker = dir.join(format!("marker-{}-{}", std::process::id(), line!()));
     let script = dir.join(format!("slow-python-{}-{}.sh", std::process::id(), line!()));
     let _ = std::fs::remove_file(&marker);
-    std::fs::write(
+    write_script(
         &script,
-        format!("#!/bin/sh\nsleep 1\necho x > {}\n", marker.display()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&script).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&script, perm).unwrap();
-    }
+        &format!("#!/bin/sh\nsleep 1\necho x > {}\n", marker.display()),
+    );
 
     let runner = PostRunner::new(
         script.display().to_string(),

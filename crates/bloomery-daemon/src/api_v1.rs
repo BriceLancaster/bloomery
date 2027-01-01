@@ -282,7 +282,9 @@ fn lock_pager_for_chat<'a, S: Substrate>(
     let turn = client
         .turn()
         .map_err(|refused| V1Result::json(503, refused.body(true)))?;
-    let pager = swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+    let lock = swap_gate::lock_when_clear_or(pager, &client.patience());
+    let pager = lock.map_err(|fault| match fault {
+        LockFault::GaveUp => V1Result::json(503, client.gave_up().body(true)),
         LockFault::Poisoned => poisoned_v1(),
         LockFault::Unavailable { message, code } => {
             V1Result::json(502, swap_gate::unavailable_body(&message, code))
@@ -902,6 +904,11 @@ fn map_error(e: &PagerError, bound_by: Option<&str>) -> (u16, Value) {
                 e.to_string(),
                 None,
             ),
+        ),
+        // Only a native route deletes an agent that has a file.
+        PagerError::NotDeleted { .. } => (
+            500,
+            error_envelope("server_error", "agent_not_deleted", e.to_string(), None),
         ),
         PagerError::Unprofiled(model) => (
             422,

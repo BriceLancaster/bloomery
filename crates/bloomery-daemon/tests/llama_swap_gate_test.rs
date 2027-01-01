@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bloomery_core::journal::Journal;
 use bloomery_daemon::agents::ImageStore;
@@ -45,16 +45,24 @@ fn hold_lock(path: &Path) -> SwapLock {
 }
 
 fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
+    answer(send(port, method, path, "", body))
+}
+
+fn send(port: u16, method: &str, path: &str, header: &str, body: &str) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
+    stream
+}
+
+fn answer(mut stream: TcpStream) -> (u16, String) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).unwrap();
     let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -190,5 +198,146 @@ fn a_queued_request_does_not_run_inside_a_swap_that_started_meanwhile() {
     for request in queued {
         assert_eq!(request.join().unwrap().0, 200);
     }
+    handle.shutdown();
+}
+
+const INFER: &str = r#"{"prompt":"hi","max_tokens":8}"#;
+const AGENT: &str = r#"{"model":"qwen"}"#;
+
+fn new_agent(port: u16) -> String {
+    let (status, body) = http(port, "POST", "/agents", AGENT);
+    assert_eq!(status, 201, "{body}");
+    let agent: serde_json::Value = serde_json::from_str(&body).unwrap();
+    agent["id"].as_str().unwrap().to_string()
+}
+
+fn status(port: u16) -> serde_json::Value {
+    serde_json::from_str(&http(port, "GET", "/status", "").1).unwrap()
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whoever is behind it gets the turn while the swap still runs.
+#[test]
+fn a_client_that_leaves_during_a_swap_gives_its_turn_back() {
+    let (port, handle, lock_path) = serve("bloomery-llama-gate-left", 60);
+    let agent = new_agent(port);
+    let lock = hold_lock(&lock_path);
+    let infer = format!("/agents/{agent}/infer");
+    for (path, body) in [("/v1/chat/completions", CHAT), (infer.as_str(), INFER)] {
+        let client = send(port, "POST", path, "", body);
+        until("it never had the turn", || {
+            status(port)["queue"]["busy"] == true
+        });
+        drop(client);
+        until("it kept the turn", || {
+            status(port)["queue"]["busy"] == false
+        });
+    }
+    // This one stands in no line. Nobody would ever hear of its agent.
+    let client = send(port, "POST", "/agents", "", AGENT);
+    thread::sleep(Duration::from_millis(200));
+    drop(client);
+    thread::sleep(Duration::from_millis(300));
+    drop(lock);
+    assert!(handle.drain(Instant::now() + Duration::from_secs(5)));
+    handle.shutdown();
+    let journal = lock_path.with_file_name("j.jsonl");
+    let events = bloomery_core::journal::replay(&journal).unwrap();
+    use bloomery_core::journal::Event;
+    let made = |e: &&Event| matches!(e, Event::AgentCreated { .. });
+    assert_eq!(events.iter().filter(made).count(), 1);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::InferStarted { .. })));
+}
+
+/// Deleting is done all the same: whoever asked for it wants the agent gone.
+#[test]
+fn a_delete_waits_out_the_swap_though_its_client_left() {
+    let (port, handle, lock_path) = serve("bloomery-llama-gate-delete", 60);
+    let agent = new_agent(port);
+    let lock = hold_lock(&lock_path);
+    let client = send(port, "DELETE", &format!("/agents/{agent}"), "", "");
+    until("it never had the turn", || {
+        status(port)["queue"]["busy"] == true
+    });
+    drop(client);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(status(port)["agents"].as_array().unwrap().len(), 1);
+    drop(lock);
+    until("the agent is still there", || {
+        status(port)["agents"].as_array().unwrap().is_empty()
+    });
+    handle.shutdown();
+}
+
+#[test]
+fn a_requests_own_limit_counts_during_a_swap() {
+    let (port, handle, lock_path) = serve("bloomery-llama-gate-limit", 60);
+    let agent = new_agent(port);
+    let lock = hold_lock(&lock_path);
+    let limit = "X-Bloomery-Max-Wait-Ms: 300\r\n";
+    for (method, path, body) in [
+        ("POST", "/v1/chat/completions", CHAT),
+        ("POST", &format!("/agents/{agent}/infer"), INFER),
+        ("DELETE", &format!("/agents/{agent}"), ""),
+        ("POST", "/agents", AGENT),
+    ] {
+        let started = Instant::now();
+        let (status, body) = answer(send(port, method, path, limit, body));
+        let took = started.elapsed();
+        assert_eq!(status, 503, "{method} {path}: {body}");
+        assert!(body.contains("queue_timeout"), "{method} {path}: {body}");
+        assert!(
+            took >= Duration::from_millis(300),
+            "{method} {path}: {took:?}"
+        );
+        assert!(took < Duration::from_secs(3), "{method} {path}: {took:?}");
+    }
+    let (status, body) = answer(send(
+        port,
+        "POST",
+        "/agents",
+        "X-Bloomery-Max-Wait-Ms: soon\r\n",
+        AGENT,
+    ));
+    assert_eq!(status, 400, "{body}");
+    drop(lock);
+    // Nothing was done for any of them, and a limit is no reason to refuse
+    // what need not wait.
+    let limit = "X-Bloomery-Max-Wait-Ms: 0\r\n";
+    let path = format!("/agents/{agent}");
+    assert_eq!(answer(send(port, "POST", "/agents", limit, AGENT)).0, 201);
+    assert_eq!(answer(send(port, "DELETE", &path, limit, "")).0, 204);
+    handle.shutdown();
+}
+
+/// Not the whole limit once more when the turn comes.
+#[test]
+fn the_line_and_the_swap_share_a_requests_limit() {
+    let (port, handle, lock_path) = serve("bloomery-llama-gate-share", 60);
+    let _lock = hold_lock(&lock_path);
+    let limited = |ms: u32| {
+        let limit = format!("X-Bloomery-Max-Wait-Ms: {ms}\r\n");
+        send(port, "POST", "/v1/chat/completions", &limit, CHAT)
+    };
+    let first = limited(1_000);
+    until("it never had the turn", || {
+        status(port)["queue"]["busy"] == true
+    });
+    let started = Instant::now();
+    let second = limited(1_500);
+    assert_eq!(answer(first).0, 503);
+    assert_eq!(answer(second).0, 503);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1_400), "{took:?}");
+    assert!(took < Duration::from_millis(2_200), "{took:?}");
     handle.shutdown();
 }

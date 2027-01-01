@@ -43,7 +43,7 @@ use crate::passthrough::PassthroughConfig;
 use crate::queue::{self, Rank, Ticket, TurnQueue, Use};
 use crate::request_guard::{self, HttpConfig};
 use crate::swap::SwapContext;
-use crate::swap_gate::{self, SwapGateConfig};
+use crate::swap_gate::{self, LockFault, SwapGateConfig};
 use crate::task::TaskRegistry;
 
 /// For the tasks that only move bytes. Everything that computes or waits for
@@ -556,12 +556,16 @@ async fn answer<S: Substrate + Send + 'static>(
 
     let is_v1 = segments.first().is_some_and(|first| first == "v1");
     let used = queue::uses_model(&method, &segments);
+    let limits = if used.is_some() || swap_gate::native_inference_request(&method, &segments) {
+        match queue::Limits::read(&head.headers) {
+            Ok(limits) => limits,
+            Err(why) => return json(400, &why.body(is_v1)),
+        }
+    } else {
+        queue::Limits::default()
+    };
     let ticket = match (used, app.queue.as_ref()) {
         (Some(used), Some(queue)) => {
-            let limits = match queue::Limits::read(&head.headers) {
-                Ok(limits) => limits,
-                Err(why) => return json(400, &why.body(is_v1)),
-            };
             let (rank, is_limited) = match used {
                 Use::Control => (Rank::Control, false),
                 Use::Reply(agent) => {
@@ -576,7 +580,6 @@ async fn answer<S: Substrate + Send + 'static>(
             Some(Ticket {
                 queue: Arc::clone(queue),
                 rank,
-                max_wait: limits.max_wait,
                 is_limited,
             })
         }
@@ -586,7 +589,9 @@ async fn answer<S: Substrate + Send + 'static>(
     let left = StopFlag::new();
     let leaving = Leaving::new(left.clone());
     let (send, answer) = oneshot::channel();
-    let client = Client::new(left, is_probe, send).with_ticket(ticket);
+    let client = Client::new(left, is_probe, send)
+        .with_max_wait(limits.max_wait)
+        .with_ticket(ticket);
     let respond = move |client: &Client| {
         if method == "GET" && segments.as_slice() == ["health"] {
             return json(200, &native_health(app.native_gate.as_ref()));
@@ -596,10 +601,15 @@ async fn answer<S: Substrate + Send + 'static>(
             // line keeps its order.
             let takes_turn = queue::uses_model(&method, &segments).is_some();
             if !takes_turn && swap_gate::native_inference_request(&method, &segments) {
-                if let Err(err) = gate.wait_until_ready() {
-                    eprintln!("bloomery-daemon: native inference waited out: {err}");
-                    let body = swap_gate::unavailable_body(&err, gate.unavailable_code());
-                    return json(502, &body);
+                match gate.wait_for(&client.patience()) {
+                    Ok(()) => {}
+                    Err(LockFault::GaveUp) => return json(503, &client.gave_up().body(is_v1)),
+                    Err(fault) => {
+                        let err = fault.reason();
+                        eprintln!("bloomery-daemon: native inference waited out: {err}");
+                        let body = swap_gate::unavailable_body(&err, gate.unavailable_code());
+                        return json(502, &body);
+                    }
                 }
             }
         }

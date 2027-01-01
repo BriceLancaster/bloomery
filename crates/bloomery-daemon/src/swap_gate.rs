@@ -6,12 +6,17 @@
 //! The gate is passed twice. The HTTP layer waits before it queues a request
 //! for the pager, and [`lock_when_clear`] looks again once the pager's lock
 //! is held, because a swap may have started while the request queued.
+//!
+//! Nobody waits longer than they want to: a request whose client left, or
+//! whose own time is up, ends its wait ([`Patience`]) and lets the next one
+//! have its turn. The swap, and a Basalt that is on its way back, go on.
 
 use bloomery_substrate::{StopFlag, Substrate};
 use serde::Deserialize;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::pager::Pager;
@@ -75,41 +80,77 @@ impl SwapGateConfig {
     /// Wait until the swap lock is free and Basalt is reachable again. A
     /// Basalt whose engine died, or that is unloaded, is woken first.
     pub fn wait_until_ready(&self) -> Result<(), String> {
-        self.wait_until_ready_or(&StopFlag::new())
+        self.wait_for(&Patience::default())
+            .map_err(LockFault::reason)
     }
 
-    /// [`Self::wait_until_ready`] for whoever may stop wanting it: gives up
-    /// once `unwanted` is set.
-    fn wait_until_ready_or(&self, unwanted: &StopFlag) -> Result<(), String> {
+    /// [`Self::wait_until_ready`] for whoever may not want to wait that long.
+    pub(crate) fn wait_for(&self, patience: &Patience) -> Result<(), LockFault> {
         let start = Instant::now();
         let hold = Duration::from_secs(self.hold_secs);
+        let mut waking: Option<JoinHandle<Result<(), String>>> = None;
         loop {
-            if unwanted.is_stopped() {
-                return Err("nobody waits for the GPU any more".to_string());
+            if patience.unwanted.is_stopped() {
+                return Err(LockFault::GaveUp);
             }
-            let swapping = swap_lock_held(&self.lock_path);
-            let restoring = bloomery_swap::restore_pending(&self.lock_path);
-            if !swapping && self.engine_ready() {
-                return Ok(());
+            if let Some(woken) = waking.take_if(|waking| waking.is_finished()) {
+                let panicked = |_| Err("bringing Basalt back panicked".to_string());
+                let woken = woken.join().unwrap_or_else(panicked);
+                woken.map_err(|why| self.unavailable(why))?;
             }
-            if let (Some(origin), false, false) = (&self.health_origin, swapping, restoring) {
-                let left = hold.saturating_sub(start.elapsed());
-                if wake::engine(origin) == Engine::Unloaded {
-                    wake::load_model(origin, &self.lock_path, left)?;
-                } else if start.elapsed() > Duration::from_secs(2) && !engine_reachable(origin) {
-                    if !self.start_basalt {
-                        return Err(format!("Basalt at {origin} is not reachable"));
-                    }
-                    wake::start_basalt(&self.lock_path)?;
+            if waking.is_none() {
+                let swapping = swap_lock_held(&self.lock_path);
+                if !swapping && self.engine_ready() {
+                    return Ok(());
+                }
+                let restoring = bloomery_swap::restore_pending(&self.lock_path);
+                if !swapping && !restoring {
+                    waking = self.wake(start.elapsed())?;
+                }
+                if waking.is_none() && start.elapsed() > hold {
+                    return Err(self.unavailable(format!(
+                        "timed out holding request until the GPU swap lock at {} released",
+                        self.lock_path.display()
+                    )));
                 }
             }
-            if start.elapsed() > hold {
-                return Err(format!(
-                    "timed out holding request until the GPU swap lock at {} released",
-                    self.lock_path.display()
-                ));
+            let left = patience
+                .until
+                .map(|until| until.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return Err(LockFault::GaveUp);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(left.unwrap_or(LOOK_AGAIN).min(LOOK_AGAIN));
+        }
+    }
+
+    /// Has Basalt brought back, for whoever has `waited` this long, if that is
+    /// what it needs. This takes minutes and serves everybody, so it happens
+    /// on a thread of its own, which goes on when this request gives up.
+    fn wake(&self, waited: Duration) -> Result<Option<JoinHandle<Result<(), String>>>, LockFault> {
+        let Some(origin) = self.health_origin.clone() else {
+            return Ok(None);
+        };
+        let lock_path = self.lock_path.clone();
+        if wake::engine(&origin) == Engine::Unloaded {
+            let left = Duration::from_secs(self.hold_secs).saturating_sub(waited);
+            let load = move || wake::load_model(&origin, &lock_path, left);
+            return Ok(Some(std::thread::spawn(load)));
+        }
+        if waited <= Duration::from_secs(2) || engine_reachable(&origin) {
+            return Ok(None);
+        }
+        if !self.start_basalt {
+            return Err(self.unavailable(format!("Basalt at {origin} is not reachable")));
+        }
+        let start = move || wake::start_basalt(&lock_path);
+        Ok(Some(std::thread::spawn(start)))
+    }
+
+    fn unavailable(&self, message: String) -> LockFault {
+        LockFault::Unavailable {
+            message,
+            code: self.unavailable_code(),
         }
     }
 
@@ -135,9 +176,23 @@ impl SwapGateConfig {
     }
 }
 
+/// How often a wait looks whether it is over.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+
+/// What ends somebody's wait for a swap before the gate itself gives up. The
+/// default is nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Patience {
+    /// Set once nobody wants the GPU any more.
+    pub(crate) unwanted: StopFlag,
+    pub(crate) until: Option<Instant>,
+}
+
 /// Why [`lock_when_clear`] returned no pager.
 #[derive(Debug)]
 pub(crate) enum LockFault {
+    /// Whoever asked has no more [`Patience`].
+    GaveUp,
     /// An earlier request panicked while it held the pager. Sticky: see
     /// `api_native::lock_pager`.
     Poisoned,
@@ -152,6 +207,7 @@ impl LockFault {
             LockFault::Poisoned => {
                 "pager state poisoned by a prior panic; restart the daemon".to_string()
             }
+            LockFault::GaveUp => "nobody waits for the GPU any more".to_string(),
             LockFault::Unavailable { message, .. } => message,
         }
     }
@@ -167,13 +223,13 @@ impl LockFault {
 pub(crate) fn lock_when_clear<S: Substrate>(
     pager: &Mutex<Pager<S>>,
 ) -> Result<MutexGuard<'_, Pager<S>>, LockFault> {
-    lock_when_clear_or(pager, &StopFlag::new())
+    lock_when_clear_or(pager, &Patience::default())
 }
 
-/// [`lock_when_clear`] that no longer waits for a swap once `unwanted` is set.
+/// [`lock_when_clear`] for whoever may not want to wait that long for a swap.
 pub(crate) fn lock_when_clear_or<'a, S: Substrate>(
     pager: &'a Mutex<Pager<S>>,
-    unwanted: &StopFlag,
+    patience: &Patience,
 ) -> Result<MutexGuard<'a, Pager<S>>, LockFault> {
     loop {
         let guard = pager.lock().map_err(|_| LockFault::Poisoned)?;
@@ -182,11 +238,7 @@ pub(crate) fn lock_when_clear_or<'a, S: Substrate>(
             _ => return Ok(guard),
         };
         drop(guard);
-        gate.wait_until_ready_or(unwanted)
-            .map_err(|message| LockFault::Unavailable {
-                message,
-                code: gate.unavailable_code(),
-            })?;
+        gate.wait_for(patience)?;
     }
 }
 

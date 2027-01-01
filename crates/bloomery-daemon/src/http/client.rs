@@ -1,6 +1,7 @@
 //! Whoever waits for an answer, as the blocking dispatches see them.
 
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderValue;
 use axum::response::Response;
@@ -11,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::stream::{self, Piece};
 use crate::queue::{Refused, Ticket, Turn};
+use crate::swap_gate::Patience;
 
 /// Sets its flag when dropped: hyper drops the future that makes an answer,
 /// or the body being sent, once the connection they are for has ended.
@@ -40,6 +42,9 @@ impl Drop for Leaving {
 pub(crate) struct Client {
     left: StopFlag,
     is_probe: bool,
+    came: Instant,
+    /// The request's own limit, for the line and a GPU swap together.
+    max_wait: Option<Duration>,
     ticket: Option<Ticket>,
     answer: Cell<Option<oneshot::Sender<Response>>>,
 }
@@ -49,9 +54,16 @@ impl Client {
         Client {
             left,
             is_probe,
+            came: Instant::now(),
+            max_wait: None,
             ticket: None,
             answer: Cell::new(Some(answer)),
         }
+    }
+
+    pub(crate) fn with_max_wait(mut self, max_wait: Option<Duration>) -> Self {
+        self.max_wait = max_wait;
+        self
     }
 
     /// Gives the request a place in line, for a route that uses the model.
@@ -63,8 +75,27 @@ impl Client {
     /// Waits until it is this request's turn to use the model.
     pub(crate) fn turn(&self) -> Result<Turn, Refused> {
         match &self.ticket {
-            Some(ticket) => ticket.wait(&self.left),
+            Some(ticket) => ticket.wait(self.max_wait, &self.left),
             None => Ok(Turn::unlimited()),
+        }
+    }
+
+    /// What ends its wait for a GPU swap, whatever it waited for before.
+    pub(crate) fn patience(&self) -> Patience {
+        let unwanted = self.ticket.as_ref().map(|t| t.unwanted(&self.left));
+        Patience {
+            unwanted: unwanted.unwrap_or_else(|| self.left.clone()),
+            until: self.max_wait.and_then(|wait| self.came.checked_add(wait)),
+        }
+    }
+
+    /// The refusal once [`Self::patience`] has ended.
+    pub(crate) fn gave_up(&self) -> Refused {
+        if self.left.is_stopped() {
+            return Refused::Left;
+        }
+        Refused::TooLate {
+            waited: self.came.elapsed(),
         }
     }
 

@@ -85,7 +85,8 @@ p95 63 ms for short agents and 1849 ms at 43,985 tokens. See
   line and nothing about room on the card. After 15 minutes a reply gives up
   (`503 queue_timeout`), sooner with `X-Bloomery-Max-Wait-Ms`, and with 64 in
   line the next one is refused (`503 queue_full`). Nothing was done for either,
-  so it can be sent again. A steady stream of higher priorities can keep a low
+  so it can be sent again. The request's own limit also covers the wait for a
+  GPU swap. A steady stream of higher priorities can keep a low
   one waiting until it gives up. `/status` shows the line under `queue`.
   Reading `/v1/models`, making an agent and starting a task never stand in it:
   they wait for the running reply at most.
@@ -428,6 +429,14 @@ The limits known today, none hidden:
   An agent nobody has used for `agent_keep_days` (30) is dropped at the next
   start, and with 0 all agents end with the daemon. Agent ids are never used
   twice: they end with the start they were made in (`a1-myai21s0`).
+* **A deleted agent does not come back.** If its file cannot be removed, the
+  agent is not deleted: the answer is `500 agent_not_deleted`, the journal says
+  so, and the agent is still there as it was.
+* **What is said to an agent is in files that only the daemon's user can read.**
+  `agents/`, `images/`, `journal/` and `memory/` in `data_dir` are closed to
+  other users, with what is in them, and a start closes what an older version
+  left open. Another user can still ask the daemon itself, unless `[http]` has a
+  token (see below).
 * **Agents can be looked after.** `GET /agents` and `GET /agents/{id}` give the
   rows of `/status`, with `last_used` in seconds since the epoch and the
   `task_id` of a task that has the agent, and do not wait for a running reply.
@@ -444,8 +453,10 @@ The limits known today, none hidden:
   have every model read at the next start.
 * **A client that leaves ends its work.** When the connection of a chat or an
   `infer` closes, the reply stops within a moment, its turn is undone and no
-  budget is charged. One that was still waiting never starts. Every other
-  route runs to its end. A Basalt that does not stream native replies
+  budget is charged. One that was still waiting, in line or for a GPU swap,
+  never starts, and no agent is made and no task started for a client that left
+  during a swap. Every other route runs to its end, so a `DELETE` is done even
+  if nobody waits for it. A Basalt that does not stream native replies
   finishes the reply it has started, and that turn stays. It also gives a
   streamed reply in one piece.
 * **Localhost only.** It binds `127.0.0.1` and nothing else. A client that

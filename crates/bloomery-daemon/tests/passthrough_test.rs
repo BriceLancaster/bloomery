@@ -1,8 +1,12 @@
 //! Transparent Basalt passthrough: unchanged bodies, incremental SSE, and a
 //! chat request held while a swap has Basalt stopped.
 
+#[path = "../../bloomery-swap/tests/common/script.rs"]
+mod script;
+
 use bloomery_daemon::passthrough::PassthroughConfig;
 use bloomery_daemon::test_support::serve_fake_with_passthrough;
+use script::write_script;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -475,10 +479,7 @@ fn abandoned_swap_restore_brings_basalt_back_without_a_manual_start() {
     let script = format!(
         "#!/bin/sh\npython3 - <<'PY'\nimport socket\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {basalt_port})); s.listen(16)\nwhile True:\n    c,a=s.accept(); c.close()\nPY\n"
     );
-    std::fs::write(&launcher, script).unwrap();
-    let mut perms = std::fs::metadata(&launcher).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&launcher, perms).unwrap();
+    write_script(&launcher, &script);
 
     let journal = serde_json::json!({
         "basalt_was_running": true,

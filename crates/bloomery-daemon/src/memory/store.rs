@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::record::{EpisodeRecord, StoredRow};
@@ -112,6 +113,7 @@ impl MemoryStore {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)?;
         let line = serde_json::to_string(row)?;
         file.write_all(line.as_bytes())?;

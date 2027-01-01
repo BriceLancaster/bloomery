@@ -119,8 +119,10 @@ impl MemoryContext {
 /// the single gate every caller checks before retrieving, minting, or
 /// contradicting.
 pub fn build_memory(cfg: &MemoryConfig, data_dir: &Path) -> Arc<MemoryContext> {
-    let store_path = data_dir.join("memory").join("episodes.jsonl");
-    match store::MemoryStore::load(&store_path) {
+    let dir = data_dir.join("memory");
+    let store_path = dir.join("episodes.jsonl");
+    let store = crate::private::folder(&dir).and_then(|()| store::MemoryStore::load(&store_path));
+    match store {
         Ok(store) => Arc::new(MemoryContext {
             enabled: cfg.enabled,
             max_episodes: cfg.max_episodes,

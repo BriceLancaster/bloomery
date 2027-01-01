@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub type AgentId = String;
@@ -572,8 +573,10 @@ struct Row<'a> {
 }
 
 impl Journal {
+    /// A new file is for this user only, because events quote prompts.
     pub fn open(path: &Path) -> std::io::Result<Journal> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut log = OpenOptions::new();
+        let file = log.create(true).append(true).mode(0o600).open(path)?;
         Ok(Journal {
             writer: BufWriter::new(file),
         })
