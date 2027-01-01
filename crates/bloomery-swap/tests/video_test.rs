@@ -1,11 +1,14 @@
 //! `--video` and the MCP tool `generate_video`, against a fake ComfyUI.
 
+#[path = "common/script.rs"]
+mod script;
+
 use bloomery_swap::config::{Media, SoundNodes, SwapConfig, VideoConfig, VideoWorkflow};
 use bloomery_swap::{comfy, SwapError};
+use script::write_script;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -157,12 +160,10 @@ impl Comfy {
     fn binary(&self) -> Command {
         self.config();
         let smi = self.dir.join("nvidia-smi");
-        std::fs::write(
+        write_script(
             &smi,
             "#!/bin/sh\ncase \"$*\" in *compute-apps*) echo ;; *) echo 200 ;; esac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let dir = self.dir.display();
         let config = self.dir.join("swap.toml");
         std::fs::write(

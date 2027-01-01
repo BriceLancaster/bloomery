@@ -24,6 +24,12 @@ pub enum PagerError {
     /// request that is told so. The next one starts empty
     /// (`pager::memory_loss`).
     AgentMemoryLost(String),
+    /// What is kept of the agent for the next start could not be removed, so
+    /// it would have come back. It is still there, as it was.
+    NotDeleted {
+        agent: String,
+        reason: String,
+    },
     /// Model has no profile and `allow_unprofiled=false` (the daemon's call
     /// in Task 16 — the pager itself accepts `profile: None`).
     Unprofiled(String),
@@ -114,6 +120,9 @@ impl std::fmt::Display for PagerError {
                 f,
                 "agent {a}'s memory was lost when its engine stopped; its next request starts empty"
             ),
+            PagerError::NotDeleted { agent, reason } => {
+                write!(f, "agent {agent} is not deleted: {reason}")
+            }
             PagerError::Unprofiled(m) => write!(f, "model {m} has no capability profile"),
             PagerError::DriftBlocked { model, reference } => write!(
                 f,

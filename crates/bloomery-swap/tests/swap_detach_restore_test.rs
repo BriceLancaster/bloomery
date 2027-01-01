@@ -1,12 +1,15 @@
+#[path = "common/script.rs"]
+mod script;
+
 use bloomery_swap::host::Host;
 use bloomery_swap::journal::{journal_path_for, write_journal, RestoreJournal};
 use bloomery_swap::live::LiveHost;
 use bloomery_swap::proc::{descendants, listener_pids, stop_matching};
 use bloomery_swap::recover::{process_starttime, recover_abandoned};
 use bloomery_swap::SwapConfig;
+use script::write_script;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -29,10 +32,7 @@ fn write_launcher(dir: &Path, port: u16, start_delay_ms: u64) -> PathBuf {
         delay = start_delay_ms as f64 / 1000.0,
         port = port
     );
-    fs::write(&path, script).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    write_script(&path, &script);
     path
 }
 

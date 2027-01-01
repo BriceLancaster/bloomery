@@ -19,7 +19,7 @@ use bloomery_substrate::{ChatTurn, InferOptions, StopFlag, Substrate};
 use crate::chat_prompt::{chat_prompt, Template};
 use crate::pager::{Pager, PagerError};
 use crate::queue::TurnQueue;
-use crate::swap_gate::{lock_when_clear_or, LockFault};
+use crate::swap_gate::{lock_when_clear_or, LockFault, Patience};
 use crate::task::registry::panic_message;
 use crate::task::TaskStepRecord;
 
@@ -197,13 +197,14 @@ impl<'a, S: Substrate> Shared<'a, S> {
         max_tokens: u32,
         stop: Option<&str>,
     ) -> TurnResult {
-        let mut pager =
-            lock_when_clear_or(self.pager, self.cancelled).map_err(|fault| match fault {
-                LockFault::Unavailable { .. } if self.cancelled.is_stopped() => {
-                    TurnError::Pager(PagerError::Stopped)
-                }
-                fault => TurnError::Broken(fault.reason()),
-            })?;
+        let patience = Patience {
+            unwanted: self.cancelled.clone(),
+            until: None,
+        };
+        let mut pager = lock_when_clear_or(self.pager, &patience).map_err(|fault| match fault {
+            LockFault::GaveUp => TurnError::Pager(PagerError::Stopped),
+            fault => TurnError::Broken(fault.reason()),
+        })?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match ask {
             Ask::Text(prompt) => {
                 let opts = InferOptions::new(max_tokens)

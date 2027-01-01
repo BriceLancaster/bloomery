@@ -321,3 +321,32 @@ fn delete_on_a_poisoned_pager_is_a_named_500() {
     );
     handle.shutdown();
 }
+
+/// An agent that would be back after a restart is not reported as deleted.
+#[test]
+fn an_agent_whose_file_cannot_be_removed_is_a_named_500_and_still_there() {
+    let (addr, handle, dir, shared) = serve_own_pager("agent-delete-stays");
+    let agents = dir.join("agents");
+    shared.lock().unwrap().keep_agents(&agents, 30).unwrap();
+    let id = create_agent(&addr);
+    // `remove_file` refuses a folder, for root too.
+    let in_the_way = agents.join(format!("{id}.json.new"));
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    let path = format!("/agents/{id}");
+    let (st, body) = http(&addr, "DELETE", &path, "");
+    assert_eq!(st, 500, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"], "agent_not_deleted", "{body}");
+    assert_eq!(v["agent"], id.as_str(), "{body}");
+    let (st, body) = http(&addr, "POST", "/agents/clear", r#"{"unused_secs":0}"#);
+    assert_eq!(st, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["failed"][0]["id"], id.as_str(), "{body}");
+    assert_eq!(http(&addr, "GET", &path, "").0, 200, "still listed");
+
+    std::fs::remove_dir(in_the_way).unwrap();
+    assert_eq!(http(&addr, "DELETE", &path, "").0, 204);
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 0);
+    handle.shutdown();
+}

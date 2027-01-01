@@ -11,8 +11,12 @@
 //! scrubbed real environment, a real kill+reap), so a mock would test
 //! nothing of what actually matters.
 
+#[path = "../../bloomery-swap/tests/common/script.rs"]
+mod script;
+
 use bloomery_core::grant::Grant;
 use bloomery_daemon::task::{exec_run, ExecBounds};
+use script::write_script;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -350,7 +354,6 @@ fn a_normal_quick_command_still_returns_fast_and_clean() {
 /// the command sees them too.
 #[test]
 fn a_command_is_found_in_the_operators_folders_first() {
-    use std::os::unix::fs::PermissionsExt;
     let (cwd, g) = sandbox(&[&["printenv"], &["only-here"]]);
     let (first, second) = (cwd.join("first"), cwd.join("second"));
     for (dir, name) in [
@@ -361,8 +364,7 @@ fn a_command_is_found_in_the_operators_folders_first() {
         std::fs::create_dir_all(dir).unwrap();
         let file = dir.join(name);
         let says = dir.file_name().unwrap().to_str().unwrap();
-        std::fs::write(&file, format!("#!/bin/sh\necho {says} $PATH\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&file, &format!("#!/bin/sh\necho {says} $PATH\n"));
     }
     let bounds = ExecBounds {
         run_path: vec![first.clone(), second.clone()],
@@ -377,4 +379,31 @@ fn a_command_is_found_in_the_operators_folders_first() {
 
     let obs = exec_run(&g, &cwd, &[s("only-here")], &ExecBounds::default());
     assert!(obs.failed, "found without its folder: {}", obs.outcome);
+}
+
+/// Tests run side by side, and each child that one starts has all files of
+/// this process open for a moment.
+#[test]
+fn a_script_runs_at_once_while_other_tests_start_programs() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (cwd, _) = sandbox(&[]);
+    let done = AtomicBool::new(false);
+    let busy = std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            });
+        }
+        let busy = (0..200).find_map(|n| {
+            let script = cwd.join(format!("script-{n}"));
+            write_script(&script, "#!/bin/sh\n");
+            Command::new(script).status().err()
+        });
+        done.store(true, Ordering::Relaxed);
+        busy
+    });
+    assert!(busy.is_none(), "{busy:?}");
 }

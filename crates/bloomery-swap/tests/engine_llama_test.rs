@@ -1,3 +1,6 @@
+#[path = "common/script.rs"]
+mod script;
+
 use bloomery_swap::config::EngineKind;
 use bloomery_swap::host::Host;
 use bloomery_swap::journal::{journal_path_for, read_journal, write_journal, RestoreJournal};
@@ -5,9 +8,9 @@ use bloomery_swap::live::LiveHost;
 use bloomery_swap::proc::listener_pids;
 use bloomery_swap::recover::recover_abandoned;
 use bloomery_swap::SwapConfig;
+use script::write_script;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -46,10 +49,7 @@ fn write_llama_launcher(dir: &Path, port: u16) -> PathBuf {
     let script = format!(
         "#!/bin/sh\npython3 - llama-server <<'PY'\nimport socket\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {port})); s.listen(16)\nwhile True:\n    c,a=s.accept(); c.close()\nPY\n"
     );
-    fs::write(&path, script).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    write_script(&path, &script);
     path
 }
 

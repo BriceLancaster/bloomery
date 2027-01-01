@@ -385,3 +385,64 @@ fn an_agent_that_cannot_be_written_down_still_works() {
     let said = |e: &&Event| matches!(e, Event::Degraded { reason } if reason.contains("outlive"));
     assert_eq!(events.iter().filter(said).count(), 1);
 }
+
+/// Something that `remove_file` refuses, for root too.
+fn make_undeletable(file: &Path) {
+    std::fs::create_dir(file.with_extension("json.new")).unwrap();
+}
+
+/// It would be back after the next start, so it must not seem to be gone.
+#[test]
+fn an_agent_whose_file_stays_is_not_deleted_and_that_is_said() {
+    let first = Start::new("bloomery-restart-undeletable");
+    let mut p = first.pager();
+    let id = agent(&mut p);
+    make_undeletable(&first.file(&id));
+    match p.remove_agent(&id, "test") {
+        Err(PagerError::NotDeleted { agent, reason }) => {
+            assert_eq!(agent, id);
+            assert!(reason.contains("could not be removed"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let events = replay(&first.dir.join("j.jsonl")).unwrap();
+    let said = |e: &Event| matches!(e, Event::Degraded { reason } if reason.contains("is not deleted") && reason.contains(&id));
+    assert!(events.iter().any(said), "{events:?}");
+    let removed = |e: &Event| matches!(e, Event::AgentRemoved { .. });
+    assert!(!events.iter().any(removed));
+    // As it was: it works, and the next start has it.
+    assert!(!is_lost(&mut p, &id));
+    assert_eq!(history(&p), "remember HERON\nwhich word?");
+
+    std::fs::remove_dir(first.file(&id).with_extension("json.new")).unwrap();
+    p.remove_agent(&id, "test").unwrap();
+    assert_eq!(first.files("agents"), 0);
+    let p = first.next().pager();
+    assert!(p.status().agents.is_empty());
+}
+
+/// A daemon that was killed while it wrote an agent down leaves half a file.
+#[test]
+fn what_is_left_of_writing_an_agent_goes_with_it() {
+    let first = Start::new("bloomery-restart-half");
+    let mut p = first.pager();
+    let id = agent(&mut p);
+    std::fs::write(first.file(&id).with_extension("json.new"), "{").unwrap();
+    p.remove_agent(&id, "test").unwrap();
+    assert_eq!(first.files("agents"), 0);
+}
+
+#[test]
+fn an_old_agent_whose_file_stays_is_not_back_and_that_is_said() {
+    let first = Start::new("bloomery-restart-old-stays");
+    let mut p = first.pager();
+    let id = agent(&mut p);
+    let second = first.next();
+    edit(&second.file(&id), |a| a["last_used"] = 0.into());
+    make_undeletable(&second.file(&id));
+    let p = second.pager();
+    assert!(p.status().agents.is_empty());
+    let events = replay(&second.dir.join("j.jsonl")).unwrap();
+    let said = |e: &Event| matches!(e, Event::Degraded { reason } if reason.contains(&id) && reason.contains("could not be removed"));
+    assert!(events.iter().any(said), "{events:?}");
+}

@@ -158,7 +158,9 @@ pub(crate) fn lock_pager_for_gpu<'a, S: Substrate>(
     let turn = client
         .turn()
         .map_err(|refused| (503, Some(refused.body(false))))?;
-    let pager = swap_gate::lock_when_clear(pager).map_err(|fault| match fault {
+    let lock = swap_gate::lock_when_clear_or(pager, &client.patience());
+    let pager = lock.map_err(|fault| match fault {
+        LockFault::GaveUp => (503, Some(client.gave_up().body(false))),
         LockFault::Poisoned => poisoned(),
         LockFault::Unavailable { message, code } => {
             (502, Some(swap_gate::unavailable_body(&message, code)))
@@ -273,6 +275,7 @@ fn status_with_memory(mut v: Value, memory: Option<&MemoryContext>) -> ApiResult
 /// | `UnknownModel` / `UnknownAgent` | 404 | `{error, model\|agent}` |
 /// | `AgentBusy` | 409 | `{error, agent, task_id, message}` |
 /// | `AgentMemoryLost` | 410 | `{error, agent, message}` |
+/// | `NotDeleted` | 500 | `{error, agent, message}` |
 /// | `Unprofiled` | 422 | `{error, model}` |
 /// | `DriftBlocked` | 422 | `{error, model, reference}` |
 /// | `Refused` | 409 | `{error, needed, free, reclaimable, max_placeable_tokens, max_placeable_tokens_q8_0, retry_after_ms}`, plus `Retry-After` when `retry_after_ms` is set |
@@ -301,6 +304,14 @@ pub(crate) fn map_error(e: &PagerError) -> ApiResult {
             410,
             json!({
                 "error": "agent_memory_lost",
+                "agent": agent,
+                "message": e.to_string(),
+            }),
+        ),
+        PagerError::NotDeleted { agent, .. } => (
+            500,
+            json!({
+                "error": "agent_not_deleted",
                 "agent": agent,
                 "message": e.to_string(),
             }),

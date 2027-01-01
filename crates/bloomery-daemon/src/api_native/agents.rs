@@ -193,6 +193,7 @@ const OPERATOR_DELETE_REASON: &str = "operator requested removal via DELETE /age
 /// |------|--------|
 /// | removed (resident, suspended or fresh) | 204 |
 /// | no such agent | 404 `unknown_agent` |
+/// | its file cannot be removed, so it would be back after a restart | 500 `agent_not_deleted`, and it is still there |
 ///
 /// **This is not [`suspend`].** A suspended agent keeps its id, its table
 /// entry and its image, and is meant to come back; a deleted one is gone. The

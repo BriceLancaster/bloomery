@@ -1,6 +1,8 @@
 //! A Basalt that serves without its engine is told to load its model, by one
 //! request at a time and never during a GPU swap. GPU-free.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use bloomery_swap::lock::SwapLock;
 #[derive(Clone, Copy, PartialEq)]
 enum Load {
     Works,
+    TakesLong,
     Fails,
 }
 
@@ -53,8 +56,9 @@ fn answer(mut stream: TcpStream, state: &Mutex<Basalt>) {
             st.loads += 1;
             st.load
         };
-        thread::sleep(Duration::from_millis(300));
-        if load == Load::Works {
+        let long = load == Load::TakesLong;
+        thread::sleep(Duration::from_millis(if long { 2_000 } else { 300 }));
+        if load != Load::Fails {
             state.lock().unwrap().loaded = true;
             (200, r#"{"status":"loaded"}"#.to_string())
         } else {
@@ -131,4 +135,41 @@ fn a_stopped_basalt_stays_stopped_unless_the_operator_said_otherwise() {
     drop(free);
     let error = gate(&origin, "stopped").wait_until_ready().unwrap_err();
     assert!(error.contains("not reachable"), "{error}");
+}
+
+/// The load goes on for whoever comes next, and is not asked for twice.
+#[test]
+fn a_request_that_cannot_wait_for_the_load_is_told_so_and_the_load_goes_on() {
+    let dir = common::pager::fresh_dir("bloomery-wake-limit");
+    let (mut p, _, _) = common::pager::pager_in(&dir, 1, Some(1 << 30));
+    let gguf = common::pager::write_gguf(&dir, "qwen.gguf", b"weights");
+    p.register_model("qwen", &gguf, common::pager::meta(1000), None)
+        .unwrap();
+    let (origin, basalt) = basalt(Load::TakesLong);
+    let gate = gate(&origin, "limit");
+    let (port, handle) = bloomery_daemon::http::serve_shared_with_swap_gate(
+        Arc::new(Mutex::new(p)),
+        0,
+        gate.clone(),
+    );
+    let chat = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#;
+    let started = Instant::now();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        client,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nX-Bloomery-Max-Wait-Ms: 300\r\n\
+         Content-Length: {}\r\n\r\n{chat}",
+        chat.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("queue_timeout"), "{answer}");
+    assert!(started.elapsed() < Duration::from_millis(1_500));
+    assert!(!basalt.lock().unwrap().loaded);
+
+    gate.wait_until_ready().unwrap();
+    assert_eq!(basalt.lock().unwrap().loads, 1);
+    handle.shutdown();
 }

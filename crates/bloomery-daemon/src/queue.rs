@@ -21,7 +21,9 @@
 //! than its own `X-Bloomery-Max-Wait-Ms`, is refused, and so is one that finds
 //! `max_waiting` others in line. Nothing was done for either, so it can be
 //! sent again as it is. A request whose client leaves is out of the line. A
-//! task's steps and the boot probe are never refused here.
+//! task's steps and the boot probe are never refused here. Whoever has the
+//! turn while a GPU swap runs waits for that too, and its own limit and its
+//! client's leaving end that wait the same way (`swap_gate::Patience`).
 //!
 //! `POST /gpu/release` takes no turn. A swap asks for it while whoever has the
 //! turn may be waiting for that swap to end.
@@ -441,26 +443,28 @@ impl TurnQueue {
 pub(crate) struct Ticket {
     pub(crate) queue: Arc<TurnQueue>,
     pub(crate) rank: Rank,
-    pub(crate) max_wait: Option<Duration>,
     pub(crate) is_limited: bool,
 }
 
 impl Ticket {
-    /// `left` is set once the client has left. It ends the wait for a reply;
-    /// what manages agents and models is done all the same.
-    pub(crate) fn wait(&self, left: &StopFlag) -> Result<Turn, Refused> {
-        let never = StopFlag::new();
-        let unwanted = match self.rank {
-            Rank::Reply(_) => left,
-            Rank::Control => &never,
-        };
-        let Ticket {
-            rank,
-            max_wait,
-            is_limited,
-            ..
-        } = *self;
-        self.queue.wait(rank, max_wait, is_limited, unwanted)
+    /// What ends the wait: `left`, which is set once the client has left, for
+    /// a reply. Nothing for what manages agents and models, which is done all
+    /// the same: whoever deletes an agent and hangs up wants it gone.
+    pub(crate) fn unwanted(&self, left: &StopFlag) -> StopFlag {
+        match self.rank {
+            Rank::Reply(_) => left.clone(),
+            Rank::Control => StopFlag::new(),
+        }
+    }
+
+    pub(crate) fn wait(
+        &self,
+        max_wait: Option<Duration>,
+        left: &StopFlag,
+    ) -> Result<Turn, Refused> {
+        let unwanted = self.unwanted(left);
+        self.queue
+            .wait(self.rank, max_wait, self.is_limited, &unwanted)
     }
 }
 

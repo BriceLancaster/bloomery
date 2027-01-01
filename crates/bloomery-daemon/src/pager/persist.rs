@@ -21,7 +21,11 @@
 //! agent of a program that is gone.
 //!
 //! Keeping an agent never gets in the way of using it: a file that cannot be
-//! written is said in the journal, and the request goes on.
+//! written is said in the journal, and the request goes on. Deleting one is
+//! the other way round: where its file cannot be removed, the agent would be
+//! back after the next start, so it is not deleted, and whoever asked hears it.
+//!
+//! The files are this user's alone ([`crate::private`]).
 
 use std::path::{Path, PathBuf};
 
@@ -54,10 +58,25 @@ impl AgentFiles {
     /// Whole or not at all: under another name first, then renamed.
     fn write(&self, agent: &KeptAgent) -> std::io::Result<()> {
         let path = self.path(&agent.id);
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_vec(agent)?)?;
+        let new = path.with_extension(UNFINISHED);
+        crate::private::write(&new, &serde_json::to_vec(agent)?)?;
         std::fs::rename(&new, &path)
     }
+}
+
+/// The ending of a file that is being written. A daemon killed meanwhile
+/// leaves it, with the conversation in it.
+const UNFINISHED: &str = "json.new";
+
+/// Removes the file of an agent at `path`, and what was left of writing it.
+fn remove(path: &Path) -> std::io::Result<()> {
+    for file in [path.with_extension(UNFINISHED), path.to_path_buf()] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One agent, as its file has it.
@@ -105,7 +124,7 @@ impl<S: Substrate> Pager<S> {
             return Ok(0);
         }
         let mut back = 0;
-        if let Err(e) = std::fs::create_dir_all(dir) {
+        if let Err(e) = crate::private::folder(dir) {
             jrnl::degraded(
                 &mut self.journal,
                 format!(
@@ -146,8 +165,16 @@ impl<S: Substrate> Pager<S> {
         };
         let unused = now().saturating_sub(kept.last_used);
         if unused >= keep_days.saturating_mul(24 * 60 * 60) {
-            let _ = std::fs::remove_file(path);
             let days = unused / (24 * 60 * 60);
+            if let Err(e) = remove(path) {
+                let what = format!(
+                    "agent {} is not back, as nobody used it for {days} days, but its file {} \
+                     could not be removed: {e}",
+                    kept.id,
+                    path.display()
+                );
+                return jrnl::degraded(&mut self.journal, what).map(|()| false);
+            }
             let why = format!("nobody used it for {days} days");
             return jrnl::agent_removed(&mut self.journal, &kept.id, &why).map(|()| false);
         }
@@ -270,11 +297,21 @@ impl<S: Substrate> Pager<S> {
         }
     }
 
-    /// Removes `id`'s file, once the agent is gone for good.
-    pub(super) fn forget(&mut self, id: &str) {
-        if let Some(files) = &self.agent_files {
-            let _ = std::fs::remove_file(files.path(id));
-        }
+    /// Removes `id`'s file, for an agent that is about to go for good.
+    pub(super) fn forget(&mut self, id: &str) -> Result<(), PagerError> {
+        let Some(files) = &self.agent_files else {
+            return Ok(());
+        };
+        let path = files.path(id);
+        let Err(e) = remove(&path) else {
+            return Ok(());
+        };
+        let failed = PagerError::NotDeleted {
+            agent: id.to_string(),
+            reason: format!("its file {} could not be removed: {e}", path.display()),
+        };
+        jrnl::degraded(&mut self.journal, failed.to_string())?;
+        Err(failed)
     }
 
     /// Saves an image of every agent that outlives this daemon, so that the

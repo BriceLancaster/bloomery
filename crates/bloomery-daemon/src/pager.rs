@@ -1561,13 +1561,17 @@ impl<S: Substrate> Pager<S> {
     ///
     /// [`Event`]: bloomery_core::journal::Event
     pub fn remove_agent(&mut self, id: &str, reason: &str) -> Result<(), PagerError> {
-        if self.table.get(id).is_none() {
+        let Some(is_for_one_call) = self.table.get(id).map(|a| a.one_call) else {
             return Err(PagerError::UnknownAgent(id.to_string()));
+        };
+        // First of all: an agent whose file stays must not seem to be gone.
+        // One that was made for a single call has none.
+        if !is_for_one_call {
+            self.forget(id)?;
         }
         self.destroy_context(id)?;
         self.images.drop_image(id);
         self.table.remove(id);
-        self.forget(id);
         // Task 4: a removed agent can never be "waiting" or have a
         // "last use" again — an id is never reused (monotonic
         // `next_agent_seq`), so leaving either mark behind would just be a

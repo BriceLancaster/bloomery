@@ -1,3 +1,6 @@
+#[path = "common/script.rs"]
+mod script;
+
 use bloomery_swap::chats::established_in_table;
 use bloomery_swap::journal::{journal_path_for, write_journal, RestoreJournal};
 use bloomery_swap::live::spawn_restore_watchdog_with;
@@ -6,10 +9,10 @@ use bloomery_swap::recover::{
     process_starttime, recover_abandoned, watchdog_pid_path, watchdog_running,
 };
 use bloomery_swap::SwapConfig;
+use script::write_script;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -28,10 +31,7 @@ fn write_launcher(dir: &Path, port: u16) -> PathBuf {
     let script = format!(
         "#!/bin/sh\npython3 - <<'PY'\nimport socket\ns=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {port})); s.listen(16)\nwhile True:\n    c,a=s.accept(); c.close()\nPY\n"
     );
-    fs::write(&path, script).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    write_script(&path, &script);
     path
 }
 

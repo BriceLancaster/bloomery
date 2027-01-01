@@ -125,7 +125,7 @@ fn main() {
     let config = load_config(&config_path).unwrap_or_else(|e| fail(format!("config: {e}")));
 
     let journal_dir = config.data_dir.join("journal");
-    std::fs::create_dir_all(&journal_dir)
+    bloomery_daemon::private::folder(&journal_dir)
         .unwrap_or_else(|e| fail(format!("failed to create journal dir: {e}")));
 
     let boot_ts = std::time::SystemTime::now()

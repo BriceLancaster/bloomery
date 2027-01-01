@@ -195,7 +195,14 @@ impl ImageFile {
 
 impl Drop for ImageFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                "bloomery-daemon: warning: the image {} could not be deleted: {e}; the next \
+                 start tries again",
+                self.path.display()
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -293,8 +300,9 @@ impl ImageStore {
     /// Opens (creating if necessary) `spill_dir` as the NVMe tier. The files
     /// an earlier daemon left stay until [`ImageStore::sweep_unowned`], so
     /// that [`ImageStore::adopt`] can take those of agents that are back.
+    /// The folder and what is in it are closed to other users.
     pub fn open(spill_dir: &Path) -> std::io::Result<ImageStore> {
-        std::fs::create_dir_all(spill_dir)?;
+        crate::private::folder(spill_dir)?;
         let lock = std::fs::File::open(spill_dir)?;
         let lock = lock.try_lock().is_ok().then_some(lock);
         Ok(ImageStore {
@@ -459,6 +467,8 @@ impl ImageStore {
     /// path into the NVMe tier, with the tokens it holds.
     pub fn put_file(&mut self, id: &str, digest: &str, len: u64, tokens: Option<Vec<i32>>) {
         let path = self.spill_dir.join(format!("{id}.{digest}.kvimg"));
+        // The engine made it. Where it is, nobody else gets at it either way.
+        let _ = crate::private::close(&path);
         self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
         self.put_tokens(id, digest, tokens);
     }
@@ -473,6 +483,8 @@ impl ImageStore {
         len: u64,
         tokens: Vec<i32>,
     ) {
+        // An engine can have put a file of its own in the place of ours.
+        let _ = crate::private::close(&path);
         self.put_back(id, digest, Image::Nvme(ImageFile { path, len }));
         self.put_tokens(id, digest, Some(tokens));
     }
@@ -542,7 +554,7 @@ impl ImageStore {
 
         let filename = format!("{id}.{}.kvimg", entry.digest);
         let path = self.spill_dir.join(filename);
-        std::fs::write(&path, &entry.bytes)?;
+        crate::private::write(&path, &entry.bytes)?;
 
         // Write succeeded — only now is it safe to move the entry out of RAM.
         let entry = self.ram.remove(id).expect("checked present above");
